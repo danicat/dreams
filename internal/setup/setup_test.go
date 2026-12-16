@@ -1,0 +1,251 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package setup
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type recordedCall struct {
+	name  string
+	args  []string
+	stdin string
+}
+
+type fakeRunner struct {
+	calls   []recordedCall
+	crontab string
+	failOn  string
+}
+
+func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...string) (string, string, error) {
+	f.calls = append(f.calls, recordedCall{name: name, args: append([]string(nil), args...), stdin: stdin})
+	if f.failOn != "" && name == f.failOn {
+		return "", "forced error", fmt.Errorf("command failed: %s", name)
+	}
+	if name == "crontab" && len(args) == 1 && args[0] == "-l" {
+		return f.crontab, "", nil
+	}
+	if name == "crontab" && len(args) == 1 && args[0] == "-" {
+		f.crontab = stdin
+		return "", "", nil
+	}
+	return "", "", nil
+}
+
+func TestCheckDiagnostics(t *testing.T) {
+	secretKey := "AIzaSySecretKeyDoNotLeak1234567890"
+	t.Setenv("GEMINI_API_KEY", secretKey)
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+
+	home := t.TempDir()
+	okfDir := filepath.Join(home, ".agents", "dreams")
+	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain")
+
+	if err := os.MkdirAll(okfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(okfDir, "manifest.json"), []byte(`{"atlas":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add 1 root human session and 1 subagent session under brainDir.
+	rootTF := filepath.Join(brainDir, "sess-1", ".system_generated", "logs", "transcript_full.jsonl")
+	subTF := filepath.Join(brainDir, "sess-sub", ".system_generated", "logs", "transcript_full.jsonl")
+	for p, line := range map[string]string{
+		rootTF: `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}` + "\n",
+		subTF:  `{"step_index":0,"source":"SYSTEM","type":"USER_INPUT","content":"subagent"}` + "\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(line), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := &fakeRunner{crontab: "0 3 * * * /usr/local/bin/dreams run # antigravity-dreams\n"}
+	res := Check(context.Background(), Config{
+		OKFDir:   okfDir,
+		BrainDir: brainDir,
+		BinPath:  "/usr/local/bin/dreams",
+		Runner:   runner,
+		GOOS:     "linux",
+		HomeDir:  home,
+	})
+
+	if !res.OK || !res.Auth.Configured {
+		t.Fatalf("expected OK & Auth.Configured, got %+v", res)
+	}
+	if strings.Contains(res.Auth.Detail, secretKey) {
+		t.Fatalf("Auth.Detail leaked raw API key!")
+	}
+	if !res.BrainDirExists || res.RootSessionCount != 1 {
+		t.Fatalf("BrainDirExists=%v RootSessionCount=%d, want true, 1", res.BrainDirExists, res.RootSessionCount)
+	}
+	if !res.ManifestExists {
+		t.Fatalf("expected ManifestExists=true")
+	}
+	if res.ScheduleStatus != "configured (crontab)" || res.ScheduleBackend != "crontab" {
+		t.Fatalf("unexpected schedule status: %q backend=%q", res.ScheduleStatus, res.ScheduleBackend)
+	}
+
+	report := FormatCheckReport(res)
+	if strings.Contains(report, secretKey) || !strings.Contains(report, "1 root session(s)") {
+		t.Fatalf("unexpected report:\n%s", report)
+	}
+}
+
+func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
+	home := t.TempDir()
+	okfDir := filepath.Join(home, ".agents", "dreams")
+	binPath := "/usr/local/bin/dreams"
+	runner := &fakeRunner{}
+
+	msg, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    3,
+		Minute:  15,
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "darwin",
+		HomeDir: home,
+		UID:     501,
+	})
+	if err != nil {
+		t.Fatalf("InstallScheduleWith error: %v", err)
+	}
+	if !strings.Contains(msg, "03:15") {
+		t.Fatalf("unexpected install message: %s", msg)
+	}
+
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.antigravity.dreams.plist")
+	data, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	// Verify valid XML.
+	var parsed any
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("invalid plist XML: %v\n%s", err, string(data))
+	}
+	if !strings.Contains(string(data), "<integer>3</integer>") || !strings.Contains(string(data), "<integer>15</integer>") {
+		t.Fatalf("plist missing expected schedule time:\n%s", string(data))
+	}
+	if len(runner.calls) != 2 || runner.calls[0].args[0] != "bootout" || runner.calls[1].args[0] != "bootstrap" {
+		t.Fatalf("unexpected launchctl calls: %+v", runner.calls)
+	}
+
+	// Check detects configured launchd schedule.
+	res := Check(context.Background(), Config{
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "darwin",
+		HomeDir: home,
+	})
+	if res.ScheduleBackend != "launchd" || res.SchedulePath != plistPath {
+		t.Fatalf("Check did not detect launchd plist: %+v", res)
+	}
+
+	// Uninstall removes plist and calls launchctl bootout.
+	umsg, err := UninstallScheduleWith(context.Background(), ScheduleOptions{
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "darwin",
+		HomeDir: home,
+		UID:     501,
+	})
+	if err != nil {
+		t.Fatalf("UninstallScheduleWith error: %v", err)
+	}
+	if !strings.Contains(umsg, "Removed launchd schedule") {
+		t.Fatalf("unexpected uninstall message: %s", umsg)
+	}
+	if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
+		t.Fatalf("plist should be deleted after uninstall")
+	}
+}
+
+func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
+	runner := &fakeRunner{
+		crontab: "0 1 * * * /usr/bin/backup\n15 2 * * * /old/dreams run # antigravity-dreams\n",
+	}
+	okfDir := "/tmp/my's dreams dir"
+	binPath := "/usr/local/bin/dreams"
+
+	msg, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    4,
+		Minute:  30,
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "linux",
+		HomeDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("InstallScheduleWith(linux) error: %v", err)
+	}
+	if !strings.Contains(msg, "04:30") {
+		t.Fatalf("unexpected crontab install message: %s", msg)
+	}
+	if !strings.Contains(runner.crontab, "/usr/bin/backup") {
+		t.Fatalf("existing crontab entry lost:\n%s", runner.crontab)
+	}
+	if strings.Contains(runner.crontab, "/old/dreams") {
+		t.Fatalf("old dreams crontab entry was not replaced:\n%s", runner.crontab)
+	}
+	// Verify single-quote shell escaping for path with apostrophe and spaces.
+	if !strings.Contains(runner.crontab, `'/tmp/my'\''s dreams dir'`) {
+		t.Fatalf("crontab path not safely single-quoted:\n%s", runner.crontab)
+	}
+
+	// Reject newlines in paths.
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    4,
+		Minute:  30,
+		OKFDir:  "/tmp/bad\npath",
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "linux",
+		HomeDir: t.TempDir(),
+	}); err == nil {
+		t.Fatalf("expected error for newline in okfDir")
+	}
+
+	// Uninstall removes dreams entry while keeping unrelated entries.
+	if _, err := UninstallScheduleWith(context.Background(), ScheduleOptions{
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "linux",
+		HomeDir: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("UninstallScheduleWith(linux) error: %v", err)
+	}
+	if strings.Contains(runner.crontab, crontabMarker) {
+		t.Fatalf("dreams entry still present after uninstall:\n%s", runner.crontab)
+	}
+	if !strings.Contains(runner.crontab, "/usr/bin/backup") {
+		t.Fatalf("unrelated crontab entry lost after uninstall:\n%s", runner.crontab)
+	}
+}

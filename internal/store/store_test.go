@@ -1,0 +1,305 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danicat/dreams/internal/okf"
+	"github.com/danicat/dreams/internal/score"
+	"github.com/danicat/dreams/internal/store"
+)
+
+func seedTestBundle(t *testing.T) (string, string) {
+	t.Helper()
+	base := t.TempDir()
+	root := filepath.Join(base, "dreams")
+	if err := store.EnsureBundle(root); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	transcriptPath := filepath.Join(base, "transcript_full.jsonl")
+	lines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Build Go Dreams"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Implemented store and score."}`,
+	}
+	if err := os.WriteFile(transcriptPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	epMeta := okf.CardMeta{
+		Type:        "episode",
+		Title:       "Go Rewrite Kickoff",
+		Description: "Started Wave 1.",
+		Status:      "active",
+		Salience:    "landmark",
+		Territories: []string{"dreams"},
+		EpisodeSources: []okf.EpisodeSource{
+			{ID: "sess-1", Steps: "0..10", Transcript: transcriptPath},
+		},
+	}
+	if err := okf.WriteDoc(filepath.Join(root, "episodes", "20261120_sess1.md"), epMeta, "# Episode\n\nBuilt Go core."); err != nil {
+		t.Fatalf("write episode: %v", err)
+	}
+
+	atlasMeta := okf.CardMeta{
+		Type:             "territory",
+		Title:            "Dreams Engine",
+		Description:      "Covers: tri-memory consolidation.",
+		WhenToRead:       "Read when editing internal/store.",
+		Status:           "active",
+		WorkspaceMarkers: []string{"internal/okf/doc.go", "Makefile"},
+		ADRTitles:        []string{"ADR-1: Pure Go OKF"},
+		Sources:          []string{"../episodes/20261120_sess1.md"},
+	}
+	if err := okf.WriteDoc(filepath.Join(root, "atlas", "dreams.md"), atlasMeta, "# Dreams\n\nSpatial map."); err != nil {
+		t.Fatalf("write atlas: %v", err)
+	}
+
+	schemaMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Atomic File Writes",
+		Description: "Use temp file plus rename.",
+		WhenToRead:  "Writing state files.",
+		Status:      "active",
+		Score:       120,
+		Territories: []string{"dreams"},
+		Tags:        []string{"fs", "safety"},
+		Sources:     []string{"../episodes/20261120_sess1.md"},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261120_sess1", Date: "2026-11-20", Evidence: "direct", Territory: "dream"},
+		},
+		Promotion: &okf.PromotionNote{
+			Title:      "Promote Atomic Write Rule",
+			TargetType: "global_rule",
+			Rationale:  "Prevents torn JSONL.",
+		},
+	}
+	if err := okf.WriteDoc(filepath.Join(root, "insights", "atomic-writes.md"), schemaMeta, "# Atomic Writes\n\nSee [Dreams](../atlas/dreams.md)."); err != nil {
+		t.Fatalf("write insight: %v", err)
+	}
+
+	discMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "external",
+		Title:       "Go os.Root Jailing",
+		Description: "Use os.OpenRoot for traversal protection.",
+		WhenToRead:  "Handling untrusted relative paths.",
+		Status:      "active",
+		Angle:       "security",
+		Depth:       "search",
+		ProofTier:   "T1",
+		Territories: []string{"dreams"},
+		Sources:     []string{"../episodes/20261120_sess1.md"},
+		ExternalSources: []okf.ExternalSource{
+			{URL: "https://pkg.go.dev/os#Root", Title: "os.Root docs", Tier: "T1"},
+		},
+	}
+	if err := okf.WriteDoc(filepath.Join(root, "insights", "go-os-root.md"), discMeta, "# os.Root\n\nJailed FS."); err != nil {
+		t.Fatalf("write external insight: %v", err)
+	}
+
+	return root, transcriptPath
+}
+
+func TestRenderManifestValidateRecallTrace(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	manifest, err := store.RenderBundleViews(root, true)
+	if err != nil {
+		t.Fatalf("RenderBundleViews: %v", err)
+	}
+	if len(manifest.Atlas) != 1 || len(manifest.Insights) != 2 {
+		t.Fatalf("unexpected manifest counts: %+v", manifest)
+	}
+	// Makefile must be stripped as a generic marker.
+	if len(manifest.Atlas[0].WorkspaceMarkers) != 1 || manifest.Atlas[0].WorkspaceMarkers[0] != "internal/okf/doc.go" {
+		t.Errorf("markers = %+v", manifest.Atlas[0].WorkspaceMarkers)
+	}
+	if !manifest.Insights[0].PromotionEligible || manifest.Insights[0].PromotionNote == nil {
+		t.Errorf("expected promotion_eligible + promotion_note on top insight: %+v", manifest.Insights[0])
+	}
+	if _, err := os.Stat(filepath.Join(root, "promotions", "index.md")); !os.IsNotExist(err) {
+		t.Errorf("promotions/index.md must not be generated")
+	}
+
+	// Verify manifest.json is valid JSON.
+	rawManifest, err := os.ReadFile(filepath.Join(root, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var decoded store.Manifest
+	if err := json.Unmarshal(rawManifest, &decoded); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+
+	// ValidateBundle should pass cleanly.
+	valErrs, err := store.ValidateBundle(root, true)
+	if err != nil {
+		t.Fatalf("ValidateBundle: %v", err)
+	}
+	if len(valErrs) != 0 {
+		t.Errorf("unexpected validation errors: %v", valErrs)
+	}
+
+	// Recall by territory alias "dream" -> canonical "dreams", includes discovery.
+	rec, err := store.Recall(root, "", "dream", false)
+	if err != nil {
+		t.Fatalf("Recall territory: %v", err)
+	}
+	if rec.Territory != "dreams" || rec.Hits != 4 {
+		t.Errorf("Recall territory = %+v, want territory=dreams hits=4", rec)
+	}
+	if !strings.Contains(rec.Text, "Go os.Root Jailing") {
+		t.Errorf("Recall territory missing discovery:\n%s", rec.Text)
+	}
+
+	// Recall by query.
+	qRec, err := store.Recall(root, "traversal", "", false)
+	if err != nil {
+		t.Fatalf("Recall query: %v", err)
+	}
+	if qRec.Hits == 0 || !strings.Contains(qRec.Text, "insights/go-os-root.md") {
+		t.Errorf("Recall query = %+v", qRec)
+	}
+
+	// Trace with includeRaw=true.
+	tr, err := store.Trace(root, "go-os-root", true)
+	if err != nil {
+		t.Fatalf("Trace: %v", err)
+	}
+	if !strings.Contains(tr, "https://pkg.go.dev/os#Root") || !strings.Contains(tr, "Build Go Dreams") {
+		t.Errorf("Trace output missing external source or raw step:\n%s", tr)
+	}
+
+	// Trace path traversal must fail.
+	if _, err := store.Trace(root, "../etc/passwd", false); err == nil {
+		t.Error("expected Trace traversal to fail")
+	}
+}
+
+func TestGraveyardMoveAndRevive(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	moved, err := store.MoveToGraveyard(root, "atomic-writes", "decayed \u2014 idle 8 days", "2026-11-28T00:00:00Z")
+	if err != nil || !moved {
+		t.Fatalf("MoveToGraveyard = (%v, %v), want (true, nil)", moved, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "insights", "atomic-writes.md")); !os.IsNotExist(err) {
+		t.Error("insight file should be removed from insights/")
+	}
+	gMeta, _, err := okf.ReadDoc(filepath.Join(root, "graveyard", "atomic-writes.md"))
+	if err != nil {
+		t.Fatalf("read graveyard doc: %v", err)
+	}
+	if gMeta.Status != "graveyard" || gMeta.Score != 0 {
+		t.Errorf("graveyard meta = %+v", gMeta)
+	}
+
+	boost := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	revivedPath, err := store.ReviveFromGraveyard(root, "atomic-writes", "2026-12-01T10:00:00Z", &boost)
+	if err != nil {
+		t.Fatalf("ReviveFromGraveyard: %v", err)
+	}
+	rMeta, _, err := okf.ReadDoc(revivedPath)
+	if err != nil {
+		t.Fatalf("read revived doc: %v", err)
+	}
+	if rMeta.Status != "active" || rMeta.Score < score.ActiveThreshold || rMeta.RetiredAt != "" {
+		t.Errorf("revived meta = %+v", rMeta)
+	}
+}
+
+func TestVisualizerListCardsAndReadCard(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	cards, err := store.ListCards(root, "", "dream", 0)
+	if err != nil {
+		t.Fatalf("ListCards: %v", err)
+	}
+	if len(cards) != 4 {
+		t.Fatalf("ListCards len = %d, want 4", len(cards))
+	}
+
+	insights, err := store.ListCards(root, "insights", "", 1)
+	if err != nil {
+		t.Fatalf("ListCards insights: %v", err)
+	}
+	if len(insights) != 1 || !insights[0].PromotionEligible {
+		t.Errorf("insights = %+v", insights)
+	}
+
+	detail, err := store.ReadCard(root, "insights/atomic-writes.md")
+	if err != nil {
+		t.Fatalf("ReadCard: %v", err)
+	}
+	if detail.Meta.Title != "Atomic File Writes" {
+		t.Errorf("ReadCard meta = %+v", detail.Meta)
+	}
+
+	if _, err := store.ReadCard(root, "../transcript_full.jsonl"); err == nil {
+		t.Error("expected ReadCard traversal to fail")
+	}
+}
+
+func TestDeleteCardReviveOriginalLayerAndDeleteAll(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	// 1. Delete an atlas card -> moves to graveyard/atlas--dreams.md with original_layer=atlas.
+	perm, err := store.DeleteCard(root, "atlas/dreams.md", "2026-12-02T00:00:00Z")
+	if err != nil || perm {
+		t.Fatalf("DeleteCard(atlas/dreams.md) = (%v, %v), want (false, nil)", perm, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "atlas", "dreams.md")); !os.IsNotExist(err) {
+		t.Fatal("atlas/dreams.md should be moved out of atlas/")
+	}
+	graveAtlas := filepath.Join(root, "graveyard", "atlas--dreams.md")
+	gMeta, _, err := okf.ReadDoc(graveAtlas)
+	if err != nil {
+		t.Fatalf("read graveyard atlas: %v", err)
+	}
+	if gMeta.OriginalLayer != "atlas" || gMeta.Status != "graveyard" {
+		t.Fatalf("unexpected graveyard atlas meta: %+v", gMeta)
+	}
+
+	// 2. Reviving graveyard/atlas--dreams restores it back to atlas/dreams.md.
+	restored, err := store.ReviveFromGraveyard(root, "atlas--dreams", "2026-12-02T01:00:00Z", nil)
+	if err != nil {
+		t.Fatalf("ReviveFromGraveyard(atlas--dreams): %v", err)
+	}
+	if restored != filepath.Join(root, "atlas", "dreams.md") {
+		t.Fatalf("restored path = %q, want atlas/dreams.md", restored)
+	}
+
+	// 3. DeleteAllInLayer("all") moves all active layers into graveyard/, then DeleteAllInLayer("graveyard") empties it permanently.
+	nMoved, permAll, err := store.DeleteAllInLayer(root, "all", "2026-12-02T02:00:00Z")
+	if err != nil || permAll || nMoved != 4 {
+		t.Fatalf("DeleteAllInLayer(all) = (%d, %v, %v), want (4, false, nil)", nMoved, permAll, err)
+	}
+	nPerm, isPerm, err := store.DeleteAllInLayer(root, "graveyard", "2026-12-02T03:00:00Z")
+	if err != nil || !isPerm || nPerm != 4 {
+		t.Fatalf("DeleteAllInLayer(graveyard) = (%d, %v, %v), want (4, true, nil)", nPerm, isPerm, err)
+	}
+	rem, err := store.ListDocs(filepath.Join(root, "graveyard"))
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected empty graveyard, got %d docs (err=%v)", len(rem), err)
+	}
+}

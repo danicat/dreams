@@ -1,0 +1,179 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/danicat/dreams/internal/okf"
+	"github.com/danicat/dreams/internal/store"
+)
+
+func seedTestBundle(t *testing.T, okfDir string) {
+	t.Helper()
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	// Active insight card.
+	err := okf.WriteDoc(filepath.Join(okfDir, "insights", "streaming-jsonl.md"), okf.CardMeta{
+		OKFVersion:  okf.Version,
+		Type:        "insight",
+		Origin:      "internal",
+		Status:      "active",
+		Title:       "Streaming JSONL Scanning",
+		Description: "Use bufio.Reader.ReadBytes for arbitrary line lengths.",
+		WhenToRead:  "Parsing large JSONL transcripts.",
+		Score:       75,
+		Territories: []string{"dreams"},
+	}, "# Streaming JSONL Scanning\n\nBody text.\n")
+	if err != nil {
+		t.Fatalf("write schema: %v", err)
+	}
+
+	// Archived insight card in graveyard/.
+	err = okf.WriteDoc(filepath.Join(okfDir, "graveyard", "old-pattern.md"), okf.CardMeta{
+		OKFVersion:  okf.Version,
+		Type:        "insight",
+		Origin:      "internal",
+		Status:      "archived",
+		Title:       "Old Pattern",
+		Description: "Archived pattern ready to revive.",
+		WhenToRead:  "Reviving legacy behavior.",
+		Score:       10,
+		Territories: []string{"dreams"},
+	}, "# Old Pattern\n\nArchived body.\n")
+	if err != nil {
+		t.Fatalf("write graveyard card: %v", err)
+	}
+
+	if _, err := store.RenderBundleViews(okfDir, true); err != nil {
+		t.Fatalf("RenderBundleViews: %v", err)
+	}
+}
+
+func TestCLIHookSessionStart(t *testing.T) {
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	okfDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "hook", "session-start"}, strings.NewReader(`{}`), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Not Yet Initialized") {
+		t.Fatalf("unexpected stdout: %s", stdout.String())
+	}
+}
+
+func TestCLIStatusRecallTraceReviveStatsAndSyncDryRun(t *testing.T) {
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	seedTestBundle(t, okfDir)
+
+	// 1. status --skip-transcript-check
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "--brain-dir", brainDir, "status", "--skip-transcript-check"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("status exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Insights:         1") || !strings.Contains(stdout.String(), "Graveyard:        1") {
+			t.Fatalf("unexpected status output:\n%s", stdout.String())
+		}
+	}
+
+	// 2. recall --all
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "recall", "--all"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("recall exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Streaming JSONL Scanning") {
+			t.Fatalf("unexpected recall output:\n%s", stdout.String())
+		}
+	}
+
+	// 3. trace streaming-jsonl
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "trace", "streaming-jsonl"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("trace exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "# Trace: Streaming JSONL Scanning") {
+			t.Fatalf("unexpected trace output:\n%s", stdout.String())
+		}
+	}
+
+	// 4. revive old-pattern
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "revive", "old-pattern"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("revive exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Revived old-pattern") {
+			t.Fatalf("unexpected revive output:\n%s", stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(okfDir, "insights", "old-pattern.md")); err != nil {
+			t.Fatalf("revived insight missing: %v", err)
+		}
+	}
+
+	// 5. stats --json --no-harvest
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "--brain-dir", brainDir, "stats", "--json", "--no-harvest"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("stats exit = %d, stderr = %s", code, stderr.String())
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+			t.Fatalf("invalid stats JSON: %v\n%s", err, stdout.String())
+		}
+	}
+
+	// 6. run --sync-only --dry-run
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--okf-dir", okfDir, "--brain-dir", brainDir, "run", "--sync-only", "--dry-run"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("run --sync-only --dry-run exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Dry run (sync-only)") || !strings.Contains(stdout.String(), "insights=2") {
+			t.Fatalf("unexpected sync-only dry-run output:\n%s", stdout.String())
+		}
+	}
+
+	// 7. mcp starts cleanly and exits 0 when context is cancelled
+	{
+		var stdout, stderr bytes.Buffer
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		code := runCLI(cancelCtx, []string{"--okf-dir", okfDir, "--brain-dir", brainDir, "mcp"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("mcp cancelled exit = %d, stderr = %s", code, stderr.String())
+		}
+	}
+}

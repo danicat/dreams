@@ -1,0 +1,83 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package setup
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDotEnvTemplateAndLoad(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PLUGIN_DATA", dir)
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "")
+	t.Setenv("GEMINI_API_KEY", "")
+
+	// EnsureDotEnvTemplate creates a 0600 commented template without activating credentials.
+	p, created, err := EnsureDotEnvTemplate()
+	if err != nil {
+		t.Fatalf("EnsureDotEnvTemplate: %v", err)
+	}
+	if !created {
+		t.Fatal("expected template to be created on first call")
+	}
+	if p != filepath.Join(dir, ".env") {
+		t.Fatalf("DotEnvPath = %q, want %q", p, filepath.Join(dir, ".env"))
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat .env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf(".env perm = %04o, want 0600", perm)
+	}
+
+	// Second call is idempotent and does not overwrite.
+	_, created2, err := EnsureDotEnvTemplate()
+	if err != nil || created2 {
+		t.Fatalf("second EnsureDotEnvTemplate: created=%v err=%v", created2, err)
+	}
+
+	// Write active values and verify LoadDotEnv applies them without clobbering explicit env.
+	content := strings.Join([]string{
+		"# comment",
+		"GOOGLE_GENAI_USE_ENTERPRISE=true",
+		`export GOOGLE_CLOUD_PROJECT="my-test-project"`,
+		"GOOGLE_CLOUD_LOCATION='global'",
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+
+	_, loaded, err := LoadDotEnv()
+	if err != nil || !loaded {
+		t.Fatalf("LoadDotEnv: loaded=%v err=%v", loaded, err)
+	}
+	if got := os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE"); got != "true" {
+		t.Errorf("GOOGLE_GENAI_USE_ENTERPRISE = %q, want true", got)
+	}
+	if got := os.Getenv("GOOGLE_CLOUD_PROJECT"); got != "my-test-project" {
+		t.Errorf("GOOGLE_CLOUD_PROJECT = %q, want my-test-project", got)
+	}
+	// Explicit process env must win over .env.
+	if got := os.Getenv("GOOGLE_CLOUD_LOCATION"); got != "us-central1" {
+		t.Errorf("GOOGLE_CLOUD_LOCATION = %q, want us-central1", got)
+	}
+}

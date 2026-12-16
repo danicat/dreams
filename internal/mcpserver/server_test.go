@@ -1,0 +1,549 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/danicat/dreams/internal/engine"
+	"github.com/danicat/dreams/internal/llm"
+	"github.com/danicat/dreams/internal/mcpserver"
+	"github.com/danicat/dreams/internal/okf"
+	"github.com/danicat/dreams/internal/store"
+)
+
+type fakeSkillLLM struct{}
+
+func (fakeSkillLLM) GenerateJSON(_ context.Context, req llm.JSONRequest) (llm.JSONResponse, error) {
+	if req.Grounded {
+		return llm.JSONResponse{
+			Data: map[string]any{
+				"worthy":       true,
+				"title":        "Deep Dive: Atomic Writes",
+				"description":  "OS-level durability tradeoffs for temp-file renames.",
+				"when_to_read": "Writing durable state files.",
+				"proof_tier":   "T1",
+				"surprise":     "Directory fsync is also needed after rename on ext4.",
+				"alternatives": []string{"Use sqlite WAL for structured state."},
+				"external_sources": []map[string]any{
+					{"url": "https://man7.org/linux/man-pages/man2/fsync.2.html", "title": "fsync(2) man page", "tier": "T1"},
+				},
+			},
+		}, nil
+	}
+	summary := "Teaches safe atomic file writes."
+	if strings.Contains(req.Prompt, "User feedback to apply:") {
+		summary = "Revised skill incorporating user feedback."
+	}
+	return llm.JSONResponse{
+		Data: map[string]any{
+			"skill_name":     "atomic-file-writes",
+			"skill_markdown": "---\nname: atomic-file-writes\ndescription: Safe atomic file writes.\nlicense: Apache-2.0\n---\n\n# Atomic File Writes\n\nWrite to a temp file and rename.\n",
+			"summary":        summary,
+		},
+	}, nil
+}
+
+func (fakeSkillLLM) DeepResearch(_ context.Context, _ llm.DeepResearchRequest) (llm.DeepResearchResponse, error) {
+	return llm.DeepResearchResponse{}, nil
+}
+
+func (fakeSkillLLM) ListModels(_ context.Context, prefix string) ([]llm.ModelInfo, error) {
+	return []llm.ModelInfo{
+		{ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon"},
+		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+	}, nil
+}
+
+func (fakeSkillLLM) CheckAuth(_ context.Context) llm.AuthStatus {
+	return llm.AuthStatus{Configured: true, Backend: "fake"}
+}
+
+func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server, *mcp.ClientSession, func()) {
+	t.Helper()
+	ctx := context.Background()
+	srv, err := mcpserver.New(mcpserver.Config{
+		OKFDir:   okfDir,
+		BrainDir: brainDir,
+		LLM:      fakeSkillLLM{},
+		AppHTML:  "<!doctype html><html><body>Dreams Test UI</body></html>",
+		InstallSchedule: func(hour, minute int, okfDir, binPath string) (string, error) {
+			return "installed test schedule", nil
+		},
+		UninstallSchedule: func(binPath string) (string, error) {
+			return "removed test schedule", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	srvSession, err := srv.MCPServer().Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server Connect: %v", err)
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	clientSession, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		_ = srvSession.Close()
+		t.Fatalf("client Connect: %v", err)
+	}
+
+	cleanup := func() {
+		_ = clientSession.Close()
+		_ = srvSession.Close()
+	}
+	return srv, clientSession, cleanup
+}
+
+func TestToolMetadataAndUIResource(t *testing.T) {
+	base := t.TempDir()
+	okfDir := filepath.Join(base, "dreams")
+	brainDir := filepath.Join(base, "brain")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	_, cs, cleanup := connectTestServer(t, okfDir, brainDir)
+	defer cleanup()
+
+	ctx := context.Background()
+	toolsRes, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+
+	var modelVisible []string
+	appOnlyCount := 0
+	for _, tool := range toolsRes.Tools {
+		uiMeta, _ := tool.Meta["ui"].(map[string]any)
+		if tool.Name == "open_dreams" {
+			modelVisible = append(modelVisible, tool.Name)
+			if uiMeta["resourceUri"] != mcpserver.AppResourceURI {
+				t.Errorf("open_dreams resourceUri = %v, want %s", uiMeta["resourceUri"], mcpserver.AppResourceURI)
+			}
+			agUI, _ := tool.Meta["com.google.antigravity/ui"].(map[string]any)
+			if agUI == nil {
+				t.Error("open_dreams missing com.google.antigravity/ui metadata")
+			} else {
+				eps, _ := agUI["entrypoints"].([]any)
+				if len(eps) != 1 {
+					t.Errorf("open_dreams entrypoints count = %d, want 1 (global only): %v", len(eps), eps)
+				} else if ep, _ := eps[0].(map[string]any); ep["type"] != "global" {
+					t.Errorf("open_dreams entrypoint type = %v, want global", ep["type"])
+				}
+			}
+			continue
+		}
+		vis, _ := uiMeta["visibility"].([]any)
+		if len(vis) != 1 || vis[0] != "app" {
+			t.Errorf("tool %q must have visibility [\"app\"], got %v", tool.Name, vis)
+		} else {
+			appOnlyCount++
+		}
+	}
+
+	if len(modelVisible) != 1 {
+		t.Errorf("model-visible tools = %v, want exactly [open_dreams]", modelVisible)
+	}
+	if appOnlyCount != 23 {
+		t.Errorf("app-only tool count = %d, want 23", appOnlyCount)
+	}
+
+	// Read embedded UI resource.
+	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpserver.AppResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource: %v", err)
+	}
+	if len(res.Contents) != 1 || res.Contents[0].MIMEType != mcpserver.AppMIMEType {
+		t.Fatalf("unexpected resource contents: %+v", res.Contents)
+	}
+	if !strings.Contains(res.Contents[0].Text, "Dreams Test UI") {
+		t.Errorf("unexpected UI HTML: %q", res.Contents[0].Text)
+	}
+
+	// Verify DREAMS_APP_HTML env override.
+	overridePath := filepath.Join(base, "override.html")
+	if err := os.WriteFile(overridePath, []byte("<html>Override</html>"), 0o600); err != nil {
+		t.Fatalf("write override: %v", err)
+	}
+	t.Setenv("DREAMS_APP_HTML", overridePath)
+	res2, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpserver.AppResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource override: %v", err)
+	}
+	if res2.Contents[0].Text != "<html>Override</html>" {
+		t.Errorf("override HTML = %q", res2.Contents[0].Text)
+	}
+
+	// Verify default embedded ui.AppHTML is served when Config.AppHTML is empty.
+	srvDefault, err := mcpserver.New(mcpserver.Config{OKFDir: okfDir, BrainDir: brainDir})
+	if err != nil {
+		t.Fatalf("mcpserver.New default UI: %v", err)
+	}
+	dt1, dt2 := mcp.NewInMemoryTransports()
+	dss, err := srvDefault.MCPServer().Connect(ctx, dt1, nil)
+	if err != nil {
+		t.Fatalf("default server Connect: %v", err)
+	}
+	defer func() { _ = dss.Close() }()
+	dClient := mcp.NewClient(&mcp.Implementation{Name: "default-ui-client", Version: "1.0.0"}, nil)
+	dcs, err := dClient.Connect(ctx, dt2, nil)
+	if err != nil {
+		t.Fatalf("default client Connect: %v", err)
+	}
+	defer func() { _ = dcs.Close() }()
+	t.Setenv("DREAMS_APP_HTML", "")
+	dRes, err := dcs.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpserver.AppResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource default embedded UI: %v", err)
+	}
+	if len(dRes.Contents) != 1 || !strings.Contains(dRes.Contents[0].Text, "<html") {
+		t.Errorf("embedded ui.AppHTML did not look like HTML (len=%d)", len(dRes.Contents[0].Text))
+	}
+}
+
+func TestAppToolsEndToEnd(t *testing.T) {
+	base := t.TempDir()
+	okfDir := filepath.Join(base, "dreams")
+	brainDir := filepath.Join(base, "brain")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatalf("mkdir brain: %v", err)
+	}
+
+	// Seed an insight and a graveyard card.
+	if err := okf.WriteDoc(filepath.Join(okfDir, "insights", "clean-writes.md"), okf.CardMeta{
+		Type: "insight", Origin: "internal", Title: "Clean Writes", Description: "Use atomic write.", WhenToRead: "Writing files.", Status: "active", Score: 110, Territories: []string{"dreams"},
+	}, "# Clean Writes\n\nBody."); err != nil {
+		t.Fatalf("write insight: %v", err)
+	}
+	if err := okf.WriteDoc(filepath.Join(okfDir, "graveyard", "old-pattern.md"), okf.CardMeta{
+		Type: "insight", Origin: "internal", Title: "Old Pattern", Description: "Retired.", Status: "graveyard", Score: 0, Territories: []string{"dreams"},
+	}, "# Old Pattern\n\nRetired body."); err != nil {
+		t.Fatalf("write graveyard: %v", err)
+	}
+
+	_, cs, cleanup := connectTestServer(t, okfDir, brainDir)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. open_dreams with empty args {}
+	openRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "open_dreams", Arguments: map[string]any{}})
+	if err != nil || openRes.IsError {
+		t.Fatalf("open_dreams failed: err=%v res=%+v", err, openRes)
+	}
+
+	// 2. app_get_routine + app_save_routine
+	getRout, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_routine", Arguments: map[string]any{}})
+	if err != nil || getRout.IsError {
+		t.Fatalf("app_get_routine failed: err=%v res=%+v", err, getRout)
+	}
+	cfg := engine.DefaultPipelineConfig()
+	cfg.Steps[0].Enabled = false
+	saveRout, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_save_routine",
+		Arguments: map[string]any{"routine": cfg},
+	})
+	if err != nil || saveRout.IsError {
+		t.Fatalf("app_save_routine failed: err=%v res=%+v", err, saveRout)
+	}
+
+	// 3. app_list_memory + app_read_card + app_revive_card
+	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_list_memory",
+		Arguments: map[string]any{"kind": "insights"},
+	})
+	if err != nil || listRes.IsError {
+		t.Fatalf("app_list_memory failed: err=%v res=%+v", err, listRes)
+	}
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_read_card",
+		Arguments: map[string]any{"path": "insights/clean-writes.md"},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("app_read_card failed: err=%v res=%+v", err, readRes)
+	}
+
+	revRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_revive_card",
+		Arguments: map[string]any{"slug": "old-pattern"},
+	})
+	if err != nil || revRes.IsError {
+		t.Fatalf("app_revive_card failed: err=%v res=%+v", err, revRes)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "insights", "old-pattern.md")); err != nil {
+		t.Fatalf("revived insight missing: %v", err)
+	}
+
+	// 4. app_get_stats + app_get_settings
+	statsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_stats",
+		Arguments: map[string]any{"days": 30, "harvest": false},
+	})
+	if err != nil || statsRes.IsError {
+		t.Fatalf("app_get_stats failed: err=%v res=%+v", err, statsRes)
+	}
+
+	settingsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_settings",
+		Arguments: map[string]any{},
+	})
+	if err != nil || settingsRes.IsError {
+		t.Fatalf("app_get_settings failed: err=%v res=%+v", err, settingsRes)
+	}
+
+	// 5. app_run_step (dry-run map) + app_get_run_status + app_cancel_run
+	runRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_run_step",
+		Arguments: map[string]any{"step": "map", "dry_run": true},
+	})
+	if err != nil || runRes.IsError {
+		t.Fatalf("app_run_step failed: err=%v res=%+v", err, runRes)
+	}
+
+	// Poll until completed (should finish almost instantly).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
+		if err != nil || stRes.IsError {
+			t.Fatalf("app_get_run_status failed: err=%v res=%+v", err, stRes)
+		}
+		raw, _ := json.Marshal(stRes.StructuredContent)
+		if strings.Contains(string(raw), `"completed"`) || strings.Contains(string(raw), `"failed"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	cancelRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_cancel_run", Arguments: map[string]any{}})
+	if err != nil || cancelRes.IsError {
+		t.Fatalf("app_cancel_run failed: err=%v res=%+v", err, cancelRes)
+	}
+
+	// 6. app_run_step with step="nap" (dry-run)
+	napRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_run_step",
+		Arguments: map[string]any{"step": "nap", "dry_run": true},
+	})
+	if err != nil || napRes.IsError {
+		t.Fatalf("app_run_step(nap) failed: err=%v res=%+v", err, napRes)
+	}
+	deadlineNap := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineNap) {
+		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
+		if err != nil || stRes.IsError {
+			t.Fatalf("app_get_run_status(nap) failed: err=%v res=%+v", err, stRes)
+		}
+		raw, _ := json.Marshal(stRes.StructuredContent)
+		if strings.Contains(string(raw), `"completed"`) || strings.Contains(string(raw), `"failed"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 7. app_set_schedule enable and disable
+	schedOn, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_set_schedule",
+		Arguments: map[string]any{"enabled": true, "hour": 3, "minute": 30},
+	})
+	if err != nil || schedOn.IsError {
+		t.Fatalf("app_set_schedule(enable) failed: err=%v res=%+v", err, schedOn)
+	}
+	schedOff, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_set_schedule",
+		Arguments: map[string]any{"enabled": false},
+	})
+	if err != nil || schedOff.IsError {
+		t.Fatalf("app_set_schedule(disable) failed: err=%v res=%+v", err, schedOff)
+	}
+
+	// 8. app_list_skill_drafts (candidate before draft), app_preview_skill (persists 0600 draft), app_discard_skill_draft.
+	listDrafts1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_skill_drafts", Arguments: map[string]any{}})
+	if err != nil || listDrafts1.IsError {
+		t.Fatalf("app_list_skill_drafts (initial) failed: err=%v res=%+v", err, listDrafts1)
+	}
+	ld1Raw, _ := json.Marshal(listDrafts1.StructuredContent)
+	if !strings.Contains(string(ld1Raw), `"clean-writes"`) {
+		t.Fatalf("expected clean-writes in candidates: %s", string(ld1Raw))
+	}
+
+	prevRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_preview_skill",
+		Arguments: map[string]any{"slug": "clean-writes"},
+	})
+	if err != nil || prevRes.IsError {
+		t.Fatalf("app_preview_skill failed: err=%v res=%+v", err, prevRes)
+	}
+	prevRaw, _ := json.Marshal(prevRes.StructuredContent)
+	if !strings.Contains(string(prevRaw), `"skill_name":"atomic-file-writes"`) {
+		t.Fatalf("unexpected skill preview: %s", string(prevRaw))
+	}
+	draftInfo, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "clean-writes.json"))
+	if err != nil {
+		t.Fatalf("stat persisted skill draft: %v", err)
+	}
+	if perm := draftInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("skill draft perm = %04o, want 0600", perm)
+	}
+
+	revPrevRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "app_preview_skill",
+		Arguments: map[string]any{
+			"slug":           "clean-writes",
+			"feedback":       "Make it shorter",
+			"previous_draft": "# Old draft",
+		},
+	})
+	if err != nil || revPrevRes.IsError {
+		t.Fatalf("app_preview_skill revision failed: err=%v res=%+v", err, revPrevRes)
+	}
+	revPrevRaw, _ := json.Marshal(revPrevRes.StructuredContent)
+	if !strings.Contains(string(revPrevRaw), "Revised skill") {
+		t.Fatalf("expected revised summary, got: %s", string(revPrevRaw))
+	}
+
+	listDrafts2, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_skill_drafts", Arguments: map[string]any{}})
+	if err != nil || listDrafts2.IsError {
+		t.Fatalf("app_list_skill_drafts (after draft) failed: err=%v res=%+v", err, listDrafts2)
+	}
+	ld2Raw, _ := json.Marshal(listDrafts2.StructuredContent)
+	if !strings.Contains(string(ld2Raw), `"atomic-file-writes"`) {
+		t.Fatalf("expected saved draft in list: %s", string(ld2Raw))
+	}
+
+	discRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_discard_skill_draft",
+		Arguments: map[string]any{"slug": "clean-writes"},
+	})
+	if err != nil || discRes.IsError {
+		t.Fatalf("app_discard_skill_draft failed: err=%v res=%+v", err, discRes)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "clean-writes.json")); !os.IsNotExist(err) {
+		t.Fatal("expected skill draft file to be deleted")
+	}
+
+	// 8b. app_dig_deeper runs grounded investigation and writes insights/deep-clean-writes.md with live logs.
+	digRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_dig_deeper",
+		Arguments: map[string]any{"rel_path": "insights/clean-writes.md", "focus": "ext4 durability"},
+	})
+	if err != nil || digRes.IsError {
+		t.Fatalf("app_dig_deeper failed: err=%v res=%+v", err, digRes)
+	}
+	deadlineDig := time.Now().Add(3 * time.Second)
+	var digStatusRaw string
+	for time.Now().Before(deadlineDig) {
+		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
+		if err != nil || stRes.IsError {
+			t.Fatalf("app_get_run_status(dig) failed: err=%v res=%+v", err, stRes)
+		}
+		raw, _ := json.Marshal(stRes.StructuredContent)
+		digStatusRaw = string(raw)
+		if strings.Contains(digStatusRaw, `"completed"`) || strings.Contains(digStatusRaw, `"failed"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(digStatusRaw, `"insights/deep-clean-writes.md"`) || !strings.Contains(digStatusRaw, `"logs":[`) {
+		t.Fatalf("unexpected dig_deeper run status: %s", digStatusRaw)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "insights", "deep-clean-writes.md")); err != nil {
+		t.Fatalf("expected insights/deep-clean-writes.md on disk: %v", err)
+	}
+
+	// 8c. app_list_models (live + cached) and app_get_memory_graph
+	modelsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_list_models",
+		Arguments: map[string]any{},
+	})
+	if err != nil || modelsRes.IsError {
+		t.Fatalf("app_list_models failed: err=%v res=%+v", err, modelsRes)
+	}
+	modelsRaw, _ := json.Marshal(modelsRes.StructuredContent)
+	if !strings.Contains(string(modelsRaw), `"gemini-4-neon"`) {
+		t.Fatalf("unexpected models response: %s", string(modelsRaw))
+	}
+
+	graphRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_memory_graph",
+		Arguments: map[string]any{},
+	})
+	if err != nil || graphRes.IsError {
+		t.Fatalf("app_get_memory_graph failed: err=%v res=%+v", err, graphRes)
+	}
+	graphRaw, _ := json.Marshal(graphRes.StructuredContent)
+	if !strings.Contains(string(graphRaw), `"clean-writes"`) || !strings.Contains(string(graphRaw), `"projects_dir"`) {
+		t.Fatalf("unexpected graph response: %s", string(graphRaw))
+	}
+
+	// 9. app_save_settings persists 0600 config.json and hot-reloads app preferences (Layer 1 auth is strictly host-owned).
+	saveSetRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "app_save_settings",
+		Arguments: map[string]any{
+			"default_model":        "gemini-4-neon",
+			"skill_preview_prompt": "Custom plain-English skill prompt.",
+		},
+	})
+	if err != nil || saveSetRes.IsError {
+		t.Fatalf("app_save_settings failed: err=%v res=%+v", err, saveSetRes)
+	}
+	rawSettings, _ := json.Marshal(saveSetRes.StructuredContent)
+	if !strings.Contains(string(rawSettings), `"default_model":"gemini-4-neon"`) {
+		t.Fatalf("app_save_settings missing saved default_model: %s", string(rawSettings))
+	}
+	cfgInfo, err := os.Stat(filepath.Join(okfDir, "config.json"))
+	if err != nil {
+		t.Fatalf("stat config.json: %v", err)
+	}
+	if perm := cfgInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("config.json perm = %04o, want 0600", perm)
+	}
+
+	// 10. app_delete_card moves active card to graveyard, and app_delete_all empties graveyard permanently.
+	delRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_delete_card",
+		Arguments: map[string]any{"rel_path": "insights/clean-writes.md"},
+	})
+	if err != nil || delRes.IsError {
+		t.Fatalf("app_delete_card failed: err=%v res=%+v", err, delRes)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "clean-writes.md")); err != nil {
+		t.Fatalf("expected clean-writes.md in graveyard: %v", err)
+	}
+
+	delAllRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_delete_all",
+		Arguments: map[string]any{"kind": "graveyard"},
+	})
+	if err != nil || delAllRes.IsError {
+		t.Fatalf("app_delete_all(graveyard) failed: err=%v res=%+v", err, delAllRes)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "clean-writes.md")); !os.IsNotExist(err) {
+		t.Fatal("expected graveyard to be permanently emptied")
+	}
+}

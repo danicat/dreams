@@ -1,0 +1,11 @@
+{
+  "dreams-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash ./bin/launch.sh hook session-start",
+        "timeout": 5
+      }
+    ]
+  }
+}

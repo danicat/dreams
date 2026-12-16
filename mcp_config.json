@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "dreams": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/launch.sh",
+        "mcp"
+      ],
+      "env": {
+        "DREAMS_PLUGIN_ROOT": "${PLUGIN_ROOT}"
+      },
+      "tools": {
+        "open_dreams": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+ui/node_modules/
+bin/dreams
+bin/dreams-*
+bin/dreams.tmp
+.env
+.env.*
+.DS_Store
+*.log
+*.tmp
+coverage.out

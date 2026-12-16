@@ -1,0 +1,184 @@
+---
+name: dreams
+description: >-
+  Install, configure, schedule, and operate the Dreams memory consolidation
+  engine (OKF v0.3) and Global MCP App for Antigravity. Activate when the user asks
+  about Dreams or dream memory setup, AI authentication (Gemini Developer API key
+  or Gemini Enterprise ADC), prerequisites, nightly scheduling, running consolidation or fast naps,
+  opening the Dreams UI (open_dreams), recalling project guides (atlas/) or unified
+  insights (insights/), tracing provenance to raw transcripts, reviving graveyard
+  cards, or viewing usage telemetry (stats).
+license: Apache-2.0
+metadata:
+  category: agents
+  tags: "dreams, dream, memory, okf, map-reduce, provenance, telemetry, mcp, plugin"
+---
+
+# Dreams Memory System: Zero-Context Agent Guide
+
+**Dreams** is a persistent, pull-on-demand memory and discovery system for Antigravity agents. Instead of stuffing raw chat logs into every prompt, Dreams runs a single-binary Go **Double-Diamond** pipeline over Antigravity session transcripts and external web research, storing structured Markdown cards in `~/.agents/dreams/` (override via `DREAM_OKF_DIR`):
+
+1. **Episodic (`episodes/`)**: Focused session memories (`Goal`, `Obstacles`, `Resolution`, `Quotes`, `Breakthroughs`, `Decisions`) with `[Step N]` citations and raw `transcript_full.jsonl` provenance.
+2. **Spatial (`atlas/<project>.md`)**: Per-repository architecture guides capped at 6 atomic rules (`Rule`, `Trap`, `Scope`, inline `Provenance`, disk-verified `workspace_markers`, and a `Read when` trigger).
+3. **Unified Insights (`insights/<slug>.md`)**: Combines closed-loop cross-project playbooks (`origin: internal`), gated open-loop external web research findings (`origin: external`, Proof Tiers `T1` to `T4`), and user-combined insights (`origin: merged`). Internal insights are scored deterministically (`direct` `+35`, `secondary` `+15`, cross-project `+10`, capped at `+60/day` and `200` max, `-40` disconfirmation) with 8-day exponential idle decay (`-1, -2, -4, -8, -16, -32, -64, -128`). Insights at `100+` points may include a lightweight `promotion_note` for human review.
+4. **Graveyard (`graveyard/`)**: Retired, merged, or decayed (`0` points) cards move here automatically out of active memory and can be revived later via `revive` or the MCP App.
+
+> **Strict Safety Boundary**: Dreams writes ONLY inside `~/.agents/dreams/` (plus `${PLUGIN_DATA}/.env` during explicit setup and an optional user scheduler entry when `setup --install-schedule` is requested). Dreams never mutates user repositories or external skills, plugins, or `GEMINI.md` without explicit human approval.
+
+---
+
+## Interactive UI (`open_dreams` Global MCP App)
+
+Dreams bundles a full-page **Global MCP App** exposed through a single eager tool: `open_dreams`. **Prefer `open_dreams` first** for routine configuration and interactive browsing. Call `open_dreams` (with optional `tab`, `territory`, or `card` arguments) whenever the user wants to:
+
+- Configure the nightly routine (`pipeline.json`): toggle steps on/off, pick weekdays, select models, thinking levels, and caps, and run or cancel individual steps with live logs.
+- Run an initial nap and toggle the nightly schedule (`launchd` on macOS or `crontab` on Linux).
+- Browse and filter `atlas/`, `episodes/`, `insights/`, and `graveyard/` cards in List, Tree, or Cosmos views, run **Dig deeper**, combine related insights, revive graveyard entries, or draft and track skills.
+- Inspect pull-rate telemetry and read-only auth diagnostics.
+
+> **Read-only AI credentials in the UI**: The Dreams Settings dialog never accepts or stores raw API keys from the webview iframe. Configure AI credentials on the host using the steps below before running consolidation or in-app AI actions.
+
+---
+
+## Resolving `<PLUGIN_DIR>` Portably
+
+This `SKILL.md` file lives at `<PLUGIN_DIR>/skills/dreams/SKILL.md`. Derive `<PLUGIN_DIR>` directly from the path you just read (for example `~/.gemini/config/plugins/dreams`). Invoke the Go CLI through the bundled launcher script (or directly as `dreams` if installed on `PATH`):
+
+```bash
+bash "<PLUGIN_DIR>/bin/launch.sh" <subcommand>
+```
+
+Never hardcode a specific username or checkout directory.
+
+---
+
+## 1. Installation and Prerequisites
+
+Dreams ships as a single Go binary (`dreams`) that talks directly to the Gemini Developer API or Gemini Enterprise using the official Go GenAI SDK (no Python runtime and no external CLI wrappers required).
+
+### Step 1: Run the built-in diagnostic check
+
+```bash
+bash "<PLUGIN_DIR>/bin/launch.sh" setup --check
+```
+
+`setup --check` verifies the `dreams` binary, Gemini Developer API key (`GEMINI_API_KEY` / `GOOGLE_API_KEY`) or Gemini Enterprise ADC credentials (`GOOGLE_GENAI_USE_ENTERPRISE=true`), Antigravity transcript discovery (`~/.gemini/antigravity/brain`), memory bundle initialization (`~/.agents/dreams`), and nightly scheduler status.
+
+### Step 2: Configure AI authentication (required for consolidation and in-app AI)
+
+For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), activate the dedicated **`setup-ai`** skill (`<PLUGIN_DIR>/skills/setup-ai/SKILL.md`) or run `<PLUGIN_DIR>/scripts/setup-env.sh`:
+
+- **Gemini Enterprise (Google Cloud ADC):** `bash "<PLUGIN_DIR>/scripts/setup-env.sh" --enterprise <project-id> global` (after `gcloud auth application-default login`).
+- **Gemini Developer API Key:** `bash "<PLUGIN_DIR>/scripts/setup-env.sh" --set-secret GEMINI_API_KEY` (interactive hidden prompt in the user's own terminal; never ask for API keys in chat).
+
+### Step 3: Reload the plugin and verify
+
+After updating `mcp_config.json` or `~/.agents/dreams/config.json`, reload the plugin and confirm `setup --check` passes:
+
+```bash
+agy plugin disable dreams && sleep 1 && agy plugin enable dreams
+bash "<PLUGIN_DIR>/bin/launch.sh" setup --check
+```
+
+Confirm the output shows `Auth: OK` before running an initial nap or opening the Dreams UI.
+
+---
+
+## 2. Configuration and Nightly Scheduling
+
+### Environment variables and CLI overrides
+
+| Setting | Default | Override Flag / Env Var |
+| :--- | :--- | :--- |
+| Memory bundle path | `~/.agents/dreams` | `--okf-dir <path>` or `DREAM_OKF_DIR` |
+| Transcript root | `~/.gemini/antigravity/brain` | `--brain-dir <path>` |
+| Standard pass model | `gemini-4-neon` (`medium` thinking) | `DREAM_MODEL`, `--map-model`, `--spatial-model`, `--associative-model`, `--research-model`, `--thinking-level` |
+| Deep Research agent | `deep-research-preview-04-2026` (max `2` / run) | `DREAM_DEEP_RESEARCH_AGENT`, `--deep-research-agent`, `--max-deep-research <N>`, `--no-research` |
+| Fast `--nap` model | `gemini-4-hydrogen` (`low` thinking, skips Diamond 2) | `DREAM_NAP_MODEL`, `--nap` |
+| Parallel workers | `4` | `--workers <N>` |
+| Local telemetry | Enabled (`telemetry.jsonl`) | `DREAM_DISABLE_TELEMETRY=1` |
+
+> **Thinking budget note**: Avoid high thinking budgets on large Associative Reduce passes; `medium` (on `gemini-4-neon`) or `low` (on `gemini-4-hydrogen`) completes reliably without exhausting the output token ceiling.
+
+### Bootstrapping memory on first install
+
+On a brand-new installation with an existing session history, run a **fast nap** first to build your initial `episodes/`, `atlas/`, and `insights/` bundle quickly at low quota cost:
+
+```bash
+# Preview qualifying session deltas without calling Gemini
+bash "<PLUGIN_DIR>/bin/launch.sh" run --dry-run
+
+# Fast initial bootstrap (gemini-4-hydrogen, low thinking, skips Diamond 2)
+bash "<PLUGIN_DIR>/bin/launch.sh" run --nap
+```
+
+### Scheduling automatic nightly consolidation (3:00 AM)
+
+Install (or remove) a background nightly job (`launchd` LaunchAgent on macOS, user `crontab` on Linux) that runs incremental consolidation while you sleep and logs to `~/.agents/dreams/dream.log`:
+
+```bash
+# Install nightly 3:00 AM schedule
+bash "<PLUGIN_DIR>/bin/launch.sh" setup --install-schedule --hour 3 --minute 0
+
+# Remove the nightly schedule
+bash "<PLUGIN_DIR>/bin/launch.sh" setup --uninstall-schedule
+```
+
+---
+
+## 3. Daily Usage: Reading, Searching, Tracing, and Reviving
+
+### Pulling memory during normal coding turns
+
+- At the start of every root human session, `bin/launch.sh hook session-start` reads `manifest.json` in under 5 ms (with zero LLM initialization) and injects workspace-matched `atlas/` and `insights/` entries with `Read when:` and `Covers:` triggers.
+- Always open those Markdown files with the native **`read_file`** tool (works inside read-only subagents too). Telemetry harvests `read_file` opens from transcripts automatically.
+
+### Searching and tracing provenance (`recall` and `trace`)
+
+```bash
+# Print the full root memory index
+bash "<PLUGIN_DIR>/bin/launch.sh" recall --all
+
+# Search across Atlas, Insights, Episodes, and Graveyard
+bash "<PLUGIN_DIR>/bin/launch.sh" recall mcp app roots
+
+# View one project's full architecture guide, linked insights, and recent episodes
+bash "<PLUGIN_DIR>/bin/launch.sh" recall --territory my-project
+
+# Trace any insight, atlas guide, or episode down to raw transcript turns
+bash "<PLUGIN_DIR>/bin/launch.sh" trace <slug-or-episode-id> --raw
+```
+
+### Running manual consolidation passes
+
+```bash
+# Standard incremental Double-Diamond run (Diamond 1 local + Diamond 2 gated research)
+bash "<PLUGIN_DIR>/bin/launch.sh" run
+
+# Run Diamond 2 (Research Gate + Two-Tier Sweep + Discovery Synthesis) only
+bash "<PLUGIN_DIR>/bin/launch.sh" run --research-only
+
+# Run local Diamond 1 without external research
+bash "<PLUGIN_DIR>/bin/launch.sh" run --no-research
+
+# Re-run a specific step on existing episodes without re-mapping
+bash "<PLUGIN_DIR>/bin/launch.sh" run --step spatial --territories my-api,my-cli
+bash "<PLUGIN_DIR>/bin/launch.sh" run --associative-only
+
+# Rebuild index.md and manifest.json without LLM calls
+bash "<PLUGIN_DIR>/bin/launch.sh" run --sync-only
+```
+
+### Checking health, usage telemetry, and reviving cards (`status`, `stats`, `revive`)
+
+```bash
+# Validate frontmatter, relative links, and raw transcript provenance
+bash "<PLUGIN_DIR>/bin/launch.sh" status --strict
+
+# Harvest transcript read_file opens and view SessionStart pull rates and search misses
+bash "<PLUGIN_DIR>/bin/launch.sh" stats
+bash "<PLUGIN_DIR>/bin/launch.sh" stats --days 7 --json
+
+# Revive an archived card from graveyard/ back into insights/
+bash "<PLUGIN_DIR>/bin/launch.sh" revive <slug>
+```
