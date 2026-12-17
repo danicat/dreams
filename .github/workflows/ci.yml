@@ -43,8 +43,8 @@ jobs:
         working-directory: ui
         run: npm ci && npm run build
 
-      - name: Vet and test Go packages
-        run: go vet ./... && go test -race -count=1 ./...
+      - name: Vet and test Go packages and launcher
+        run: go vet ./... && go test -race -count=1 ./... && node --test bin/launch.test.mjs
 
       - name: Cross-compile macOS, Linux, and Windows binaries
         run: |

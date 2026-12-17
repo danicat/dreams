@@ -33,28 +33,13 @@
 
 ### Option 1: Antigravity Plugin
 
-Install the `dreams` binary and the Antigravity plugin (bundles the `open_dreams` Global MCP App, `SessionStart` hook, `rules/AGENTS.md`, and `dreams` skill):
-
-**With Go (recommended: macOS, Linux, Windows):**
+Install directly as an Antigravity plugin (bundles the `open_dreams` Global MCP App, `SessionStart` hook, `rules/AGENTS.md`, and `dreams` skill):
 
 ```bash
-go install github.com/danicat/dreams/cmd/dreams@latest
 agy plugin install https://github.com/danicat/dreams
 ```
 
-Make sure `$(go env GOPATH)/bin` (typically `~/go/bin`) is on your `PATH`. The built UI (`ui/dist/index.html`) is embedded in the Go binary; no Node.js build step is required.
-
-**Without Go (prebuilt release binaries):**
-
-1. Install the plugin:
-   ```bash
-   agy plugin install https://github.com/danicat/dreams
-   ```
-2. Download the matching binary from [GitHub Releases](https://github.com/danicat/dreams/releases) (`dreams-darwin-arm64`, `dreams-darwin-amd64`, `dreams-linux-amd64`, `dreams-linux-arm64`, or `dreams-windows-amd64.exe`) into `~/.gemini/config/plugins/dreams/bin/` (or onto your `PATH` as `dreams`).
-3. On macOS or Linux, mark it executable:
-   ```bash
-   chmod +x ~/.gemini/config/plugins/dreams/bin/dreams-*
-   ```
+No Go toolchain or manual binary download is required. On first launch, the launcher automatically downloads and SHA-256-verifies the matching release binary for macOS (`arm64`/`amd64`), Linux (`amd64`/`arm64`), or Windows (`amd64`) from [GitHub Releases](https://github.com/danicat/dreams/releases) and caches it in `bin/`. Local source builds (`go build -o bin/dreams ./cmd/dreams`) always take priority without hitting the network.
 
 ### Configuring AI Authentication
 

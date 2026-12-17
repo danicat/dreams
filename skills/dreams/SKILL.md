@@ -58,14 +58,13 @@ Dreams ships as a single Go binary (`dreams`) that talks directly to the Gemini 
 
 ### Installing on a clean machine
 
-Install the compiled `dreams` binary (on `PATH` or inside `<PLUGIN_DIR>/bin/`) and the Antigravity plugin:
+Install directly as an Antigravity plugin (no Go toolchain required):
 
 ```bash
-go install github.com/danicat/dreams/cmd/dreams@latest
 agy plugin install https://github.com/danicat/dreams
 ```
 
-Without Go installed, run `agy plugin install https://github.com/danicat/dreams`, then download the matching binary from [GitHub Releases](https://github.com/danicat/dreams/releases) (`dreams-darwin-arm64`, `dreams-darwin-amd64`, `dreams-linux-amd64`, `dreams-linux-arm64`, or `dreams-windows-amd64.exe`) into `<PLUGIN_DIR>/bin/` (`chmod +x` on macOS/Linux) or onto `PATH`.
+On first run, `bin/launch.mjs` automatically downloads and SHA-256-verifies the matching release binary from [GitHub Releases](https://github.com/danicat/dreams/releases) for macOS, Linux, or Windows and caches it in `<PLUGIN_DIR>/bin/`. Local builds (`go build -o <PLUGIN_DIR>/bin/dreams ./cmd/dreams`) take priority without network access.
 
 ### Step 1: Run the built-in diagnostic check
 

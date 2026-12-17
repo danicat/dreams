@@ -43,7 +43,7 @@ jobs:
         run: npm ci && npm run build
 
       - name: Run tests
-        run: go vet ./... && go test -race -count=1 ./...
+        run: go vet ./... && go test -race -count=1 ./... && node --test bin/launch.test.mjs
 
       - name: Build cross-platform release binaries
         run: |
