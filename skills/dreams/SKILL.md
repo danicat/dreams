@@ -36,7 +36,7 @@ Dreams bundles a full-page **Global MCP App** exposed through a single eager too
 - Browse and filter `atlas/`, `episodes/`, `insights/`, and `graveyard/` cards in List, Tree, or Cosmos views, run **Dig deeper**, combine related insights, revive graveyard entries, or draft and track skills.
 - Inspect pull-rate telemetry and read-only auth diagnostics.
 
-> **Read-only AI credentials in the UI**: The Dreams Settings dialog never accepts or stores raw API keys from the webview iframe. Configure AI credentials on the host using the steps below before running consolidation or in-app AI actions.
+> **AI credentials boundary**: Raw API keys are never accepted in the webview iframe or chat. Opening Dreams without a valid `${PLUGIN_DATA}/.env` shows the **Configure AI support** screen, where you can save and test Gemini Enterprise (Project ID + Location using Google Cloud ADC) or view the exact `.env` path and click **Refresh** to validate an API key.
 
 ---
 
@@ -56,6 +56,17 @@ Never hardcode a specific username or checkout directory.
 
 Dreams ships as a single Go binary (`dreams`) that talks directly to the Gemini Developer API or Gemini Enterprise using the official Go GenAI SDK (no Python runtime and no external CLI wrappers required).
 
+### Installing on a clean machine
+
+Install the compiled `dreams` binary (on `PATH` or inside `<PLUGIN_DIR>/bin/`) and the Antigravity plugin:
+
+```bash
+go install github.com/danicat/dreams/cmd/dreams@latest
+agy plugin install https://github.com/danicat/dreams
+```
+
+Without Go installed, run `agy plugin install https://github.com/danicat/dreams`, then download the matching binary from [GitHub Releases](https://github.com/danicat/dreams/releases) (`dreams-darwin-arm64`, `dreams-darwin-amd64`, `dreams-linux-amd64`, `dreams-linux-arm64`, or `dreams-windows-amd64.exe`) into `<PLUGIN_DIR>/bin/` (`chmod +x` on macOS/Linux) or onto `PATH`.
+
 ### Step 1: Run the built-in diagnostic check
 
 ```bash
@@ -66,21 +77,20 @@ node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 
 ### Step 2: Configure AI authentication (required for consolidation and in-app AI)
 
-For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), activate the dedicated **`setup-ai`** skill (`<PLUGIN_DIR>/skills/setup-ai/SKILL.md`) or run `<PLUGIN_DIR>/scripts/setup-env.sh`:
+For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), use the **Configure AI support** screen in Dreams, activate the bundled **`setup-ai`** skill (`<PLUGIN_DIR>/skills/setup-ai/SKILL.md`), or run `setup auth`:
 
 - **Gemini Enterprise (Google Cloud ADC):** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --enterprise <project-id> --location global` (after `gcloud auth application-default login`).
 - **Gemini Developer API Key:** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --set-secret GEMINI_API_KEY` (interactive hidden prompt in the user's own terminal; never ask for API keys in chat).
 
-### Step 3: Reload the plugin and verify
+### Step 3: Verify
 
-After updating `mcp_config.json` or `~/.agents/dreams/config.json`, reload the plugin and confirm `setup --check` passes:
+After updating `${PLUGIN_DATA}/.env`, click **Refresh** / **Test** in the Dreams UI (or verify from the CLI):
 
 ```bash
-agy plugin disable dreams && sleep 1 && agy plugin enable dreams
 node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 ```
 
-Confirm the output shows `Auth: OK` before running an initial nap or opening the Dreams UI.
+Confirm the output shows `Gemini auth: OK` before running an initial nap or opening the Dreams UI.
 
 ---
 

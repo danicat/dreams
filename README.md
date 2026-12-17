@@ -33,36 +33,48 @@
 
 ### Option 1: Antigravity Plugin
 
-Install directly as an Antigravity plugin (bundles the `open_dreams` Global MCP App, `SessionStart` hook, `rules/AGENTS.md`, and `dreams` skill):
+Install the `dreams` binary and the Antigravity plugin (bundles the `open_dreams` Global MCP App, `SessionStart` hook, `rules/AGENTS.md`, and `dreams` skill):
+
+**With Go (recommended: macOS, Linux, Windows):**
 
 ```bash
+go install github.com/danicat/dreams/cmd/dreams@latest
 agy plugin install https://github.com/danicat/dreams
 ```
 
+Make sure `$(go env GOPATH)/bin` (typically `~/go/bin`) is on your `PATH`. The built UI (`ui/dist/index.html`) is embedded in the Go binary; no Node.js build step is required.
+
+**Without Go (prebuilt release binaries):**
+
+1. Install the plugin:
+   ```bash
+   agy plugin install https://github.com/danicat/dreams
+   ```
+2. Download the matching binary from [GitHub Releases](https://github.com/danicat/dreams/releases) (`dreams-darwin-arm64`, `dreams-darwin-amd64`, `dreams-linux-amd64`, `dreams-linux-arm64`, or `dreams-windows-amd64.exe`) into `~/.gemini/config/plugins/dreams/bin/` (or onto your `PATH` as `dreams`).
+3. On macOS or Linux, mark it executable:
+   ```bash
+   chmod +x ~/.gemini/config/plugins/dreams/bin/dreams-*
+   ```
+
 ### Configuring AI Authentication
 
-Dreams keeps credentials strictly out of the webview iframe and out of chat transcripts. Store credentials in `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), which survives plugin updates and is loaded automatically by GUI-launched MCP servers, CLI commands, and nightly jobs.
+Dreams stores credentials in `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), which survives plugin updates and is shared by the MCP App, CLI commands, and nightly scheduled jobs. Raw API keys are never entered in the UI or pasted into chat.
 
 > **Why separate credentials from Antigravity?** Dreams runs unattended at 3:00 AM via your OS scheduler (even when the Antigravity App is closed), uses parallel workers with strict JSON schemas for deterministic scoring, works standalone via `go install`, and avoids spawning nightly chat threads in your sidebar. Antigravity also does not currently expose MCP `sampling/createMessage` to MCP Apps, so Dreams calls the Gemini API directly with your chosen project or key.
 
-Click the **"Set up AI features for Dreams"** prompt on the plugin page for guided setup, or run `dreams setup auth`:
+When you open **Dreams** in Antigravity without credentials configured, the **Configure AI support** screen prompts you to choose a backend (reopen it anytime from **Settings** -> **Configure AI support**):
 
-**Option A: Gemini Enterprise with Google Cloud ADC (recommended, no static API keys)**
+- **Gemini Enterprise / Vertex AI (recommended, no static API keys)**: Run `gcloud auth application-default login` once in your terminal, enter your Google Cloud Project ID and Location (`global`), click **Save**, click **Test**, then **Continue**.
+- **API Key (Google AI Studio)**: Add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-key>` to the displayed `.env` path, click **Refresh** to verify the key, then **Continue**.
 
-1. Sign in once in your shell:
-   ```bash
-   gcloud auth application-default login
-   ```
-2. Save your project and location to `${PLUGIN_DATA}/.env` (`0600`):
-   ```bash
-   dreams setup auth --enterprise <your-gcp-project-id> --location global
-   ```
-
-**Option B: Gemini Developer API Key (Google AI Studio)**
-
-Run the silent terminal prompt (input is hidden; never paste API keys in chat):
+You can also configure credentials from the terminal:
 
 ```bash
+# Option A: Gemini Enterprise with Google Cloud ADC
+gcloud auth application-default login
+dreams setup auth --enterprise <your-gcp-project-id> --location global
+
+# Option B: Gemini Developer API Key (hidden prompt)
 dreams setup auth --set-secret GEMINI_API_KEY
 ```
 
