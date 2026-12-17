@@ -26,6 +26,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/term"
+
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/hook"
 	"github.com/danicat/dreams/internal/mcpserver"
@@ -563,11 +565,15 @@ func cmdStatus(args []string, okfDir, brainDir string, stdout, stderr io.Writer)
 }
 
 func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "auth" {
+		return cmdSetupAuth(ctx, args[1:], okfDir, brainDir, stdout, stderr)
+	}
+
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	check := fs.Bool("check", false, "Run setup diagnostic checks (default)")
-	installSched := fs.Bool("install-schedule", false, "Install nightly launchd (macOS) or crontab (Linux) schedule")
+	installSched := fs.Bool("install-schedule", false, "Install nightly launchd (macOS), crontab (Linux), or Task Scheduler (Windows) job")
 	uninstallSched := fs.Bool("uninstall-schedule", false, "Remove nightly schedule")
 	hour := fs.Int("hour", 3, "Scheduled run hour (0-23)")
 	minute := fs.Int("minute", 0, "Scheduled run minute (0-59)")
@@ -619,6 +625,96 @@ func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdou
 		return 1
 	}
 	return 0
+}
+
+func cmdSetupAuth(ctx context.Context, args []string, okfDir, brainDir string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("setup auth", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	showPath := fs.Bool("path", false, "Print resolved ${PLUGIN_DATA}/.env path")
+	initTpl := fs.Bool("init", false, "Create a commented 0600 .env template if absent")
+	enterprise := fs.String("enterprise", "", "Configure Gemini Enterprise (Google Cloud ADC) with Project ID")
+	location := fs.String("location", "global", "Google Cloud location for Gemini Enterprise (default: global)")
+	setSecret := fs.String("set-secret", "", "Prompt interactively (hidden input) for a secret variable and save to .env")
+	check := fs.Bool("check", false, "Verify active credentials")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	switch {
+	case *showPath:
+		fmt.Fprintln(stdout, setup.DotEnvPath())
+		return 0
+	case *initTpl:
+		p, _, err := setup.EnsureDotEnvTemplate()
+		if err != nil {
+			fmt.Fprintf(stderr, "init .env error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Initialized %s\n", p)
+		return 0
+	case strings.TrimSpace(*enterprise) != "":
+		loc := strings.TrimSpace(*location)
+		if fs.NArg() > 0 && strings.TrimSpace(fs.Arg(0)) != "" {
+			loc = strings.TrimSpace(fs.Arg(0))
+		}
+		p, err := setup.WriteEnterpriseDotEnv(*enterprise, loc)
+		if err != nil {
+			fmt.Fprintf(stderr, "enterprise setup error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Saved Gemini Enterprise configuration to %s (project=%s, location=%s)\n", p, strings.TrimSpace(*enterprise), loc)
+		home, _ := os.UserHomeDir()
+		adcPath := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+		if _, err := os.Stat(adcPath); err != nil && strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")) == "" {
+			fmt.Fprintln(stdout, "Note: Application Default Credentials not found yet. Run: gcloud auth application-default login")
+		}
+		return 0
+	case strings.TrimSpace(*setSecret) != "":
+		varName := strings.TrimSpace(*setSecret)
+		fd := int(os.Stdin.Fd())
+		if !term.IsTerminal(fd) {
+			fmt.Fprintln(stderr, "Error: --set-secret must be run interactively in your own terminal so secrets never pass through chat or command arguments.")
+			return 2
+		}
+		fmt.Fprintf(stdout, "Enter value for %s (input hidden): ", varName)
+		raw, err := term.ReadPassword(fd)
+		fmt.Fprintln(stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "read secret error: %v\n", err)
+			return 1
+		}
+		val := strings.TrimSpace(string(raw))
+		for i := range raw {
+			raw[i] = 0
+		}
+		if val == "" {
+			fmt.Fprintln(stderr, "Error: empty value rejected; .env unchanged.")
+			return 2
+		}
+		if varName == "GEMINI_API_KEY" || varName == "GOOGLE_API_KEY" {
+			if _, err := setup.UpsertDotEnvVar("GOOGLE_GENAI_USE_ENTERPRISE", "false"); err != nil {
+				fmt.Fprintf(stderr, "update .env error: %v\n", err)
+				return 1
+			}
+		}
+		p, err := setup.UpsertDotEnvVar(varName, val)
+		if err != nil {
+			fmt.Fprintf(stderr, "save secret error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Saved %s to %s\n", varName, p)
+		return 0
+	case *check:
+		return cmdSetup(ctx, []string{"--check"}, okfDir, brainDir, stdout, stderr)
+	default:
+		fs.Usage()
+		return 2
+	}
 }
 
 func cmdMCP(ctx context.Context, okfDir, brainDir string, stderr io.Writer) int {

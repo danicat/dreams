@@ -45,7 +45,7 @@ Dreams bundles a full-page **Global MCP App** exposed through a single eager too
 This `SKILL.md` file lives at `<PLUGIN_DIR>/skills/dreams/SKILL.md`. Derive `<PLUGIN_DIR>` directly from the path you just read (for example `~/.gemini/config/plugins/dreams`). Invoke the Go CLI through the bundled launcher script (or directly as `dreams` if installed on `PATH`):
 
 ```bash
-bash "<PLUGIN_DIR>/bin/launch.sh" <subcommand>
+node "<PLUGIN_DIR>/bin/launch.mjs" <subcommand>
 ```
 
 Never hardcode a specific username or checkout directory.
@@ -59,7 +59,7 @@ Dreams ships as a single Go binary (`dreams`) that talks directly to the Gemini 
 ### Step 1: Run the built-in diagnostic check
 
 ```bash
-bash "<PLUGIN_DIR>/bin/launch.sh" setup --check
+node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 ```
 
 `setup --check` verifies the `dreams` binary, Gemini Developer API key (`GEMINI_API_KEY` / `GOOGLE_API_KEY`) or Gemini Enterprise ADC credentials (`GOOGLE_GENAI_USE_ENTERPRISE=true`), Antigravity transcript discovery (`~/.gemini/antigravity/brain`), memory bundle initialization (`~/.agents/dreams`), and nightly scheduler status.
@@ -68,8 +68,8 @@ bash "<PLUGIN_DIR>/bin/launch.sh" setup --check
 
 For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), activate the dedicated **`setup-ai`** skill (`<PLUGIN_DIR>/skills/setup-ai/SKILL.md`) or run `<PLUGIN_DIR>/scripts/setup-env.sh`:
 
-- **Gemini Enterprise (Google Cloud ADC):** `bash "<PLUGIN_DIR>/scripts/setup-env.sh" --enterprise <project-id> global` (after `gcloud auth application-default login`).
-- **Gemini Developer API Key:** `bash "<PLUGIN_DIR>/scripts/setup-env.sh" --set-secret GEMINI_API_KEY` (interactive hidden prompt in the user's own terminal; never ask for API keys in chat).
+- **Gemini Enterprise (Google Cloud ADC):** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --enterprise <project-id> --location global` (after `gcloud auth application-default login`).
+- **Gemini Developer API Key:** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --set-secret GEMINI_API_KEY` (interactive hidden prompt in the user's own terminal; never ask for API keys in chat).
 
 ### Step 3: Reload the plugin and verify
 
@@ -77,7 +77,7 @@ After updating `mcp_config.json` or `~/.agents/dreams/config.json`, reload the p
 
 ```bash
 agy plugin disable dreams && sleep 1 && agy plugin enable dreams
-bash "<PLUGIN_DIR>/bin/launch.sh" setup --check
+node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 ```
 
 Confirm the output shows `Auth: OK` before running an initial nap or opening the Dreams UI.
@@ -106,22 +106,22 @@ On a brand-new installation with an existing session history, run a **fast nap**
 
 ```bash
 # Preview qualifying session deltas without calling Gemini
-bash "<PLUGIN_DIR>/bin/launch.sh" run --dry-run
+node "<PLUGIN_DIR>/bin/launch.mjs" run --dry-run
 
 # Fast initial bootstrap (gemini-4-hydrogen, low thinking, skips Diamond 2)
-bash "<PLUGIN_DIR>/bin/launch.sh" run --nap
+node "<PLUGIN_DIR>/bin/launch.mjs" run --nap
 ```
 
 ### Scheduling automatic nightly consolidation (3:00 AM)
 
-Install (or remove) a background nightly job (`launchd` LaunchAgent on macOS, user `crontab` on Linux) that runs incremental consolidation while you sleep and logs to `~/.agents/dreams/dream.log`:
+Install (or remove) a background nightly job (`launchd` on macOS, user `crontab` on Linux, Task Scheduler on Windows) that runs incremental consolidation while you sleep and logs to `~/.agents/dreams/dream.log`:
 
 ```bash
 # Install nightly 3:00 AM schedule
-bash "<PLUGIN_DIR>/bin/launch.sh" setup --install-schedule --hour 3 --minute 0
+node "<PLUGIN_DIR>/bin/launch.mjs" setup --install-schedule --hour 3 --minute 0
 
 # Remove the nightly schedule
-bash "<PLUGIN_DIR>/bin/launch.sh" setup --uninstall-schedule
+node "<PLUGIN_DIR>/bin/launch.mjs" setup --uninstall-schedule
 ```
 
 ---
@@ -130,55 +130,55 @@ bash "<PLUGIN_DIR>/bin/launch.sh" setup --uninstall-schedule
 
 ### Pulling memory during normal coding turns
 
-- At the start of every root human session, `bin/launch.sh hook session-start` reads `manifest.json` in under 5 ms (with zero LLM initialization) and injects workspace-matched `atlas/` and `insights/` entries with `Read when:` and `Covers:` triggers.
+- At the start of every root human session, `node ./bin/launch.mjs hook session-start` reads `manifest.json` in under 5 ms (with zero LLM initialization) and injects workspace-matched `atlas/` and `insights/` entries with `Read when:` and `Covers:` triggers.
 - Always open those Markdown files with the native **`read_file`** tool (works inside read-only subagents too). Telemetry harvests `read_file` opens from transcripts automatically.
 
 ### Searching and tracing provenance (`recall` and `trace`)
 
 ```bash
 # Print the full root memory index
-bash "<PLUGIN_DIR>/bin/launch.sh" recall --all
+node "<PLUGIN_DIR>/bin/launch.mjs" recall --all
 
 # Search across Atlas, Insights, Episodes, and Graveyard
-bash "<PLUGIN_DIR>/bin/launch.sh" recall mcp app roots
+node "<PLUGIN_DIR>/bin/launch.mjs" recall mcp app roots
 
 # View one project's full architecture guide, linked insights, and recent episodes
-bash "<PLUGIN_DIR>/bin/launch.sh" recall --territory my-project
+node "<PLUGIN_DIR>/bin/launch.mjs" recall --territory my-project
 
 # Trace any insight, atlas guide, or episode down to raw transcript turns
-bash "<PLUGIN_DIR>/bin/launch.sh" trace <slug-or-episode-id> --raw
+node "<PLUGIN_DIR>/bin/launch.mjs" trace <slug-or-episode-id> --raw
 ```
 
 ### Running manual consolidation passes
 
 ```bash
 # Standard incremental Double-Diamond run (Diamond 1 local + Diamond 2 gated research)
-bash "<PLUGIN_DIR>/bin/launch.sh" run
+node "<PLUGIN_DIR>/bin/launch.mjs" run
 
 # Run Diamond 2 (Research Gate + Two-Tier Sweep + Discovery Synthesis) only
-bash "<PLUGIN_DIR>/bin/launch.sh" run --research-only
+node "<PLUGIN_DIR>/bin/launch.mjs" run --research-only
 
 # Run local Diamond 1 without external research
-bash "<PLUGIN_DIR>/bin/launch.sh" run --no-research
+node "<PLUGIN_DIR>/bin/launch.mjs" run --no-research
 
 # Re-run a specific step on existing episodes without re-mapping
-bash "<PLUGIN_DIR>/bin/launch.sh" run --step spatial --territories my-api,my-cli
-bash "<PLUGIN_DIR>/bin/launch.sh" run --associative-only
+node "<PLUGIN_DIR>/bin/launch.mjs" run --step spatial --territories my-api,my-cli
+node "<PLUGIN_DIR>/bin/launch.mjs" run --associative-only
 
 # Rebuild index.md and manifest.json without LLM calls
-bash "<PLUGIN_DIR>/bin/launch.sh" run --sync-only
+node "<PLUGIN_DIR>/bin/launch.mjs" run --sync-only
 ```
 
 ### Checking health, usage telemetry, and reviving cards (`status`, `stats`, `revive`)
 
 ```bash
 # Validate frontmatter, relative links, and raw transcript provenance
-bash "<PLUGIN_DIR>/bin/launch.sh" status --strict
+node "<PLUGIN_DIR>/bin/launch.mjs" status --strict
 
 # Harvest transcript read_file opens and view SessionStart pull rates and search misses
-bash "<PLUGIN_DIR>/bin/launch.sh" stats
-bash "<PLUGIN_DIR>/bin/launch.sh" stats --days 7 --json
+node "<PLUGIN_DIR>/bin/launch.mjs" stats
+node "<PLUGIN_DIR>/bin/launch.mjs" stats --days 7 --json
 
 # Revive an archived card from graveyard/ back into insights/
-bash "<PLUGIN_DIR>/bin/launch.sh" revive <slug>
+node "<PLUGIN_DIR>/bin/launch.mjs" revive <slug>
 ```

@@ -31,9 +31,11 @@ type recordedCall struct {
 }
 
 type fakeRunner struct {
-	calls   []recordedCall
-	crontab string
-	failOn  string
+	calls        []recordedCall
+	crontab      string
+	schtasksOut  string
+	schtasksErr  error
+	failOn       string
 }
 
 func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...string) (string, string, error) {
@@ -47,6 +49,28 @@ func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...s
 	if name == "crontab" && len(args) == 1 && args[0] == "-" {
 		f.crontab = stdin
 		return "", "", nil
+	}
+	if name == "schtasks" && len(args) > 0 {
+		switch args[0] {
+		case "/Create":
+			st := "03:00:00"
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "/ST" {
+					st = args[i+1] + ":00"
+				}
+			}
+			f.schtasksOut = "TaskName: \\" + defaultWindowsTaskName + "\nStart Time: " + st + "\n"
+			f.schtasksErr = nil
+			return "SUCCESS", "", nil
+		case "/Query":
+			if f.schtasksErr != nil || f.schtasksOut == "" {
+				return "", "ERROR: The system cannot find the file specified.", fmt.Errorf("exit 1")
+			}
+			return f.schtasksOut, "", nil
+		case "/Delete":
+			f.schtasksOut = ""
+			return "SUCCESS", "", nil
+		}
 	}
 	return "", "", nil
 }
@@ -247,5 +271,51 @@ func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
 	}
 	if !strings.Contains(runner.crontab, "/usr/bin/backup") {
 		t.Fatalf("unrelated crontab entry lost after uninstall:\n%s", runner.crontab)
+	}
+}
+
+func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
+	runner := &fakeRunner{}
+	okfDir := `C:\Users\dev\.agents\dreams`
+	binPath := `C:\Users\dev\bin\dreams.exe`
+
+	msg, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    3,
+		Minute:  45,
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "windows",
+		HomeDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("InstallScheduleWith(windows) error: %v", err)
+	}
+	if !strings.Contains(msg, "03:45") || !strings.Contains(msg, defaultWindowsTaskName) {
+		t.Fatalf("unexpected schtasks install message: %s", msg)
+	}
+
+	res := Check(context.Background(), Config{
+		OKFDir:  t.TempDir(),
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "windows",
+		HomeDir: t.TempDir(),
+	})
+	if !res.ScheduleConfigured || res.ScheduleBackend != "schtasks" || res.ScheduleHour != 3 || res.ScheduleMinute != 45 {
+		t.Fatalf("Check(windows) did not detect schtasks schedule: %+v", res)
+	}
+
+	umsg, err := UninstallScheduleWith(context.Background(), ScheduleOptions{
+		BinPath: binPath,
+		Runner:  runner,
+		GOOS:    "windows",
+		HomeDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("UninstallScheduleWith(windows) error: %v", err)
+	}
+	if !strings.Contains(umsg, "Removed Windows Task Scheduler") {
+		t.Fatalf("unexpected schtasks uninstall message: %s", umsg)
 	}
 }

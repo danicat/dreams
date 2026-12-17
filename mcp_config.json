@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "dreams": {
-      "command": "bash",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/bin/launch.sh",
+        "${PLUGIN_ROOT}/bin/launch.mjs",
         "mcp"
       ],
       "env": {

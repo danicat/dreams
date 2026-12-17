@@ -36,9 +36,10 @@ import (
 )
 
 const (
-	scheduleTimeout    = 30 * time.Second
-	defaultLaunchLabel = "com.antigravity.dreams"
-	crontabMarker      = "# antigravity-dreams"
+	scheduleTimeout        = 30 * time.Second
+	defaultLaunchLabel     = "com.antigravity.dreams"
+	defaultWindowsTaskName = "AntigravityDreams"
+	crontabMarker          = "# antigravity-dreams"
 )
 
 // CmdRunner executes external system commands (launchctl, crontab).
@@ -153,7 +154,8 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	schedStatus := "not configured"
 	schedPath := ""
 
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		backend = "launchd"
 		if found := discoverMacOSPlist(home, binPath); found != "" {
 			schedConfigured = true
@@ -163,7 +165,19 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 				schedHour, schedMinute = h, m
 			}
 		}
-	} else {
+	case "windows":
+		backend = "schtasks"
+		tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
+		defer cancel()
+		stdout, _, err := runner.Run(tctx, "", "schtasks", "/Query", "/TN", defaultWindowsTaskName, "/FO", "LIST", "/V")
+		if err == nil && strings.Contains(stdout, defaultWindowsTaskName) {
+			schedConfigured = true
+			schedStatus = "configured (schtasks)"
+			if h, m, ok := parseSchtasksStartTime(stdout); ok {
+				schedHour, schedMinute = h, m
+			}
+		}
+	default:
 		tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
 		defer cancel()
 		stdout, _, _ := runner.Run(tctx, "", "crontab", "-l")
@@ -279,10 +293,14 @@ func InstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, err
 		}
 	}
 
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return installMacOSSchedule(ctx, runner, home, opts.UID, hour, minute, opts.OKFDir, opts.BinPath)
+	case "windows":
+		return installWindowsSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath)
+	default:
+		return installCrontabSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath)
 	}
-	return installCrontabSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath)
 }
 
 // UninstallSchedule removes the Dreams nightly schedule for binPath.
@@ -320,10 +338,14 @@ func UninstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, e
 		}
 	}
 
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return uninstallMacOSSchedule(ctx, runner, home, opts.UID, opts.BinPath)
+	case "windows":
+		return uninstallWindowsSchedule(ctx, runner)
+	default:
+		return uninstallCrontabSchedule(ctx, runner)
 	}
-	return uninstallCrontabSchedule(ctx, runner)
 }
 
 func installMacOSSchedule(
@@ -630,4 +652,79 @@ func parseCrontabScheduleTime(line string) (hour, minute int, ok bool) {
 		return 0, 0, false
 	}
 	return clamp(h, 0, 23), clamp(m, 0, 59), true
+}
+
+func installWindowsSchedule(
+	ctx context.Context,
+	runner CmdRunner,
+	hour, minute int,
+	okfDir, binPath string,
+) (string, error) {
+	if strings.Contains(binPath, `"`) || strings.Contains(okfDir, `"`) {
+		return "", fmt.Errorf("invalid double quote in schedule path")
+	}
+	startTime := fmt.Sprintf("%02d:%02d", hour, minute)
+	taskRun := fmt.Sprintf(`"%s" --okf-dir "%s" run`, binPath, okfDir)
+
+	tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
+	defer cancel()
+	_, stderr, err := runner.Run(
+		tctx, "", "schtasks",
+		"/Create", "/F",
+		"/SC", "DAILY",
+		"/ST", startTime,
+		"/TN", defaultWindowsTaskName,
+		"/TR", taskRun,
+	)
+	if err != nil {
+		return "", fmt.Errorf("schtasks /Create failed: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+	return fmt.Sprintf("Installed Windows Task Scheduler job %s (daily at %s).", defaultWindowsTaskName, startTime), nil
+}
+
+func uninstallWindowsSchedule(ctx context.Context, runner CmdRunner) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
+	defer cancel()
+	_, stderr, err := runner.Run(tctx, "", "schtasks", "/Delete", "/F", "/TN", defaultWindowsTaskName)
+	if err != nil {
+		if strings.Contains(strings.ToLower(stderr), "cannot find") || strings.Contains(strings.ToLower(stderr), "does not exist") {
+			return "No Dreams Windows Task Scheduler job found to remove.", nil
+		}
+		return "", fmt.Errorf("schtasks /Delete failed: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+	return fmt.Sprintf("Removed Windows Task Scheduler job %s.", defaultWindowsTaskName), nil
+}
+
+func parseSchtasksStartTime(stdout string) (hour, minute int, ok bool) {
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToLower(trimmed), "start time:") {
+			continue
+		}
+		val := strings.TrimSpace(trimmed[len("start time:"):])
+		// Handle "03:30:00", "3:30:00 AM", or "03:30".
+		fields := strings.Fields(val)
+		if len(fields) == 0 {
+			continue
+		}
+		parts := strings.Split(fields[0], ":")
+		if len(parts) < 2 {
+			continue
+		}
+		h, errH := strconv.Atoi(parts[0])
+		m, errM := strconv.Atoi(parts[1])
+		if errH != nil || errM != nil {
+			continue
+		}
+		if len(fields) >= 2 {
+			ampm := strings.ToUpper(fields[1])
+			if ampm == "PM" && h < 12 {
+				h += 12
+			} else if ampm == "AM" && h == 12 {
+				h = 0
+			}
+		}
+		return clamp(h, 0, 23), clamp(m, 0, 59), true
+	}
+	return 0, 0, false
 }

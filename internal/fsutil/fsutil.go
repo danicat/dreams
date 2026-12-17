@@ -23,8 +23,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	"golang.org/x/sys/unix"
 )
 
 // EnsureBundleDirs creates root and every listed layer subdirectory with 0700 permissions.
@@ -152,27 +150,19 @@ func Lock(lockPath string) (unlock func() error, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", lockPath, err)
 	}
-	fd := int(f.Fd())
-	for {
-		err = unix.Flock(fd, unix.LOCK_EX)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("flock %q: %w", lockPath, err)
-		}
-		break
+	if err := lockFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock %q: %w", lockPath, err)
 	}
 
 	var once sync.Once
 	var unlockErr error
 	return func() error {
 		once.Do(func() {
-			uErr := unix.Flock(fd, unix.LOCK_UN)
+			uErr := unlockFile(f)
 			cErr := f.Close()
 			if uErr != nil {
-				unlockErr = fmt.Errorf("funlock %q: %w", lockPath, uErr)
+				unlockErr = fmt.Errorf("unlock %q: %w", lockPath, uErr)
 			} else if cErr != nil {
 				unlockErr = fmt.Errorf("close lock file %q: %w", lockPath, cErr)
 			}

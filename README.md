@@ -43,7 +43,7 @@ agy plugin install https://github.com/danicat/dreams
 
 Dreams keeps credentials strictly out of the webview iframe and out of chat transcripts. Store credentials in `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), which survives plugin updates and is loaded automatically by GUI-launched MCP servers, CLI commands, and nightly jobs.
 
-Click the **"Set up AI features for Dreams"** prompt on the plugin page for guided setup, or run `bash scripts/setup-env.sh`:
+Click the **"Set up AI features for Dreams"** prompt on the plugin page for guided setup, or run `dreams setup auth`:
 
 **Option A: Gemini Enterprise with Google Cloud ADC (recommended, no static API keys)**
 
@@ -53,7 +53,7 @@ Click the **"Set up AI features for Dreams"** prompt on the plugin page for guid
    ```
 2. Save your project and location to `${PLUGIN_DATA}/.env` (`0600`):
    ```bash
-   bash scripts/setup-env.sh --enterprise <your-gcp-project-id> global
+   dreams setup auth --enterprise <your-gcp-project-id> --location global
    ```
 
 **Option B: Gemini Developer API Key (Google AI Studio)**
@@ -61,12 +61,12 @@ Click the **"Set up AI features for Dreams"** prompt on the plugin page for guid
 Run the silent terminal prompt (input is hidden; never paste API keys in chat):
 
 ```bash
-bash scripts/setup-env.sh --set-secret GEMINI_API_KEY
+dreams setup auth --set-secret GEMINI_API_KEY
 ```
 
-Verify with `bash scripts/setup-env.sh --check`, then open **Dreams** from the sidebar to:
+Verify with `dreams setup --check`, then open **Dreams** from the sidebar to:
 1. Click **Run initial nap** to bootstrap your initial memory bundle.
-2. Toggle the **Nightly** schedule bar (default `03:00`, backed by `launchd` on macOS or `crontab` on Linux).
+2. Toggle the **Nightly** schedule bar (default `03:00`, backed by `launchd` on macOS, `crontab` on Linux, or Task Scheduler on Windows).
 
 ### Option 2: Standalone Go CLI
 

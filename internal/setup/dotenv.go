@@ -145,3 +145,73 @@ func LoadDotEnvFile(path string) (string, bool, error) {
 	}
 	return path, true, nil
 }
+
+// WriteEnterpriseDotEnv writes a Gemini Enterprise (Google Cloud ADC) .env file
+// to DotEnvPath() with mode 0600.
+func WriteEnterpriseDotEnv(project, location string) (string, error) {
+	project = strings.TrimSpace(project)
+	location = strings.TrimSpace(location)
+	if project == "" {
+		return "", errors.New("Google Cloud project ID is required")
+	}
+	if location == "" {
+		location = "global"
+	}
+	if strings.ContainsAny(project, "\r\n") || strings.ContainsAny(location, "\r\n") {
+		return "", errors.New("invalid newline in project or location")
+	}
+	p := DotEnvPath()
+	if p == "" {
+		return "", errors.New("could not resolve PLUGIN_DATA directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return "", fmt.Errorf("mkdir %s: %w", filepath.Dir(p), err)
+	}
+	body := fmt.Sprintf(
+		"# Dreams AI Configuration (Gemini Enterprise · Google Cloud ADC)\n"+
+			"GOOGLE_GENAI_USE_ENTERPRISE=true\n"+
+			"GOOGLE_CLOUD_PROJECT=%s\n"+
+			"GOOGLE_CLOUD_LOCATION=%s\n",
+		project, location,
+	)
+	if err := fsutil.AtomicWrite(p, []byte(body), 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", p, err)
+	}
+	return p, nil
+}
+
+// UpsertDotEnvVar sets or replaces key=value inside DotEnvPath() (mode 0600),
+// creating the commented template first if the file does not exist.
+func UpsertDotEnvVar(key, value string) (string, error) {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if key == "" || strings.ContainsAny(key, "=\r\n \t") {
+		return "", fmt.Errorf("invalid variable name %q", key)
+	}
+	if value == "" || strings.ContainsAny(value, "\r\n") {
+		return "", errors.New("value must be non-empty and single-line")
+	}
+	p, _, err := EnsureDotEnvTemplate()
+	if err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", p, err)
+	}
+	var kept []string
+	for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		unexported := strings.TrimPrefix(trimmed, "export ")
+		if k, _, ok := strings.Cut(unexported, "="); ok && strings.TrimSpace(k) == key {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	kept = append(kept, fmt.Sprintf("%s=%s", key, value))
+	out := strings.Join(kept, "\n") + "\n"
+	if err := fsutil.AtomicWrite(p, []byte(out), 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", p, err)
+	}
+	return p, nil
+}

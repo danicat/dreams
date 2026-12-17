@@ -80,4 +80,20 @@ func TestDotEnvTemplateAndLoad(t *testing.T) {
 	if got := os.Getenv("GOOGLE_CLOUD_LOCATION"); got != "us-central1" {
 		t.Errorf("GOOGLE_CLOUD_LOCATION = %q, want us-central1", got)
 	}
+
+	// WriteEnterpriseDotEnv + UpsertDotEnvVar preserve 0600 permissions and update values cleanly.
+	ep, err := WriteEnterpriseDotEnv("gcp-proj-2", "global")
+	if err != nil || ep != p {
+		t.Fatalf("WriteEnterpriseDotEnv: path=%q err=%v", ep, err)
+	}
+	if _, err := UpsertDotEnvVar("GOOGLE_CLOUD_LOCATION", "europe-west1"); err != nil {
+		t.Fatalf("UpsertDotEnvVar: %v", err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read .env: %v", err)
+	}
+	if !strings.Contains(string(raw), "GOOGLE_CLOUD_PROJECT=gcp-proj-2") || !strings.Contains(string(raw), "GOOGLE_CLOUD_LOCATION=europe-west1") {
+		t.Fatalf("unexpected .env contents:\n%s", string(raw))
+	}
 }

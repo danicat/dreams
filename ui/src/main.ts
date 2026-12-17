@@ -1370,14 +1370,18 @@ function renderOnboardingBanner(isRunning: boolean): string {
   if (authOk && manifestOk) return '';
 
   if (!authOk) {
+    const envPath = s.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
     return `
       <section class="dr-card dr-onboarding">
         <div class="dr-card-head">
           <div>
-            <h3 class="dr-card-title">Connect Gemini Developer API or Gemini Enterprise</h3>
-            <p class="dr-card-desc">Credentials are configured on the host (never in this UI): enable Dreams in <strong>Customizations &gt; Installed</strong> to set <code>GOOGLE_GENAI_USE_ENTERPRISE</code>, <code>GOOGLE_CLOUD_PROJECT</code>, <code>GOOGLE_CLOUD_LOCATION</code>, or <code>GEMINI_API_KEY</code>.</p>
+            <h3 class="dr-card-title">Set up AI credentials</h3>
+            <p class="dr-card-desc">Credentials are loaded from <code>${esc(envPath)}</code>. Run the <strong>Set up AI features for Dreams</strong> prompt in chat, or edit <code>.env</code> and reload the plugin.</p>
           </div>
-          <button class="dr-btn dr-btn-primary" data-action="open-settings-onboarding">Open Settings</button>
+          <div class="dr-filter-group">
+            <button class="dr-btn dr-btn-primary" data-action="open-dotenv-onboarding">${s.env_exists ? 'Open .env' : 'Create &amp; open .env'}</button>
+            <button class="dr-btn" data-action="open-settings-onboarding">Settings</button>
+          </div>
         </div>
       </section>
     `;
@@ -2338,7 +2342,7 @@ function renderSettingsBody(): void {
   body.innerHTML = `
     <div class="dr-kv">
       <div class="dr-item-top">
-        <span class="dr-kv-label">AI Authentication (Host Layer 1 · Read-Only)</span>
+        <span class="dr-kv-label">AI Authentication</span>
         <span class="dr-pill ${authOk ? 'dr-pill-ok' : 'dr-pill-err'}">
           ${authOk ? `${esc(backendLabel)} (${esc(s.auth?.source || 'env')})` : 'Not configured'}
         </span>
@@ -2417,7 +2421,7 @@ function renderSettingsBody(): void {
             renderSettingsBody();
           }
           await openFileInAuxPane(res.path);
-          showToast(res.created ? 'Created .env template (mode 0600)' : 'Opened .env');
+          showToast(res.created ? 'Created .env template' : 'Opened .env');
         }
       } catch (err) {
         showToast(`Could not open .env: ${errorText(err)}`);
@@ -2530,6 +2534,24 @@ function bindEvents(root: HTMLElement): void {
   });
   root.querySelector('[data-action="save-settings"]')?.addEventListener('click', () => {
     void saveSettings();
+  });
+  root.querySelector('[data-action="open-dotenv-onboarding"]')?.addEventListener('click', () => {
+    void (async () => {
+      try {
+        const res = await callTool<{ path?: string; created?: boolean }>('app_ensure_dotenv');
+        if (res?.path) {
+          if (state.settings) {
+            state.settings.env_path = res.path;
+            state.settings.env_exists = true;
+            render();
+          }
+          await openFileInAuxPane(res.path);
+          showToast(res.created ? 'Created .env template' : 'Opened .env');
+        }
+      } catch (err) {
+        showToast(`Could not open .env: ${errorText(err)}`);
+      }
+    })();
   });
   root.querySelector('[data-action="open-settings-onboarding"]')?.addEventListener('click', () => {
     void openSettings();

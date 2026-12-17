@@ -19,10 +19,10 @@ This skill guides the user through intentionally configuring Layer 1 AI credenti
 
 ## Resolve `<PLUGIN_DIR>`
 
-This file lives at `<PLUGIN_DIR>/skills/setup-ai/SKILL.md`. Derive `<PLUGIN_DIR>` from this path and invoke the bundled helper script:
+This file lives at `<PLUGIN_DIR>/skills/setup-ai/SKILL.md`. Derive `<PLUGIN_DIR>` from this path and invoke the cross-platform launcher (works on macOS, Linux, and Windows):
 
 ```bash
-bash "<PLUGIN_DIR>/scripts/setup-env.sh" <command>
+node "<PLUGIN_DIR>/bin/launch.mjs" setup auth <flags>
 ```
 
 ## Step 1: Check current status
@@ -30,7 +30,7 @@ bash "<PLUGIN_DIR>/scripts/setup-env.sh" <command>
 Run the secret-free diagnostic first:
 
 ```bash
-bash "<PLUGIN_DIR>/scripts/setup-env.sh" --check
+node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --check
 ```
 
 If `Auth: OK` is already reported, tell the user which backend and `.env` file are active and ask if they want to change it before modifying anything.
@@ -45,25 +45,25 @@ Never silently auto-select a Google Cloud project or API key. Ask the user to ch
 ## Step 3A: If the user chooses Gemini Enterprise (Google Cloud ADC)
 
 1. Confirm the exact **Google Cloud Project ID** and **Location** (default `global` for Gemini 4 models) they want billed.
-2. Run the helper script to write `${PLUGIN_DATA}/.env` (`0600`):
+2. Run the setup command to write `${PLUGIN_DATA}/.env`:
    ```bash
-   bash "<PLUGIN_DIR>/scripts/setup-env.sh" --enterprise "<PROJECT_ID>" "<LOCATION>"
+   node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --enterprise "<PROJECT_ID>" --location "<LOCATION>"
    ```
-3. If the script notes that Application Default Credentials are missing, ask the user to run this command in their own terminal:
+3. If the command notes that Application Default Credentials are missing, ask the user to run this command in their own terminal:
    ```bash
    gcloud auth application-default login
    ```
 
 ## Step 3B: If the user chooses Gemini Developer API (API Key)
 
-1. Initialize the `0600` `.env` template so the file exists at the exact path:
+1. Initialize the `.env` template so the file exists at the exact path:
    ```bash
-   bash "<PLUGIN_DIR>/scripts/setup-env.sh" --init
+   node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --init
    ```
 2. Do **not** ask for the key in chat. Give the user the two safe ways to enter it themselves:
    - **Silent terminal prompt (recommended):** run this in their own terminal (input is hidden):
      ```bash
-     bash "<PLUGIN_DIR>/scripts/setup-env.sh" --set-secret GEMINI_API_KEY
+     node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --set-secret GEMINI_API_KEY
      ```
    - **Direct file edit:** open `~/.gemini/antigravity/plugin_data/dreams/.env`, uncomment `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=...`, paste their key from https://aistudio.google.com/apikey, and save.
 3. Wait for the user to confirm they have saved the key.
@@ -74,7 +74,7 @@ Reload the Dreams plugin so the running MCP server loads the new `.env`, then ve
 
 ```bash
 agy plugin disable dreams && sleep 1 && agy plugin enable dreams
-bash "<PLUGIN_DIR>/scripts/setup-env.sh" --check
+node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --check
 ```
 
 Report the verified backend and `.env` path to the user (never printing any secret values).
