@@ -17,6 +17,8 @@ This skill guides the user through intentionally configuring Layer 1 AI credenti
 
 > **Security rule (non-negotiable):** NEVER ask the user to paste an API key or secret token into chat. Secrets pasted in chat persist in session transcripts.
 
+> **Why Dreams uses separate AI credentials (if the user asks):** Dreams runs unattended overnight via the OS scheduler (even when Antigravity is closed), calls Gemini in parallel with strict JSON schemas for deterministic scoring, works standalone as a CLI, and avoids creating nightly chat clutter in the sidebar. Antigravity does not currently expose MCP `sampling/createMessage` to MCP Apps, so Dreams uses its own intentional credentials in `${PLUGIN_DATA}/.env`.
+
 ## Resolve `<PLUGIN_DIR>`
 
 This file lives at `<PLUGIN_DIR>/skills/setup-ai/SKILL.md`. Derive `<PLUGIN_DIR>` from this path and invoke the cross-platform launcher (works on macOS, Linux, and Windows):

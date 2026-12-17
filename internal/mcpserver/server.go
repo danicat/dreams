@@ -59,6 +59,7 @@ type Config struct {
 	AppHTML           string
 	InstallSchedule   func(hour, minute int, okfDir, binPath string) (string, error)
 	UninstallSchedule func(binPath string) (string, error)
+	AuthProbe         func(ctx context.Context, client llm.Client) error
 }
 
 // Server wraps an *mcp.Server with Dreams engine operations and detached run tracking.
@@ -512,11 +513,16 @@ type SettingsOutput struct {
 	Config             setup.PublicRuntimeConfig `json:"config"`
 }
 
-// EnsureDotEnvOutput reports the path to ${PLUGIN_DATA}/.env after ensuring a
-// commented 0600 template exists when absent.
-type EnsureDotEnvOutput struct {
-	Path    string `json:"path"`
-	Created bool   `json:"created"`
+// ConfigureEnterpriseAuthInput writes Gemini Enterprise / Vertex AI ADC settings
+// into ${PLUGIN_DATA}/.env and reloads live auth in-process.
+type ConfigureEnterpriseAuthInput struct {
+	Project  string `json:"project" jsonschema:"Google Cloud Project ID"`
+	Location string `json:"location,omitempty" jsonschema:"Google Cloud Location (default global)"`
+}
+
+// RefreshAuthInput reloads ${PLUGIN_DATA}/.env and verifies live credentials.
+type RefreshAuthInput struct {
+	ExpectedBackend string `json:"expected_backend,omitempty" jsonschema:"Optional expected auth backend (gemini_api or gemini_enterprise)"`
 }
 
 func appOnlyMeta() mcp.Meta {
@@ -631,11 +637,18 @@ func (s *Server) registerTools() {
 	}, s.handleSaveSettings)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_ensure_dotenv",
-		Title:       "Ensure .env Template",
-		Description: "Create a commented 0600 .env template in PLUGIN_DATA if absent and return its absolute path.",
+		Name:        "app_configure_enterprise_auth",
+		Title:       "Configure Gemini Enterprise Auth",
+		Description: "Write Gemini Enterprise / Vertex AI ADC configuration (project and location) to PLUGIN_DATA/.env and reload live auth.",
 		Meta:        appOnlyMeta(),
-	}, s.handleEnsureDotEnv)
+	}, s.handleConfigureEnterpriseAuth)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_refresh_auth",
+		Title:       "Refresh AI Auth from .env",
+		Description: "Re-read PLUGIN_DATA/.env from disk and hot-reload the live LLM client and auth status.",
+		Meta:        appOnlyMeta(),
+	}, s.handleRefreshAuth)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_preview_skill",
@@ -1118,12 +1131,100 @@ func (s *Server) buildSettingsOutput(ctx context.Context) SettingsOutput {
 	}
 }
 
-func (s *Server) handleEnsureDotEnv(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, EnsureDotEnvOutput, error) {
-	p, created, err := setup.EnsureDotEnvTemplate()
-	if err != nil {
-		return nil, EnsureDotEnvOutput{}, err
+func (s *Server) reloadEngineFromEnv(ctx context.Context) error {
+	if _, _, err := setup.ReloadDotEnv(); err != nil {
+		return fmt.Errorf("reload .env: %w", err)
 	}
-	return nil, EnsureDotEnvOutput{Path: p, Created: created}, nil
+	rc, err := setup.LoadRuntimeConfig(s.cfg.OKFDir)
+	if err != nil {
+		return fmt.Errorf("load runtime config: %w", err)
+	}
+	client, err := setup.BuildLLMClient(ctx, rc)
+	if err != nil {
+		return fmt.Errorf("reload llm client: %w", err)
+	}
+	newEng, err := engine.New(engine.Config{
+		OKFDir:      s.cfg.OKFDir,
+		BrainDir:    s.cfg.BrainDir,
+		ProjectsDir: rc.ProjectsDir,
+		LLM:         client,
+	})
+	if err != nil {
+		return fmt.Errorf("reload dreams engine: %w", err)
+	}
+	s.mu.Lock()
+	s.eng = newEng
+	s.llmClient = client
+	s.modelsCache = nil
+	s.modelsCacheAt = time.Time{}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Server) probeAuth(ctx context.Context) error {
+	client := s.llm()
+	if s.cfg.AuthProbe != nil {
+		return s.cfg.AuthProbe(ctx, client)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err := client.ListModels(probeCtx, "gemini-")
+	if err != nil {
+		return errors.New(llm.RedactSecrets(err.Error()))
+	}
+	return nil
+}
+
+func (s *Server) handleConfigureEnterpriseAuth(ctx context.Context, _ *mcp.CallToolRequest, in ConfigureEnterpriseAuthInput) (*mcp.CallToolResult, SettingsOutput, error) {
+	project := strings.TrimSpace(in.Project)
+	location := strings.TrimSpace(in.Location)
+	if project == "" {
+		return nil, SettingsOutput{}, errors.New("Google Cloud Project ID is required")
+	}
+	if location == "" {
+		location = "global"
+	}
+	if _, err := setup.WriteEnterpriseDotEnv(project, location); err != nil {
+		return nil, SettingsOutput{}, err
+	}
+	if err := s.reloadEngineFromEnv(ctx); err != nil {
+		return nil, SettingsOutput{}, err
+	}
+	return nil, s.buildSettingsOutput(ctx), nil
+}
+
+func (s *Server) handleRefreshAuth(ctx context.Context, _ *mcp.CallToolRequest, in RefreshAuthInput) (*mcp.CallToolResult, SettingsOutput, error) {
+	envPath := setup.DotEnvPath()
+	if !setup.DotEnvExists() {
+		return nil, SettingsOutput{}, fmt.Errorf("Config file not found at %s. Create it with your credentials and click Refresh.", envPath)
+	}
+	if err := s.reloadEngineFromEnv(ctx); err != nil {
+		return nil, SettingsOutput{}, err
+	}
+	out := s.buildSettingsOutput(ctx)
+	expected := strings.TrimSpace(in.ExpectedBackend)
+	if expected != "" && out.Auth.Backend != expected {
+		if expected == "gemini_api" {
+			return nil, SettingsOutput{}, fmt.Errorf(
+				"%s is not configured for API key auth (currently: %s). Set GOOGLE_GENAI_USE_ENTERPRISE=false and GEMINI_API_KEY=<your-key> in %s, then click Refresh.",
+				envPath, out.Auth.Backend, envPath,
+			)
+		}
+		return nil, SettingsOutput{}, fmt.Errorf(
+			"%s is configured for %s instead of %s.",
+			envPath, out.Auth.Backend, expected,
+		)
+	}
+	if !out.Auth.Configured {
+		return nil, SettingsOutput{}, errors.New(out.Auth.Detail)
+	}
+	if err := s.probeAuth(ctx); err != nil {
+		if expected == "gemini_api" || out.Auth.Backend == "gemini_api" {
+			return nil, SettingsOutput{}, fmt.Errorf("API key validation failed: %w", err)
+		}
+		return nil, SettingsOutput{}, fmt.Errorf("Credential validation failed: %w", err)
+	}
+	return nil, out, nil
 }
 
 func (s *Server) handleGetSettings(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, SettingsOutput, error) {

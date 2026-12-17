@@ -191,6 +191,8 @@ interface SettingsInfo {
     configured?: boolean;
     backend?: string;
     source?: string;
+    project?: string;
+    location?: string;
     detail?: string;
   };
   go_version?: string;
@@ -386,6 +388,13 @@ const state = {
     projects_dir: '',
   },
   settingsSaving: false,
+  authSetupOpen: false,
+  authSetupMode: 'enterprise' as 'enterprise' | 'api_key',
+  authSetupProject: '',
+  authSetupLocation: 'global',
+  authSetupBusy: false,
+  authSetupError: '',
+  authSetupSuccess: '',
   scheduleHour: 3,
   scheduleMinute: 0,
   scheduleBusy: false,
@@ -467,6 +476,135 @@ function syncSettingsToState(s: SettingsInfo | null): void {
       deep_research_agent: c.deep_research_agent || '',
       projects_dir: c.projects_dir || '',
     };
+  }
+  if (!state.authSetupProject && s.auth?.project) {
+    state.authSetupProject = s.auth.project;
+  }
+  if (s.auth?.location && state.authSetupLocation === 'global') {
+    state.authSetupLocation = s.auth.location;
+  }
+}
+
+function isAuthGreen(): boolean {
+  return Boolean(state.settings && state.settings.env_exists && state.settings.auth?.configured);
+}
+
+function isAuthGateActive(): boolean {
+  if (state.authSetupOpen) return true;
+  if (!state.settings) return false;
+  return !isAuthGreen();
+}
+
+function openAuthSetupScreen(): void {
+  const dlg = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+  const s = state.settings;
+  state.authSetupMode = s?.auth?.backend === 'gemini_api' ? 'api_key' : 'enterprise';
+  state.authSetupProject = s?.auth?.project || state.authSetupProject || '';
+  state.authSetupLocation = s?.auth?.location || 'global';
+  state.authSetupError = '';
+  state.authSetupSuccess = '';
+  state.authSetupOpen = true;
+  render();
+}
+
+async function saveEnterpriseAuth(): Promise<void> {
+  const project = state.authSetupProject.trim();
+  const location = state.authSetupLocation.trim() || 'global';
+  if (!project) {
+    state.authSetupError = 'Enter a Google Cloud Project ID.';
+    state.authSetupSuccess = '';
+    render();
+    return;
+  }
+  state.authSetupOpen = true;
+  state.authSetupBusy = true;
+  state.authSetupError = '';
+  state.authSetupSuccess = '';
+  render();
+  try {
+    const updated = await callTool<SettingsInfo>('app_configure_enterprise_auth', {
+      project,
+      location,
+    });
+    if (updated) {
+      syncSettingsToState(updated);
+    } else {
+      await loadSettings();
+    }
+    state.authSetupError = '';
+    state.authSetupSuccess = `Saved ${project} (${location}). Click Test to verify credentials.`;
+  } catch (err) {
+    state.authSetupError = errorText(err);
+  } finally {
+    state.authSetupBusy = false;
+    render();
+  }
+}
+
+async function testEnterpriseAuth(): Promise<void> {
+  state.authSetupOpen = true;
+  state.authSetupBusy = true;
+  state.authSetupError = '';
+  state.authSetupSuccess = '';
+  render();
+  try {
+    const updated = await callTool<SettingsInfo>('app_refresh_auth', {
+      expected_backend: 'gemini_enterprise',
+    });
+    if (updated) {
+      syncSettingsToState(updated);
+    } else {
+      await loadSettings();
+    }
+    if (isAuthGreen() && state.settings?.auth?.backend === 'gemini_enterprise') {
+      const proj = state.settings.auth.project || state.authSetupProject.trim();
+      const loc = state.settings.auth.location || state.authSetupLocation.trim() || 'global';
+      state.authSetupError = '';
+      state.authSetupSuccess = `Connected to Gemini Enterprise (${proj} / ${loc}).`;
+      void loadLiveModels();
+    } else {
+      state.authSetupError =
+        state.settings?.auth?.detail ||
+        'Gemini Enterprise credentials could not be verified.';
+    }
+  } catch (err) {
+    state.authSetupError = errorText(err);
+  } finally {
+    state.authSetupBusy = false;
+    render();
+  }
+}
+
+async function refreshAuthFromDisk(): Promise<void> {
+  state.authSetupOpen = true;
+  state.authSetupBusy = true;
+  state.authSetupError = '';
+  state.authSetupSuccess = '';
+  render();
+  try {
+    const updated = await callTool<SettingsInfo>('app_refresh_auth', {
+      expected_backend: 'gemini_api',
+    });
+    if (updated) {
+      syncSettingsToState(updated);
+    } else {
+      await loadSettings();
+    }
+    if (isAuthGreen() && state.settings?.auth?.backend === 'gemini_api') {
+      state.authSetupError = '';
+      state.authSetupSuccess = 'Connected with Gemini Developer API key.';
+      void loadLiveModels();
+    } else {
+      state.authSetupError =
+        state.settings?.auth?.detail ||
+        `No valid API key found in ${state.settings?.env_path || '.env'}. Save the file and click Refresh again.`;
+    }
+  } catch (err) {
+    state.authSetupError = errorText(err);
+  } finally {
+    state.authSetupBusy = false;
+    render();
   }
 }
 
@@ -1196,7 +1334,7 @@ function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
-  const viewKey = `${state.tab}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
+  const viewKey = `${state.settings ? 'ready' : 'boot'}|${isAuthGateActive() ? 'auth' : state.tab}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
   const prevCanvas = root.querySelector<HTMLElement>('.dr-canvas');
   const prevScrollTop = prevCanvas ? prevCanvas.scrollTop : 0;
   const sameView = state.lastViewKey === viewKey;
@@ -1204,6 +1342,9 @@ function render(): void {
 
   const isRunning = state.runState?.status === 'running';
   const skillCount = state.skillDrafts.length + state.skillCandidates.length;
+  const authReady = isAuthGreen();
+  const authGate = isAuthGateActive();
+  const bootingSettings = state.settings === null;
 
   root.innerHTML = `
     <header class="dr-header">
@@ -1211,36 +1352,52 @@ function render(): void {
         ${dreamsLogoSVG('dr-sticker-halo-top')}
         <span class="dr-title">Dreams</span>
       </div>
-      <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
-        <button class="dr-tab" role="tab" data-action="tab-routine" aria-selected="${state.tab === 'routine'}">Routine</button>
-        <button class="dr-tab" role="tab" data-action="tab-memory" aria-selected="${state.tab === 'memory'}">Memory</button>
-        <button class="dr-tab" role="tab" data-action="tab-skills" aria-selected="${state.tab === 'skills'}">Skills${skillCount > 0 ? `<span class="dr-tab-badge">${skillCount}</span>` : ''}</button>
-      </div>
-      <div class="dr-header-actions">
-        <button class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
-          ${ICON_REFRESH}
-          <span class="dr-tooltip">Refresh</span>
-        </button>
-        <button class="dr-icon-btn" data-action="settings" aria-label="Settings">
-          ${ICON_SETTINGS}
-          <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
-        </button>
-      </div>
+      ${
+        !bootingSettings && !authGate
+          ? `
+        <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
+          <button class="dr-tab" role="tab" data-action="tab-routine" aria-selected="${state.tab === 'routine'}">Routine</button>
+          <button class="dr-tab" role="tab" data-action="tab-memory" aria-selected="${state.tab === 'memory'}">Memory</button>
+          <button class="dr-tab" role="tab" data-action="tab-skills" aria-selected="${state.tab === 'skills'}">Skills${skillCount > 0 ? `<span class="dr-tab-badge">${skillCount}</span>` : ''}</button>
+        </div>
+        <div class="dr-header-actions">
+          <button class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
+            ${ICON_REFRESH}
+            <span class="dr-tooltip">Refresh</span>
+          </button>
+          <button class="dr-icon-btn" data-action="settings" aria-label="Settings">
+            ${ICON_SETTINGS}
+            <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
+          </button>
+        </div>
+      `
+          : authReady
+            ? `
+        <div class="dr-header-actions">
+          <button class="dr-btn" data-action="close-auth-setup">Back</button>
+        </div>
+      `
+            : `<div></div>`
+      }
     </header>
 
-    ${renderStrip(isRunning)}
+    ${bootingSettings || authGate ? '' : renderStrip(isRunning)}
 
-    <main class="dr-canvas ${state.tab === 'memory' && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
+    <main class="dr-canvas ${!bootingSettings && !authGate && state.tab === 'memory' && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
       ${
-        state.tab === 'routine'
-          ? renderRoutineTab(isRunning)
-          : state.tab === 'memory'
-            ? renderMemoryTab()
-            : renderSkillsTab()
+        bootingSettings
+          ? `<div class="dr-empty">Checking configuration...</div>`
+          : authGate
+            ? renderAuthSetupScreen()
+            : state.tab === 'routine'
+              ? renderRoutineTab(isRunning)
+              : state.tab === 'memory'
+                ? renderMemoryTab()
+                : renderSkillsTab()
       }
     </main>
 
-    ${renderSelectionBar()}
+    ${bootingSettings || authGate ? '' : renderSelectionBar()}
 
     <datalist id="dr-model-list">
       ${state.liveModels
@@ -1362,30 +1519,144 @@ function renderStrip(isRunning: boolean): string {
   `;
 }
 
+function renderAuthSetupScreen(): string {
+  const mode = state.authSetupMode;
+  const envPath =
+    state.settings?.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
+  const authReady = isAuthGreen();
+  const busy = state.authSetupBusy;
+
+  return `
+    <div class="dr-auth-wrap">
+      <section class="dr-card dr-auth-card" aria-label="Configure AI support">
+        <div class="dr-auth-head">
+          ${dreamsLogoSVG('dr-sticker-halo-settings')}
+          <div>
+            <h2 class="dr-auth-title">Configure AI support</h2>
+            <p class="dr-card-desc">Choose how Dreams connects to Gemini.</p>
+          </div>
+        </div>
+
+        <div class="dr-tabs dr-auth-switcher" role="tablist" aria-label="Authentication method">
+          <button
+            class="dr-tab"
+            type="button"
+            role="tab"
+            data-action="auth-mode"
+            data-mode="enterprise"
+            aria-selected="${mode === 'enterprise'}"
+            ${busy ? 'disabled' : ''}
+          >Gemini Enterprise / Vertex AI</button>
+          <button
+            class="dr-tab"
+            type="button"
+            role="tab"
+            data-action="auth-mode"
+            data-mode="api_key"
+            aria-selected="${mode === 'api_key'}"
+            ${busy ? 'disabled' : ''}
+          >API Key</button>
+        </div>
+
+        ${
+          mode === 'enterprise'
+            ? `
+          <div class="dr-auth-body">
+            <div class="dr-field">
+              <label class="dr-field-label" for="dr-auth-project">Google Cloud Project ID</label>
+              <input
+                id="dr-auth-project"
+                class="dr-input"
+                type="text"
+                placeholder="my-gcp-project"
+                value="${esc(state.authSetupProject)}"
+                ${busy ? 'disabled' : ''}
+              />
+            </div>
+            <div class="dr-field">
+              <label class="dr-field-label" for="dr-auth-location">Location</label>
+              <input
+                id="dr-auth-location"
+                class="dr-input"
+                type="text"
+                placeholder="global"
+                value="${esc(state.authSetupLocation)}"
+                ${busy ? 'disabled' : ''}
+              />
+            </div>
+            <p class="dr-card-desc">Uses Google Cloud Application Default Credentials. If not signed in, run <code>gcloud auth application-default login</code> in your terminal.</p>
+            ${
+              state.authSetupError
+                ? `<div class="dr-auth-error" role="alert">${esc(state.authSetupError)}</div>`
+                : state.authSetupSuccess
+                  ? `<div class="dr-auth-success" role="status">${esc(state.authSetupSuccess)}</div>`
+                  : ''
+            }
+            <div class="dr-auth-actions">
+              <button
+                type="button"
+                class="dr-btn dr-btn-primary"
+                data-action="save-enterprise-auth"
+                ${busy ? 'disabled' : ''}
+              >Save</button>
+              <button
+                type="button"
+                class="dr-btn"
+                data-action="test-enterprise-auth"
+                ${busy ? 'disabled' : ''}
+              >Test</button>
+              <button
+                type="button"
+                class="dr-btn"
+                data-action="close-auth-setup"
+                ${!authReady || busy ? 'disabled' : ''}
+              >Continue</button>
+            </div>
+          </div>
+        `
+            : `
+          <div class="dr-auth-body">
+            <p class="dr-card-desc">Add your Gemini API key to this file, then click Refresh:</p>
+            <div class="dr-auth-path-row">
+              <code class="dr-auth-path">${esc(envPath)}</code>
+              <button type="button" class="dr-btn" data-action="copy-env-path">Copy path</button>
+            </div>
+            <pre class="dr-auth-snippet">GOOGLE_GENAI_USE_ENTERPRISE=false
+GEMINI_API_KEY=your-api-key</pre>
+            ${
+              state.authSetupError
+                ? `<div class="dr-auth-error" role="alert">${esc(state.authSetupError)}</div>`
+                : state.authSetupSuccess
+                  ? `<div class="dr-auth-success" role="status">${esc(state.authSetupSuccess)}</div>`
+                  : ''
+            }
+            <div class="dr-auth-actions">
+              <button
+                type="button"
+                class="dr-btn dr-btn-primary"
+                data-action="refresh-auth"
+                ${busy ? 'disabled' : ''}
+              >${busy ? 'Checking...' : 'Refresh'}</button>
+              <button
+                type="button"
+                class="dr-btn"
+                data-action="close-auth-setup"
+                ${!authReady || busy ? 'disabled' : ''}
+              >Continue</button>
+            </div>
+          </div>
+        `
+        }
+      </section>
+    </div>
+  `;
+}
+
 function renderOnboardingBanner(isRunning: boolean): string {
   const s = state.settings;
   if (!s) return '';
-  const authOk = Boolean(s.auth?.configured);
-  const manifestOk = hasManifest(s);
-  if (authOk && manifestOk) return '';
-
-  if (!authOk) {
-    const envPath = s.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
-    return `
-      <section class="dr-card dr-onboarding">
-        <div class="dr-card-head">
-          <div>
-            <h3 class="dr-card-title">Set up AI credentials</h3>
-            <p class="dr-card-desc">Credentials are loaded from <code>${esc(envPath)}</code>. Run the <strong>Set up AI features for Dreams</strong> prompt in chat, or edit <code>.env</code> and reload the plugin.</p>
-          </div>
-          <div class="dr-filter-group">
-            <button class="dr-btn dr-btn-primary" data-action="open-dotenv-onboarding">${s.env_exists ? 'Open .env' : 'Create &amp; open .env'}</button>
-            <button class="dr-btn" data-action="open-settings-onboarding">Settings</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
+  if (!isAuthGreen()) return '';
+  if (hasManifest(s)) return '';
 
   return `
     <section class="dr-card dr-onboarding">
@@ -1398,6 +1669,10 @@ function renderOnboardingBanner(isRunning: boolean): string {
       </div>
     </section>
   `;
+}
+
+function isAIReady(): boolean {
+  return !state.settings || isAuthGreen();
 }
 
 function renderNightlyScheduleBar(isRunning: boolean): string {
@@ -1430,7 +1705,7 @@ function renderNightlyScheduleBar(isRunning: boolean): string {
         ${scheduled ? `<button class="dr-btn" data-action="apply-schedule-time" ${state.scheduleBusy ? 'disabled' : ''}>Save time</button>` : ''}
         <span class="dr-pill ${scheduled ? 'dr-pill-ok' : ''}">${esc(statusLabel)}</span>
       </div>
-      <button class="dr-btn dr-btn-primary" data-action="run-all" ${isRunning ? 'disabled' : ''}>Run routine</button>
+      <button class="dr-btn dr-btn-primary" data-action="run-all" ${isRunning || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>Run routine</button>
     </div>
   `;
 }
@@ -1752,7 +2027,7 @@ function renderStageEditorPage(isRunning: boolean): string {
         <div id="dr-stage-last-run-pill">${lastRunStatus.pill}</div>
         <div class="dr-filter-group">
           ${isRunning ? `<button class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel run</button>` : ''}
-          <button class="dr-btn dr-btn-primary" data-action="run-step" data-step="${esc(step.id)}" ${isRunning ? 'disabled' : ''}>Run this step</button>
+          <button class="dr-btn dr-btn-primary" data-action="run-step" data-step="${esc(step.id)}" ${isRunning || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>Run this step</button>
         </div>
       </div>
 
@@ -2077,7 +2352,7 @@ function renderCardDetailScreen(): string {
             showSkillCta
               ? existingDraft
                 ? `<button class="dr-btn dr-btn-primary" data-action="view-skill-draft" data-slug="${esc(slug)}">View skill draft</button>`
-                : `<button class="dr-btn dr-btn-primary" data-action="draft-skill-from-memory" data-slug="${esc(slug)}" ${drafting ? 'disabled' : ''}>${drafting ? 'Drafting...' : 'Draft skill'}</button>`
+                : `<button class="dr-btn dr-btn-primary" data-action="draft-skill-from-memory" data-slug="${esc(slug)}" ${drafting || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>${drafting ? 'Drafting...' : 'Draft skill'}</button>`
               : ''
           }
           ${deleteBtn}
@@ -2113,7 +2388,7 @@ function renderCardDetailScreen(): string {
                  }
                  <div class="dr-filter-group">
                    ${digRunning ? `<button class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel</button>` : ''}
-                   <button class="dr-btn dr-btn-primary" data-action="start-dig-deeper" data-rel="${esc(card.rel_path)}" ${isRunning ? 'disabled' : ''}>${digRunning ? 'Digging...' : 'Start deep dive'}</button>
+                   <button class="dr-btn dr-btn-primary" data-action="start-dig-deeper" data-rel="${esc(card.rel_path)}" ${isRunning || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>${digRunning ? 'Digging...' : 'Start deep dive'}</button>
                  </div>
                </div>
                ${digRunning || (state.runState?.step === 'dig_deeper' && (state.runState?.logs?.length ?? 0) > 0) ? renderLiveLogsSection(digRunning) : ''}
@@ -2163,7 +2438,7 @@ function renderSkillDraftScreen(d: SkillDraft): string {
       </div>
 
       <div class="dr-card-foot">
-        <button class="dr-btn" data-action="revise-draft" data-slug="${esc(d.slug)}" ${busy ? 'disabled' : ''}>${busy ? 'Revising...' : 'Revise'}</button>
+        <button class="dr-btn" data-action="revise-draft" data-slug="${esc(d.slug)}" ${busy || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>${busy ? 'Revising...' : 'Revise'}</button>
         <div class="dr-filter-group">
           <button class="dr-btn" data-action="copy-draft" data-slug="${esc(d.slug)}">Copy Markdown</button>
           ${
@@ -2258,7 +2533,7 @@ function renderSkillsTab(): string {
                       </div>
                       ${c.description ? `<p class="dr-card-desc">${esc(c.description)}</p>` : ''}
                     </div>
-                    <button class="dr-btn dr-btn-primary" data-action="draft-candidate" data-slug="${esc(c.slug)}" ${busy ? 'disabled' : ''}>${busy ? 'Drafting...' : 'Draft skill'}</button>
+                    <button class="dr-btn dr-btn-primary" data-action="draft-candidate" data-slug="${esc(c.slug)}" ${busy || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>${busy ? 'Drafting...' : 'Draft skill'}</button>
                   </div>
                 </div>
               `;
@@ -2313,7 +2588,7 @@ function renderSelectionBar(): string {
         ${
           canCombine
             ? `<input class="dr-dock-input" id="dr-combine-guidance" type="text" placeholder="Optional focus note for combining..." value="${esc(state.combineGuidance)}" style="min-width:180px;" />
-               <button class="dr-btn dr-btn-primary" data-action="run-combine" ${state.combineRunning ? 'disabled' : ''}>${state.combineRunning ? 'Combining...' : `Combine (${selectedInsights.length})`}</button>`
+               <button class="dr-btn dr-btn-primary" data-action="run-combine" ${state.combineRunning || !isAIReady() ? 'disabled' : ''} ${!isAIReady() ? 'title="AI not configured"' : ''}>${state.combineRunning ? 'Combining...' : `Combine (${selectedInsights.length})`}</button>`
             : ''
         }
         <button class="dr-btn" data-action="clear-selection" ${state.combineRunning ? 'disabled' : ''}>Clear</button>
@@ -2344,21 +2619,14 @@ function renderSettingsBody(): void {
       <div class="dr-item-top">
         <span class="dr-kv-label">AI Authentication</span>
         <span class="dr-pill ${authOk ? 'dr-pill-ok' : 'dr-pill-err'}">
-          ${authOk ? `${esc(backendLabel)} (${esc(s.auth?.source || 'env')})` : 'Not configured'}
+          ${authOk ? esc(backendLabel) : 'Not configured'}
         </span>
       </div>
-      <span class="dr-card-desc">${esc(s.auth?.detail || 'No active Gemini Enterprise or Gemini Developer API credentials detected.')}</span>
-      <span class="dr-card-desc">
-        <strong>Variables &amp; files read:</strong>
-        <code>GOOGLE_GENAI_USE_ENTERPRISE</code> switches between
-        <strong>Gemini Enterprise</strong> (<code>GOOGLE_CLOUD_PROJECT</code>, <code>GOOGLE_CLOUD_LOCATION</code>, and <code>~/.config/gcloud/application_default_credentials.json</code> or <code>GOOGLE_APPLICATION_CREDENTIALS</code>)
-        and <strong>Gemini Developer API</strong> (<code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code>).
-      </span>
-      <span class="dr-card-desc">
-        <strong>Config file:</strong> <code>${esc(s.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env')}</code> (${s.env_exists ? 'present' : 'not created yet'})
-      </span>
-      <div class="dr-filter-group" style="margin-top:4px;">
-        <button type="button" class="dr-btn" id="dr-open-dotenv">${s.env_exists ? 'Open .env' : 'Create &amp; open .env'}</button>
+      <span class="dr-card-desc">${
+        authOk ? esc(s.auth?.detail || backendLabel) : 'Not configured.'
+      }</span>
+      <div style="margin-top:6px;">
+        <button type="button" id="dr-open-auth-setup" class="dr-btn">Configure AI support</button>
       </div>
     </div>
 
@@ -2410,23 +2678,8 @@ function renderSettingsBody(): void {
     </div>
   `;
 
-  body.querySelector<HTMLButtonElement>('#dr-open-dotenv')?.addEventListener('click', () => {
-    void (async () => {
-      try {
-        const res = await callTool<{ path?: string; created?: boolean }>('app_ensure_dotenv');
-        if (res?.path) {
-          if (state.settings) {
-            state.settings.env_path = res.path;
-            state.settings.env_exists = true;
-            renderSettingsBody();
-          }
-          await openFileInAuxPane(res.path);
-          showToast(res.created ? 'Created .env template' : 'Opened .env');
-        }
-      } catch (err) {
-        showToast(`Could not open .env: ${errorText(err)}`);
-      }
-    })();
+  body.querySelector<HTMLButtonElement>('#dr-open-auth-setup')?.addEventListener('click', () => {
+    openAuthSetupScreen();
   });
   body.querySelector<HTMLInputElement>('#dr-cfg-default-model')?.addEventListener('input', (ev) => {
     state.settingsForm.default_model = (ev.currentTarget as HTMLInputElement).value;
@@ -2453,6 +2706,46 @@ function renderSettingsBody(): void {
 // ---------------------------------------------------------------------------
 
 function bindEvents(root: HTMLElement): void {
+  root.querySelectorAll<HTMLButtonElement>('[data-action="auth-mode"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const m = el.dataset.mode === 'api_key' ? 'api_key' : 'enterprise';
+      state.authSetupMode = m;
+      state.authSetupError = '';
+      state.authSetupSuccess = '';
+      render();
+    });
+  });
+  root.querySelector<HTMLInputElement>('#dr-auth-project')?.addEventListener('input', (ev) => {
+    state.authSetupProject = (ev.currentTarget as HTMLInputElement).value;
+  });
+  root.querySelector<HTMLInputElement>('#dr-auth-location')?.addEventListener('input', (ev) => {
+    state.authSetupLocation = (ev.currentTarget as HTMLInputElement).value;
+  });
+  root.querySelector('[data-action="save-enterprise-auth"]')?.addEventListener('click', () => {
+    void saveEnterpriseAuth();
+  });
+  root.querySelector('[data-action="test-enterprise-auth"]')?.addEventListener('click', () => {
+    void testEnterpriseAuth();
+  });
+  root.querySelector('[data-action="refresh-auth"]')?.addEventListener('click', () => {
+    void refreshAuthFromDisk();
+  });
+  root.querySelector('[data-action="close-auth-setup"]')?.addEventListener('click', () => {
+    if (isAuthGreen()) {
+      state.authSetupOpen = false;
+      state.authSetupError = '';
+      state.authSetupSuccess = '';
+      render();
+    }
+  });
+  root.querySelector('[data-action="copy-env-path"]')?.addEventListener('click', () => {
+    const p = state.settings?.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
+    void navigator.clipboard
+      .writeText(p)
+      .then(() => showToast('Copied path'))
+      .catch(() => showToast('Copy failed'));
+  });
+
   root.querySelector('[data-action="tab-routine"]')?.addEventListener('click', () => {
     state.tab = 'routine';
     render();
@@ -2534,27 +2827,6 @@ function bindEvents(root: HTMLElement): void {
   });
   root.querySelector('[data-action="save-settings"]')?.addEventListener('click', () => {
     void saveSettings();
-  });
-  root.querySelector('[data-action="open-dotenv-onboarding"]')?.addEventListener('click', () => {
-    void (async () => {
-      try {
-        const res = await callTool<{ path?: string; created?: boolean }>('app_ensure_dotenv');
-        if (res?.path) {
-          if (state.settings) {
-            state.settings.env_path = res.path;
-            state.settings.env_exists = true;
-            render();
-          }
-          await openFileInAuxPane(res.path);
-          showToast(res.created ? 'Created .env template' : 'Opened .env');
-        }
-      } catch (err) {
-        showToast(`Could not open .env: ${errorText(err)}`);
-      }
-    })();
-  });
-  root.querySelector('[data-action="open-settings-onboarding"]')?.addEventListener('click', () => {
-    void openSettings();
   });
 
   root.querySelector('[data-action="run-all"]')?.addEventListener('click', () => {
@@ -2947,6 +3219,7 @@ function bindEvents(root: HTMLElement): void {
 // Global keyboard shortcut: Cmd+, / Ctrl+, opens Settings
 window.addEventListener('keydown', (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.key === ',') {
+    if (!isAuthGreen()) return;
     ev.preventDefault();
     void openSettings();
   }

@@ -17,6 +17,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,8 +169,8 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	if len(modelVisible) != 1 {
 		t.Errorf("model-visible tools = %v, want exactly [open_dreams]", modelVisible)
 	}
-	if appOnlyCount != 23 {
-		t.Errorf("app-only tool count = %d, want 23", appOnlyCount)
+	if appOnlyCount != 24 {
+		t.Errorf("app-only tool count = %d, want 24", appOnlyCount)
 	}
 
 	// Read embedded UI resource.
@@ -545,5 +546,148 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "clean-writes.md")); !os.IsNotExist(err) {
 		t.Fatal("expected graveyard to be permanently emptied")
+	}
+}
+
+func TestServer_AuthSetupTools(t *testing.T) {
+	pluginData := t.TempDir()
+	t.Setenv("PLUGIN_DATA", pluginData)
+	for _, k := range []string{
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+		"GOOGLE_CLOUD_REGION",
+		"GOOGLE_API_KEY",
+		"GEMINI_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	probeFail := false
+	srv, err := mcpserver.New(mcpserver.Config{
+		OKFDir:   okfDir,
+		BrainDir: brainDir,
+		LLM:      fakeSkillLLM{},
+		AuthProbe: func(_ context.Context, _ llm.Client) error {
+			if probeFail {
+				return errors.New("API key not valid")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.MCPServer().Connect(ctx, st, nil); err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// 1. Before .env exists, env_exists is false and app_refresh_auth returns an error.
+	initRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_settings", Arguments: map[string]any{}})
+	if err != nil || initRes.IsError {
+		t.Fatalf("app_get_settings failed: err=%v res=%+v", err, initRes)
+	}
+	initRaw, _ := json.Marshal(initRes.StructuredContent)
+	if !strings.Contains(string(initRaw), `"env_exists":false`) {
+		t.Fatalf("expected env_exists:false before setup, got: %s", string(initRaw))
+	}
+	missingRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err == nil && (missingRes == nil || !missingRes.IsError) {
+		t.Fatalf("expected error when .env is missing, got res=%+v", missingRes)
+	}
+
+	// 2. Missing project fails fast.
+	badRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_configure_enterprise_auth",
+		Arguments: map[string]any{"project": "   "},
+	})
+	if err == nil && (badRes == nil || !badRes.IsError) {
+		t.Fatalf("expected error for blank project, got res=%+v", badRes)
+	}
+
+	// 3. Configure Enterprise auth writes .env (0600) and reports env_exists:true.
+	// Provide a dummy ADC file so CheckAuth succeeds in isolated environments.
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatalf("write dummy adc: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	entRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_configure_enterprise_auth",
+		Arguments: map[string]any{"project": "test-gcp-proj", "location": "global"},
+	})
+	if err != nil || entRes.IsError {
+		t.Fatalf("app_configure_enterprise_auth failed: err=%v res=%+v", err, entRes)
+	}
+	entRaw, _ := json.Marshal(entRes.StructuredContent)
+	if !strings.Contains(string(entRaw), `"env_exists":true`) {
+		t.Fatalf("expected env_exists:true after enterprise setup, got: %s", string(entRaw))
+	}
+	envPath := filepath.Join(pluginData, ".env")
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf(".env perm = %04o, want 0600", perm)
+	}
+
+	// 3b. Testing Enterprise auth via app_refresh_auth verifies live connectivity.
+	entTestRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_enterprise"},
+	})
+	if err != nil || entTestRes.IsError {
+		t.Fatalf("app_refresh_auth(gemini_enterprise) failed: err=%v res=%+v", err, entTestRes)
+	}
+
+	// 4. Refreshing API key mode while .env is still configured for Enterprise MUST return an error.
+	mismatchRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err == nil && (mismatchRes == nil || !mismatchRes.IsError) {
+		t.Fatalf("expected error when refreshing API key against Enterprise .env, got res=%+v", mismatchRes)
+	}
+
+	// 5. Invalid API key fails live probe and returns an error.
+	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=bad-key\n"), 0o600); err != nil {
+		t.Fatalf("write api key .env: %v", err)
+	}
+	probeFail = true
+	invalidKeyRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err == nil && (invalidKeyRes == nil || !invalidKeyRes.IsError) {
+		t.Fatalf("expected error for invalid API key, got res=%+v", invalidKeyRes)
+	}
+
+	// 6. Valid API key passes live probe and reloads live auth.
+	probeFail = false
+	refRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err != nil || refRes.IsError {
+		t.Fatalf("app_refresh_auth failed: err=%v res=%+v", err, refRes)
+	}
+	refRaw, _ := json.Marshal(refRes.StructuredContent)
+	if !strings.Contains(string(refRaw), `"configured":true`) || !strings.Contains(string(refRaw), `"backend":"gemini_api"`) {
+		t.Fatalf("expected live gemini_api auth after refresh, got: %s", string(refRaw))
 	}
 }

@@ -95,6 +95,33 @@ func EnsureDotEnvTemplate() (string, bool, error) {
 	return p, true, nil
 }
 
+// managedAuthEnvVars are cleared and reloaded from ${PLUGIN_DATA}/.env on
+// ReloadDotEnv so edits to .env take effect live without restarting the server.
+var managedAuthEnvVars = []string{
+	"GOOGLE_GENAI_USE_ENTERPRISE",
+	"GOOGLE_GENAI_USE_VERTEXAI",
+	"GOOGLE_CLOUD_PROJECT",
+	"GOOGLE_CLOUD_LOCATION",
+	"GOOGLE_CLOUD_REGION",
+	"GOOGLE_API_KEY",
+	"GEMINI_API_KEY",
+}
+
+// ReloadDotEnv clears managed auth environment variables and re-reads
+// DotEnvPath() fresh into the current process environment.
+func ReloadDotEnv() (string, bool, error) {
+	return ReloadDotEnvFile(DotEnvPath())
+}
+
+// ReloadDotEnvFile clears managed auth environment variables and re-reads path
+// fresh into the current process environment.
+func ReloadDotEnvFile(path string) (string, bool, error) {
+	for _, k := range managedAuthEnvVars {
+		_ = os.Unsetenv(k)
+	}
+	return LoadDotEnvFile(path)
+}
+
 // LoadDotEnv reads KEY=VALUE pairs from DotEnvPath() and sets them in the
 // current process environment when not already explicitly set (or empty).
 // Returns (path, loaded, err). A missing .env file is not an error.

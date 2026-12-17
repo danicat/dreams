@@ -96,4 +96,15 @@ func TestDotEnvTemplateAndLoad(t *testing.T) {
 	if !strings.Contains(string(raw), "GOOGLE_CLOUD_PROJECT=gcp-proj-2") || !strings.Contains(string(raw), "GOOGLE_CLOUD_LOCATION=europe-west1") {
 		t.Fatalf("unexpected .env contents:\n%s", string(raw))
 	}
+
+	// ReloadDotEnv clears stale env vars and loads the latest .env values live.
+	if _, loaded, err := ReloadDotEnv(); err != nil || !loaded {
+		t.Fatalf("ReloadDotEnv: loaded=%v err=%v", loaded, err)
+	}
+	if got := os.Getenv("GOOGLE_CLOUD_PROJECT"); got != "gcp-proj-2" {
+		t.Errorf("after ReloadDotEnv GOOGLE_CLOUD_PROJECT = %q, want gcp-proj-2", got)
+	}
+	if got := os.Getenv("GOOGLE_CLOUD_LOCATION"); got != "europe-west1" {
+		t.Errorf("after ReloadDotEnv GOOGLE_CLOUD_LOCATION = %q, want europe-west1", got)
+	}
 }

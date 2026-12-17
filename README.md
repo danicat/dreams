@@ -43,6 +43,8 @@ agy plugin install https://github.com/danicat/dreams
 
 Dreams keeps credentials strictly out of the webview iframe and out of chat transcripts. Store credentials in `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), which survives plugin updates and is loaded automatically by GUI-launched MCP servers, CLI commands, and nightly jobs.
 
+> **Why separate credentials from Antigravity?** Dreams runs unattended at 3:00 AM via your OS scheduler (even when the Antigravity App is closed), uses parallel workers with strict JSON schemas for deterministic scoring, works standalone via `go install`, and avoids spawning nightly chat threads in your sidebar. Antigravity also does not currently expose MCP `sampling/createMessage` to MCP Apps, so Dreams calls the Gemini API directly with your chosen project or key.
+
 Click the **"Set up AI features for Dreams"** prompt on the plugin page for guided setup, or run `dreams setup auth`:
 
 **Option A: Gemini Enterprise with Google Cloud ADC (recommended, no static API keys)**
