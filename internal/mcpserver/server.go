@@ -46,7 +46,7 @@ const (
 	// ServerName is the MCP server implementation name.
 	ServerName = "dreams"
 	// ServerVersion is the MCP server implementation version.
-	ServerVersion = "1.0.0"
+	ServerVersion = "0.1.0"
 )
 
 // Config configures the Dreams MCP server.
