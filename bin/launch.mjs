@@ -16,6 +16,7 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,6 +29,8 @@ const SUPPORTED_TARGETS = new Set([
 ]);
 
 const DOWNLOAD_TIMEOUT_MS = 60_000;
+const IGNORABLE_PRUNE_CODES = new Set(["ENOENT", "EBUSY", "EPERM"]);
+const RACE_RENAME_CODES = new Set(["EEXIST", "EPERM", "EBUSY"]);
 
 export function resolvePlatform(platform = process.platform, arch = process.arch) {
   const osMap = { darwin: "darwin", linux: "linux", win32: "windows" };
@@ -43,6 +46,7 @@ export function readPluginMeta(pluginRoot) {
   const manifestPath = path.join(pluginRoot, "plugin.json");
   const raw = fs.readFileSync(manifestPath, "utf8");
   const parsed = JSON.parse(raw);
+  const name = String(parsed.name || "dreams").trim() || "dreams";
   const version = String(parsed.version || "").trim();
   if (!version) {
     throw new Error(`Missing version in ${manifestPath}`);
@@ -50,7 +54,36 @@ export function readPluginMeta(pluginRoot) {
   const repoURL = String(parsed.repository || "https://github.com/danicat/dreams").trim();
   const match = repoURL.match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?\/?$/i);
   const repoSlug = match ? match[1] : "danicat/dreams";
-  return { version, repoSlug, repoURL };
+  return { name, version, repoSlug, repoURL };
+}
+
+function cleanEnvDir(val) {
+  const s = String(val || "").trim();
+  if (!s || /^\$\{.+\}$/.test(s)) {
+    return "";
+  }
+  return s;
+}
+
+export function resolveCacheDir({
+  pluginName = "dreams",
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+} = {}) {
+  const pluginData = cleanEnvDir(env?.PLUGIN_DATA);
+  if (pluginData) {
+    return path.join(pluginData, "bin");
+  }
+  if (platform === "darwin") {
+    return path.join(homeDir, "Library", "Caches", pluginName, "bin");
+  }
+  if (platform === "win32") {
+    const localAppData = cleanEnvDir(env?.LOCALAPPDATA) || path.join(homeDir, "AppData", "Local");
+    return path.join(localAppData, pluginName, "Cache", "bin");
+  }
+  const xdgCache = cleanEnvDir(env?.XDG_CACHE_HOME) || path.join(homeDir, ".cache");
+  return path.join(xdgCache, pluginName, "bin");
 }
 
 export function parseChecksums(text) {
@@ -77,11 +110,10 @@ function isRunnableFile(filePath, platform = process.platform) {
   }
 }
 
-export function findExistingBinary(pluginRoot, { goos, goarch, ext, version, platform = process.platform }) {
+export function findDevBinary(pluginRoot, { goos, goarch, ext, platform = process.platform }) {
   const binDir = path.join(pluginRoot, "bin");
   const candidates = [
     path.join(binDir, `dreams${ext}`),
-    path.join(binDir, `dreams-v${version}-${goos}-${goarch}${ext}`),
     path.join(binDir, `dreams-${goos}-${goarch}${ext}`),
   ];
   for (const candidate of candidates) {
@@ -92,41 +124,81 @@ export function findExistingBinary(pluginRoot, { goos, goarch, ext, version, pla
   return null;
 }
 
-function pruneOldVersionedBinaries(binDir, keepName, { goos, goarch, ext }) {
+export function pruneOldVersionedBinaries(
+  cacheDir,
+  keepName,
+  { goos, goarch, ext },
+  { readdirFn = fs.readdirSync, unlinkFn = fs.unlinkSync } = {}
+) {
   const suffix = `-${goos}-${goarch}${ext}`;
+  let entries;
   try {
-    for (const entry of fs.readdirSync(binDir)) {
-      if (entry !== keepName && entry.startsWith("dreams-v") && entry.endsWith(suffix)) {
-        try {
-          fs.unlinkSync(path.join(binDir, entry));
-        } catch {
-          // Best-effort cleanup of stale versioned binaries.
+    entries = readdirFn(cacheDir);
+  } catch (err) {
+    if (err && IGNORABLE_PRUNE_CODES.has(err.code)) return;
+    return;
+  }
+  for (const entry of entries) {
+    if (entry !== keepName && entry.startsWith("dreams-v") && entry.endsWith(suffix)) {
+      try {
+        unlinkFn(path.join(cacheDir, entry));
+      } catch (err) {
+        if (err && IGNORABLE_PRUNE_CODES.has(err.code)) {
+          continue;
         }
+        throw err;
       }
     }
+  }
+}
+
+function fileMatchesHash(filePath, expectedHash) {
+  try {
+    const bytes = fs.readFileSync(filePath);
+    const actualHash = crypto.createHash("sha256").update(bytes).digest("hex");
+    return actualHash === expectedHash;
   } catch {
-    // Ignore read errors during cleanup.
+    return false;
   }
 }
 
 export async function ensureBinary({
   pluginRoot,
+  cacheDir = "",
+  env = process.env,
+  homeDir = os.homedir(),
   platform = process.platform,
   arch = process.arch,
   fetchImpl = globalThis.fetch,
   stderr = process.stderr,
   releaseBaseURL = "",
+  renameFn = fs.renameSync,
 } = {}) {
   const plat = resolvePlatform(platform, arch);
   const meta = readPluginMeta(pluginRoot);
 
-  const existing = findExistingBinary(pluginRoot, {
-    ...plat,
-    version: meta.version,
-    platform,
-  });
-  if (existing) {
-    return existing;
+  // 1. Local dev override (strictly read-only check under PLUGIN_ROOT/bin).
+  const devBin = findDevBinary(pluginRoot, { ...plat, platform });
+  if (devBin) {
+    return devBin;
+  }
+
+  // 2. Writable cache directory (PLUGIN_DATA/bin or OS user cache dir; never PLUGIN_ROOT).
+  const resolvedCacheDir =
+    cacheDir ||
+    resolveCacheDir({
+      pluginName: meta.name,
+      env,
+      platform,
+      homeDir,
+    });
+
+  // 3. Version-matched cache hit.
+  const destName = `dreams-v${meta.version}-${plat.goos}-${plat.goarch}${plat.ext}`;
+  const destPath = path.join(resolvedCacheDir, destName);
+  if (isRunnableFile(destPath, platform)) {
+    pruneOldVersionedBinaries(resolvedCacheDir, destName, plat);
+    return destPath;
   }
 
   if (!SUPPORTED_TARGETS.has(plat.targetKey)) {
@@ -179,18 +251,40 @@ export async function ensureBinary({
     );
   }
 
-  const binDir = path.join(pluginRoot, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  const destName = `dreams-v${meta.version}-${plat.goos}-${plat.goarch}${plat.ext}`;
-  const destPath = path.join(binDir, destName);
-  const tmpPath = path.join(binDir, `.${destName}.tmp-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(resolvedCacheDir, { recursive: true });
+  const rand = crypto.randomBytes(6).toString("hex");
+  const tmpPath = path.join(resolvedCacheDir, `.${destName}.tmp-${process.pid}-${rand}`);
 
   try {
     fs.writeFileSync(tmpPath, bytes, { mode: platform === "win32" ? 0o666 : 0o755 });
     if (platform !== "win32") {
       fs.chmodSync(tmpPath, 0o755);
     }
-    fs.renameSync(tmpPath, destPath);
+    try {
+      renameFn(tmpPath, destPath);
+    } catch (renameErr) {
+      if (
+        renameErr &&
+        RACE_RENAME_CODES.has(renameErr.code) &&
+        isRunnableFile(destPath, platform) &&
+        fileMatchesHash(destPath, expectedHash)
+      ) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup error after verified concurrent win.
+        }
+      } else {
+        throw renameErr;
+      }
+    }
+    if (platform !== "win32") {
+      try {
+        fs.chmodSync(destPath, 0o755);
+      } catch {
+        // Ignore if another concurrent process already set mode or owns the file.
+      }
+    }
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
@@ -200,14 +294,16 @@ export async function ensureBinary({
     throw err;
   }
 
-  pruneOldVersionedBinaries(binDir, destName, plat);
+  pruneOldVersionedBinaries(resolvedCacheDir, destName, plat);
   return destPath;
 }
 
 async function main() {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const pluginRoot =
-    process.env.DREAMS_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(scriptDir, "..");
+    cleanEnvDir(process.env.DREAMS_PLUGIN_ROOT) ||
+    cleanEnvDir(process.env.PLUGIN_ROOT) ||
+    path.resolve(scriptDir, "..");
 
   let target;
   try {

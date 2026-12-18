@@ -39,7 +39,7 @@ Install directly as an Antigravity plugin (bundles the `open_dreams` Global MCP 
 agy plugin install https://github.com/danicat/dreams
 ```
 
-No Go toolchain or manual binary download is required. On first launch, the launcher automatically downloads and SHA-256-verifies the matching release binary for macOS (`arm64`/`amd64`), Linux (`amd64`/`arm64`), or Windows (`amd64`) from [GitHub Releases](https://github.com/danicat/dreams/releases) and caches it in `bin/`. Local source builds (`go build -o bin/dreams ./cmd/dreams`) always take priority without hitting the network.
+No Go toolchain or manual binary download is required. On first launch, the launcher automatically downloads and SHA-256-verifies the matching release binary for macOS (`arm64`/`amd64`), Linux (`amd64`/`arm64`), or Windows (`amd64`) from [GitHub Releases](https://github.com/danicat/dreams/releases) and caches it in `${PLUGIN_DATA}/bin/` (keeping the installed plugin directory strictly read-only). Local source builds (`go build -o bin/dreams ./cmd/dreams`) always take priority without hitting the network.
 
 ### Configuring AI Authentication
 

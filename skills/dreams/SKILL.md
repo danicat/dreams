@@ -64,7 +64,7 @@ Install directly as an Antigravity plugin (no Go toolchain required):
 agy plugin install https://github.com/danicat/dreams
 ```
 
-On first run, `bin/launch.mjs` automatically downloads and SHA-256-verifies the matching release binary from [GitHub Releases](https://github.com/danicat/dreams/releases) for macOS, Linux, or Windows and caches it in `<PLUGIN_DIR>/bin/`. Local builds (`go build -o <PLUGIN_DIR>/bin/dreams ./cmd/dreams`) take priority without network access.
+On first run, `bin/launch.mjs` automatically downloads and SHA-256-verifies the matching release binary from [GitHub Releases](https://github.com/danicat/dreams/releases) for macOS, Linux, or Windows and caches it in `${PLUGIN_DATA}/bin/` (leaving `<PLUGIN_DIR>` read-only). Local builds (`go build -o <PLUGIN_DIR>/bin/dreams ./cmd/dreams`) take priority without network access.
 
 ### Step 1: Run the built-in diagnostic check
 
