@@ -407,7 +407,7 @@ const state = {
   bootstrapped: false,
 };
 
-const app = new App({ name: 'Dreams', version: '0.1.2' }, {});
+const app = new App({ name: 'Dreams', version: '0.1.3' }, {});
 
 // ---------------------------------------------------------------------------
 // Defensive tool result helper
