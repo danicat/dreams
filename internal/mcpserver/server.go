@@ -47,7 +47,7 @@ const (
 	// ServerName is the MCP server implementation name.
 	ServerName = "dreams"
 	// ServerVersion is the MCP server implementation version.
-	ServerVersion = "0.2.0"
+	ServerVersion = "0.2.1"
 	// uiExtensionID is the SEP-1865 MCP App UI client capability identifier.
 	uiExtensionID = "io.modelcontextprotocol/ui"
 )

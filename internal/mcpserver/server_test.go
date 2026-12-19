@@ -668,12 +668,15 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	}
 
 	// 3. Configure Enterprise auth writes .env (0600) and reports env_exists:true.
-	// Provide a dummy ADC file so CheckAuth succeeds in isolated environments.
-	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	// Provide a dummy gcloud ADC directory (via CLOUDSDK_CONFIG) so CheckAuth
+	// succeeds in isolated CI environments even after ReloadDotEnv() clears
+	// GOOGLE_APPLICATION_CREDENTIALS.
+	gcloudDir := t.TempDir()
+	adcPath := filepath.Join(gcloudDir, "application_default_credentials.json")
 	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
 		t.Fatalf("write dummy adc: %v", err)
 	}
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	t.Setenv("CLOUDSDK_CONFIG", gcloudDir)
 	entRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_configure_enterprise_auth",
 		Arguments: map[string]any{"project": "test-gcp-proj", "location": "global"},
