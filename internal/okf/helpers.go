@@ -181,11 +181,17 @@ func capitalizeFirst(s string) string {
 }
 
 // IsValidWorkspaceMarker returns true only for repo-distinctive relative
-// markers, rejecting absolute/dot paths, boilerplate filenames, and other
-// territory slugs.
+// markers, rejecting absolute/dot paths, null bytes, backslashes, parent
+// traversal, boilerplate filenames, and other territory slugs.
 func IsValidWorkspaceMarker(raw, ownSlug string, allSlugs map[string]struct{}) bool {
 	rawTrim := strings.TrimSpace(raw)
 	if rawTrim == "" {
+		return false
+	}
+	if strings.ContainsRune(rawTrim, '\x00') || strings.Contains(rawTrim, `\`) || strings.Contains(rawTrim, "..") {
+		return false
+	}
+	if len(rawTrim) >= 2 && rawTrim[1] == ':' {
 		return false
 	}
 	if strings.HasPrefix(rawTrim, ".") || strings.HasPrefix(rawTrim, "~") || strings.HasPrefix(rawTrim, "/") || filepath.IsAbs(rawTrim) {

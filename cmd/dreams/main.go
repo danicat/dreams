@@ -30,6 +30,7 @@ import (
 
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/hook"
+	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/mcpserver"
 	"github.com/danicat/dreams/internal/setup"
 	"github.com/danicat/dreams/internal/store"
@@ -238,7 +239,7 @@ func cmdRun(ctx context.Context, args []string, okfDir, brainDir string, stdout,
 		fmt.Fprintf(stderr, "load runtime config error: %v\n", err)
 		return 1
 	}
-	client, err := setup.BuildLLMClient(ctx, rc)
+	client, err := llm.NewClient(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "init llm client error: %v\n", err)
 		return 1
@@ -698,6 +699,10 @@ func cmdSetupAuth(ctx context.Context, args []string, okfDir, brainDir string, s
 		}
 		if varName == "GEMINI_API_KEY" || varName == "GOOGLE_API_KEY" {
 			if _, err := setup.UpsertDotEnvVar("GOOGLE_GENAI_USE_ENTERPRISE", "false"); err != nil {
+				fmt.Fprintf(stderr, "update .env error: %v\n", err)
+				return 1
+			}
+			if _, err := setup.UpsertDotEnvVar("GOOGLE_GENAI_USE_VERTEXAI", "false"); err != nil {
 				fmt.Fprintf(stderr, "update .env error: %v\n", err)
 				return 1
 			}

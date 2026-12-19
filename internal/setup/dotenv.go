@@ -25,7 +25,7 @@ import (
 	"github.com/danicat/dreams/internal/fsutil"
 )
 
-const dotEnvTemplate = `# Dreams AI Configuration (Layer 1 · mode 0600)
+const dotEnvTemplate = `# Dreams AI Configuration
 # Uncomment ONE of the two provider options below, save, then run: dreams setup --check
 
 # --- Option 1: Gemini Enterprise (Google Cloud ADC) ---
@@ -40,11 +40,19 @@ const dotEnvTemplate = `# Dreams AI Configuration (Layer 1 · mode 0600)
 # GEMINI_API_KEY=your-api-key
 `
 
+func cleanEnv(name string) string {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" || (strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")) {
+		return ""
+	}
+	return v
+}
+
 // PluginDataDir returns the persistent, update-safe data directory for Dreams.
 // Uses Antigravity's PLUGIN_DATA environment variable when present, falling back
 // to ~/.gemini/antigravity/plugin_data/dreams for standalone CLI and scheduler runs.
 func PluginDataDir() string {
-	if p := strings.TrimSpace(os.Getenv("PLUGIN_DATA")); p != "" {
+	if p := cleanEnv("PLUGIN_DATA"); p != "" {
 		return p
 	}
 	home, err := os.UserHomeDir()
@@ -103,6 +111,7 @@ var managedAuthEnvVars = []string{
 	"GOOGLE_CLOUD_PROJECT",
 	"GOOGLE_CLOUD_LOCATION",
 	"GOOGLE_CLOUD_REGION",
+	"GOOGLE_APPLICATION_CREDENTIALS",
 	"GOOGLE_API_KEY",
 	"GEMINI_API_KEY",
 }
@@ -163,7 +172,7 @@ func LoadDotEnvFile(path string) (string, bool, error) {
 		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
 			val = val[1 : len(val)-1]
 		}
-		if strings.TrimSpace(os.Getenv(key)) == "" && val != "" {
+		if cleanEnv(key) == "" && val != "" {
 			_ = os.Setenv(key, val)
 		}
 	}

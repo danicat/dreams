@@ -108,3 +108,55 @@ func TestDotEnvTemplateAndLoad(t *testing.T) {
 		t.Errorf("after ReloadDotEnv GOOGLE_CLOUD_LOCATION = %q, want europe-west1", got)
 	}
 }
+
+func TestReloadDotEnvClearsGoogleApplicationCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PLUGIN_DATA", dir)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/stale-adc.json")
+
+	p := filepath.Join(dir, ".env")
+	if err := os.WriteFile(p, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-key\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	if _, loaded, err := ReloadDotEnv(); err != nil || !loaded {
+		t.Fatalf("ReloadDotEnv: loaded=%v err=%v", loaded, err)
+	}
+	if got := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); got != "" {
+		t.Errorf("GOOGLE_APPLICATION_CREDENTIALS = %q after ReloadDotEnv, want empty", got)
+	}
+	if got := os.Getenv("GEMINI_API_KEY"); got != "test-key" {
+		t.Errorf("GEMINI_API_KEY = %q after ReloadDotEnv, want test-key", got)
+	}
+}
+
+func TestPluginDataDirIgnoresUnexpandedPlaceholder(t *testing.T) {
+	t.Setenv("PLUGIN_DATA", "${PLUGIN_DATA}")
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Fatalf("os.UserHomeDir: %v", err)
+	}
+	want := filepath.Join(home, ".gemini", "antigravity", "plugin_data", "dreams")
+	if got := PluginDataDir(); got != want {
+		t.Errorf("PluginDataDir() = %q, want fallback %q", got, want)
+	}
+}
+
+func TestLoadDotEnvOverridesUnexpandedPlaceholder(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PLUGIN_DATA", dir)
+	t.Setenv("GEMINI_API_KEY", "${GEMINI_API_KEY}")
+
+	p := filepath.Join(dir, ".env")
+	if err := os.WriteFile(p, []byte("GEMINI_API_KEY=real-key-from-dotenv\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	if _, loaded, err := LoadDotEnv(); err != nil || !loaded {
+		t.Fatalf("LoadDotEnv: loaded=%v err=%v", loaded, err)
+	}
+	if got := os.Getenv("GEMINI_API_KEY"); got != "real-key-from-dotenv" {
+		t.Errorf("GEMINI_API_KEY = %q, want real-key-from-dotenv", got)
+	}
+}

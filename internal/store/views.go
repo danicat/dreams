@@ -16,8 +16,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -233,7 +235,7 @@ func RenderBundleViews(root string, writeMarkdown bool) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("marshal manifest: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := fsutil.AtomicWrite(filepath.Join(root, "manifest.json"), raw, 0o600); err != nil {
+	if err := fsutil.AtomicWriteInRoot(root, "manifest.json", raw, 0o600); err != nil {
 		return Manifest{}, err
 	}
 
@@ -307,7 +309,7 @@ func RenderBundleViews(root string, writeMarkdown bool) (Manifest, error) {
 		OKFVersion:  okf.Version,
 		Generated:   &okf.GeneratedInfo{At: manifest.UpdatedAt, By: "dreams/store"},
 	}
-	if err := okf.WriteDoc(filepath.Join(root, "index.md"), idxMeta, strings.Join(lines, "\n")); err != nil {
+	if err := okf.WriteDoc(root, "index.md", idxMeta, strings.Join(lines, "\n")); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
@@ -316,7 +318,7 @@ func RenderBundleViews(root string, writeMarkdown bool) (Manifest, error) {
 // ValidateBundle checks structural invariants across the OKF bundle: YAML
 // frontmatter fields, relative Markdown links, episode transcript provenance,
 // and discovery external_sources http(s) URLs.
-func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
+func ValidateBundle(root string, checkTranscripts bool, brainDir ...string) ([]string, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -327,6 +329,14 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 	if !info.IsDir() {
 		return []string{fmt.Sprintf("Bundle path is not a directory: %s", root)}, nil
 	}
+
+	r, err := fsutil.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+
+	allowedBrain := resolveBrainDir(brainDir...)
 
 	var mdFiles []string
 	topIdx := filepath.Join(root, "index.md")
@@ -357,7 +367,12 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 		if err != nil {
 			rel = md
 		}
-		meta, body, err := okf.ReadDoc(md)
+		rawDoc, err := r.ReadFile(rel)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: failed to read/parse (%v)", rel, err))
+			continue
+		}
+		meta, body, err := okf.ParseFrontmatter(string(rawDoc))
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: failed to read/parse (%v)", rel, err))
 			continue
@@ -389,8 +404,12 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 			if clean == "" || !strings.HasSuffix(clean, ".md") {
 				continue
 			}
-			resolved := filepath.Join(filepath.Dir(md), clean)
-			if _, err := os.Stat(resolved); err != nil {
+			contained, exists := checkRootRelativeRef(r, rel, clean)
+			if !contained {
+				errs = append(errs, fmt.Sprintf("%s: uncontained relative link '%s'", rel, target))
+				continue
+			}
+			if !exists {
 				errs = append(errs, fmt.Sprintf("%s: broken relative link '%s'", rel, target))
 			}
 		}
@@ -404,9 +423,12 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 				if strings.TrimSpace(src.ID) == "" || strings.TrimSpace(src.Steps) == "" || strings.TrimSpace(src.Transcript) == "" {
 					errs = append(errs, fmt.Sprintf("%s: episode source missing id, steps, or transcript", rel))
 				} else if checkTranscripts {
-					st, err := os.Stat(src.Transcript)
-					if err != nil || st.IsDir() {
-						errs = append(errs, fmt.Sprintf("%s: transcript missing on disk: %s", rel, src.Transcript))
+					if err := fsutil.VerifyFileInRoot(allowedBrain, src.Transcript); err != nil {
+						if errors.Is(err, os.ErrNotExist) {
+							errs = append(errs, fmt.Sprintf("%s: transcript missing on disk: %s", rel, src.Transcript))
+						} else {
+							errs = append(errs, fmt.Sprintf("%s: uncontained transcript path: %s", rel, src.Transcript))
+						}
 					}
 				}
 			}
@@ -418,8 +440,12 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 				errs = append(errs, fmt.Sprintf("%s: active %s missing 'when_to_read' trigger", rel, meta.Type))
 			}
 			for _, src := range meta.Sources {
-				resolved := filepath.Join(filepath.Dir(md), src)
-				if _, err := os.Stat(resolved); err != nil {
+				contained, exists := checkRootRelativeRef(r, rel, src)
+				if !contained {
+					errs = append(errs, fmt.Sprintf("%s: uncontained source reference '%s'", rel, src))
+					continue
+				}
+				if !exists {
 					errs = append(errs, fmt.Sprintf("%s: broken source reference '%s'", rel, src))
 				}
 			}
@@ -437,6 +463,24 @@ func ValidateBundle(root string, checkTranscripts bool) ([]string, error) {
 		}
 	}
 	return errs, nil
+}
+
+func checkRootRelativeRef(r *os.Root, baseRel, ref string) (contained bool, exists bool) {
+	if strings.TrimSpace(ref) == "" || strings.ContainsRune(ref, '\x00') || strings.ContainsRune(ref, '\\') || strings.HasPrefix(ref, "/") || filepath.IsAbs(ref) {
+		return false, false
+	}
+	joined := path.Join(path.Dir(filepath.ToSlash(baseRel)), ref)
+	if joined == "" || joined == "." || joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
+		return false, false
+	}
+	_, err := r.Stat(joined)
+	if err == nil {
+		return true, true
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true, false
+	}
+	return false, false
 }
 
 func sortedKeys(m map[string]struct{}) []string {

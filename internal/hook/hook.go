@@ -519,7 +519,7 @@ func isSafeMarker(m string) bool {
 
 func safeCardPath(absRoot string, rootHandle *os.Root, relPath string) (string, bool) {
 	trimmed := strings.TrimSpace(relPath)
-	if trimmed == "" || strings.Contains(trimmed, "\\") {
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\\") {
 		return "", false
 	}
 	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
@@ -574,7 +574,7 @@ func renderUninitializedMessage(okfDir, binPath string) string {
 	return strings.Join([]string{
 		"# Dream Memory System (Not Yet Initialized)",
 		fmt.Sprintf("The `dreams` memory plugin is installed, but `%s` has no consolidated memories yet.", okfDir),
-		"- Call `open_dreams` so the user can check auth, run an initial nap, and enable the nightly schedule directly in the Dreams side-pane UI.",
+		"- Call `open_dreams` so the user can check auth, run an initial nap, and enable the nightly schedule directly in the Dreams UI.",
 		fmt.Sprintf("- For terminal diagnostics, you can also run `%s setup --check`.", binPath),
 	}, "\n")
 }

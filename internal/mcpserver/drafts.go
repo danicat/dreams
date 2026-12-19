@@ -55,10 +55,22 @@ type SkillCandidate struct {
 	PromotionNote *okf.PromotionNote `json:"promotion_note,omitempty"`
 }
 
+func validateSlugInput(slug string) (string, error) {
+	raw := strings.TrimSpace(slug)
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.ContainsAny(raw, `/\`) || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("invalid slug %q", slug)
+	}
+	safe := okf.Slugify(raw, 64)
+	if safe == "" || safe == "untitled" {
+		return "", fmt.Errorf("invalid slug %q", slug)
+	}
+	return safe, nil
+}
+
 func saveSkillDraft(okfDir string, draft SkillDraft) error {
-	safeSlug := okf.Slugify(draft.Slug, 64)
-	if safeSlug == "" || safeSlug == "untitled" {
-		return fmt.Errorf("invalid skill draft slug %q", draft.Slug)
+	safeSlug, err := validateSlugInput(draft.Slug)
+	if err != nil {
+		return fmt.Errorf("invalid skill draft slug %q: %w", draft.Slug, err)
 	}
 	draft.Slug = safeSlug
 	if draft.SchemaSlug == "" {
@@ -67,19 +79,12 @@ func saveSkillDraft(okfDir string, draft SkillDraft) error {
 	if strings.TrimSpace(draft.Status) == "" {
 		draft.Status = "draft"
 	}
-	dir := filepath.Join(okfDir, skillDraftsDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create skill_drafts dir: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("chmod skill_drafts dir: %w", err)
-	}
 	raw, err := json.MarshalIndent(draft, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal skill draft: %w", err)
 	}
 	raw = append(raw, '\n')
-	return fsutil.AtomicWrite(filepath.Join(dir, safeSlug+".json"), raw, 0o600)
+	return fsutil.AtomicWriteInRoot(okfDir, skillDraftsDir+"/"+safeSlug+".json", raw, 0o600)
 }
 
 func listSkillDrafts(okfDir string) ([]SkillDraft, error) {
@@ -132,10 +137,10 @@ func listSkillDrafts(okfDir string) ([]SkillDraft, error) {
 }
 
 func discardSkillDraft(okfDir, slug string) (bool, error) {
-	if strings.TrimSpace(slug) == "" {
-		return false, errors.New("slug is required")
+	safeSlug, err := validateSlugInput(slug)
+	if err != nil {
+		return false, err
 	}
-	safeSlug := okf.Slugify(slug, 64)
 	r, err := fsutil.OpenRoot(okfDir)
 	if err != nil {
 		return false, err
@@ -153,10 +158,10 @@ func discardSkillDraft(okfDir, slug string) (bool, error) {
 }
 
 func markSkillPromoted(okfDir, slug, installedPath string) (SkillDraft, error) {
-	if strings.TrimSpace(slug) == "" {
-		return SkillDraft{}, errors.New("slug is required")
+	safeSlug, err := validateSlugInput(slug)
+	if err != nil {
+		return SkillDraft{}, err
 	}
-	safeSlug := okf.Slugify(slug, 64)
 	r, err := fsutil.OpenRoot(okfDir)
 	if err != nil {
 		return SkillDraft{}, err
@@ -190,16 +195,20 @@ func markSkillPromoted(okfDir, slug, installedPath string) (SkillDraft, error) {
 	}
 
 	// Best-effort: stamp graduated_as on the source insight card if it exists.
-	insightPath := filepath.Join(okfDir, "insights", okf.Slugify(d.SchemaSlug, 64)+".md")
-	if meta, body, err := okf.ReadDoc(insightPath); err == nil {
-		if meta.Promotion == nil {
-			meta.Promotion = &okf.PromotionNote{}
+	if schemaSlug, err := validateSlugInput(d.SchemaSlug); err == nil {
+		insightRel := filepath.Join("insights", schemaSlug+".md")
+		if rawInsight, err := r.ReadFile(insightRel); err == nil {
+			if meta, body, err := okf.ParseFrontmatter(string(rawInsight)); err == nil {
+				if meta.Promotion == nil {
+					meta.Promotion = &okf.PromotionNote{}
+				}
+				meta.Promotion.GraduatedAs = d.SkillName
+				if meta.Promotion.NotedAt == "" {
+					meta.Promotion.NotedAt = nowISO
+				}
+				_ = okf.WriteDoc(okfDir, "insights/"+schemaSlug+".md", meta, body)
+			}
 		}
-		meta.Promotion.GraduatedAs = d.SkillName
-		if meta.Promotion.NotedAt == "" {
-			meta.Promotion.NotedAt = nowISO
-		}
-		_ = okf.WriteDoc(insightPath, meta, body)
 	}
 	return d, nil
 }

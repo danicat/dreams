@@ -141,6 +141,8 @@ func TestCheckDiagnostics(t *testing.T) {
 }
 
 func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
 	home := t.TempDir()
 	okfDir := filepath.Join(home, ".agents", "dreams")
 	binPath := "/usr/local/bin/dreams"
@@ -212,6 +214,8 @@ func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
 }
 
 func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
 	runner := &fakeRunner{
 		crontab: "0 1 * * * /usr/bin/backup\n15 2 * * * /old/dreams run # antigravity-dreams\n",
 	}
@@ -275,6 +279,8 @@ func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
 }
 
 func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
 	runner := &fakeRunner{}
 	okfDir := `C:\Users\dev\.agents\dreams`
 	binPath := `C:\Users\dev\bin\dreams.exe`
@@ -317,5 +323,142 @@ func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
 	}
 	if !strings.Contains(umsg, "Removed Windows Task Scheduler") {
 		t.Fatalf("unexpected schtasks uninstall message: %s", umsg)
+	}
+}
+
+func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
+	fakeBin := t.TempDir()
+	fakeNode := filepath.Join(fakeBin, "node")
+	if err := os.WriteFile(fakeNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake node: %v", err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	pluginRoot := t.TempDir()
+	launchMJS := filepath.Join(pluginRoot, "bin", "launch.mjs")
+	if err := os.MkdirAll(filepath.Dir(launchMJS), 0o755); err != nil {
+		t.Fatalf("mkdir plugin bin: %v", err)
+	}
+	if err := os.WriteFile(launchMJS, []byte("// launcher\n"), 0o755); err != nil {
+		t.Fatalf("write launch.mjs: %v", err)
+	}
+	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.1.3-darwin-arm64")
+
+	// 1. Standalone binary mode (no env, no launch.mjs near binPath) -> uses binPath directly.
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
+	standaloneBin := filepath.Join(t.TempDir(), "dreams")
+	prog, prefix := ResolveScheduleCommand(standaloneBin)
+	if prog != standaloneBin || len(prefix) != 0 {
+		t.Fatalf("standalone ResolveScheduleCommand = (%q, %v), want (%q, nil)", prog, prefix, standaloneBin)
+	}
+
+	// 2. Sibling/parent auto-discovery from binPath finds <pluginRoot>/bin/launch.mjs.
+	prog, prefix = ResolveScheduleCommand(versionedBin)
+	if prog != fakeNode || len(prefix) != 1 || prefix[0] != launchMJS {
+		t.Fatalf("auto-discovered ResolveScheduleCommand = (%q, %v), want (%q, [%q])", prog, prefix, fakeNode, launchMJS)
+	}
+
+	// 3. Explicit DREAMS_PLUGIN_ROOT resolves launch.mjs even for unrelated binPath.
+	t.Setenv("DREAMS_PLUGIN_ROOT", pluginRoot)
+	t.Setenv("PLUGIN_ROOT", "${PLUGIN_ROOT}")
+
+	// 3a. macOS launchd plist emits [node, launch.mjs, --okf-dir, okfDir, run], WorkingDirectory, and DREAMS_PLUGIN_ROOT.
+	home := t.TempDir()
+	okfDir := filepath.Join(home, ".agents", "dreams")
+	macRunner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    2,
+		Minute:  45,
+		OKFDir:  okfDir,
+		BinPath: versionedBin,
+		Runner:  macRunner,
+		GOOS:    "darwin",
+		HomeDir: home,
+		UID:     501,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(darwin launch.mjs): %v", err)
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
+	plistRaw, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	plistStr := string(plistRaw)
+	var parsed any
+	if err := xml.Unmarshal(plistRaw, &parsed); err != nil {
+		t.Fatalf("invalid plist XML: %v\n%s", err, plistStr)
+	}
+	for _, want := range []string{
+		"<string>" + fakeNode + "</string>",
+		"<string>" + launchMJS + "</string>",
+		"<string>--okf-dir</string>",
+		"<string>" + okfDir + "</string>",
+		"<string>run</string>",
+		"<key>WorkingDirectory</key>\n\t<string>" + filepath.Dir(launchMJS) + "</string>",
+		"<key>DREAMS_PLUGIN_ROOT</key>\n\t\t<string>" + pluginRoot + "</string>",
+	} {
+		if !strings.Contains(plistStr, want) {
+			t.Errorf("macOS plist missing %q:\n%s", want, plistStr)
+		}
+	}
+	if strings.Contains(plistStr, versionedBin) {
+		t.Errorf("macOS plist should reference launch.mjs instead of versioned binary %q:\n%s", versionedBin, plistStr)
+	}
+	// Custom *dream*.plist using launch.mjs is also discovered by discoverMacOSPlist.
+	customHome := t.TempDir()
+	customPlist := filepath.Join(customHome, "Library", "LaunchAgents", "custom.dreams.plist")
+	if err := os.MkdirAll(filepath.Dir(customPlist), 0o755); err != nil {
+		t.Fatalf("mkdir custom LaunchAgents: %v", err)
+	}
+	if err := os.WriteFile(customPlist, plistRaw, 0o600); err != nil {
+		t.Fatalf("write custom plist: %v", err)
+	}
+	if got := discoverMacOSPlist(customHome, "/nonexistent/new-dreams-v0.2.0"); got != customPlist {
+		t.Errorf("discoverMacOSPlist = %q, want %q", got, customPlist)
+	}
+
+	// 3b. Linux crontab quotes node and launch.mjs before --okf-dir <okfDir> run.
+	linuxRunner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    3,
+		Minute:  20,
+		OKFDir:  okfDir,
+		BinPath: versionedBin,
+		Runner:  linuxRunner,
+		GOOS:    "linux",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(linux launch.mjs): %v", err)
+	}
+	wantCronPrefix := fmt.Sprintf("20 3 * * * %s %s --okf-dir %s run >>", shellQuote(fakeNode), shellQuote(launchMJS), shellQuote(okfDir))
+	if !strings.Contains(linuxRunner.crontab, wantCronPrefix) {
+		t.Errorf("crontab = %q, want prefix %q", linuxRunner.crontab, wantCronPrefix)
+	}
+
+	// 3c. Windows schtasks quotes node and launch.mjs in /TR.
+	winRunner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    4,
+		Minute:  10,
+		OKFDir:  okfDir,
+		BinPath: versionedBin,
+		Runner:  winRunner,
+		GOOS:    "windows",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(windows launch.mjs): %v", err)
+	}
+	wantTR := fmt.Sprintf(`"%s" "%s" --okf-dir "%s" run`, fakeNode, launchMJS, okfDir)
+	foundTR := false
+	for _, call := range winRunner.calls {
+		for i := 0; i < len(call.args)-1; i++ {
+			if call.args[i] == "/TR" && call.args[i+1] == wantTR {
+				foundTR = true
+			}
+		}
+	}
+	if !foundTR {
+		t.Errorf("windows schtasks /TR not %q; calls = %+v", wantTR, winRunner.calls)
 	}
 }

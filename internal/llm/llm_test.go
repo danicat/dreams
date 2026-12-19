@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"google.golang.org/genai"
+
+	"github.com/danicat/dreams/internal/fsutil"
 )
 
 // Compile-time check that GenAIClient implements Client.
@@ -529,7 +531,7 @@ func TestRedactSecrets(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := RedactSecrets(tc.input)
+			got := fsutil.RedactSecrets(tc.input)
 			if strings.Contains(got, tc.secret) {
 				t.Fatalf("RedactSecrets(%q) leaked %q -> %q", tc.input, tc.secret, got)
 			}

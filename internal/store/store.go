@@ -55,6 +55,12 @@ func ListDocs(dir string) ([]Doc, error) {
 		return nil, fmt.Errorf("read layer dir %q: %w", dir, err)
 	}
 
+	r, err := fsutil.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
@@ -71,9 +77,13 @@ func ListDocs(dir string) ([]Doc, error) {
 	docs := make([]Doc, 0, len(names))
 	for _, name := range names {
 		p := filepath.Join(dir, name)
-		meta, body, err := okf.ReadDoc(p)
+		data, err := r.ReadFile(name)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read doc %q: %w", p, err)
+		}
+		meta, body, err := okf.ParseFrontmatter(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("parse doc %q: %w", p, err)
 		}
 		docs = append(docs, Doc{
 			Path: p,
@@ -98,7 +108,11 @@ func MoveToGraveyard(root, slug, reason, asOfISO string) (bool, error) {
 	}
 	defer func() { _ = r.Close() }()
 
-	safeSlug := okf.Slugify(slug, 64)
+	rawSlug := strings.TrimSuffix(strings.TrimSpace(slug), ".md")
+	if rawSlug == "" || rawSlug == "." || strings.ContainsRune(rawSlug, '\x00') || strings.ContainsAny(rawSlug, `/\`) || strings.Contains(rawSlug, "..") {
+		return false, fmt.Errorf("invalid insight slug %q", slug)
+	}
+	safeSlug := okf.Slugify(rawSlug, 64)
 	srcRel := filepath.Join("insights", safeSlug+".md")
 	data, err := r.ReadFile(srcRel)
 	if err != nil {
@@ -118,8 +132,7 @@ func MoveToGraveyard(root, slug, reason, asOfISO string) (bool, error) {
 	meta.RetiredAt = asOfISO
 	meta.RetiredReason = okf.SanitizeProse(reason)
 
-	dstPath := filepath.Join(root, "graveyard", safeSlug+".md")
-	if err := okf.WriteDoc(dstPath, meta, body); err != nil {
+	if err := okf.WriteDoc(root, "graveyard/"+safeSlug+".md", meta, body); err != nil {
 		return false, err
 	}
 	if err := r.Remove(srcRel); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -142,20 +155,18 @@ func ReviveFromGraveyard(root, slug, asOfISO string, boostDate *time.Time) (stri
 	}
 	defer func() { _ = r.Close() }()
 
-	rawSlug := strings.TrimSuffix(strings.TrimSpace(slug), ".md")
-	if rawSlug == "" || strings.ContainsAny(rawSlug, `/\`) || strings.Contains(rawSlug, "..") {
+	rawTrim := strings.TrimSpace(slug)
+	if rawTrim == "" || strings.ContainsRune(rawTrim, '\x00') || strings.ContainsAny(rawTrim, `/\`) || strings.Contains(rawTrim, "..") {
+		return "", fmt.Errorf("invalid graveyard slug %q", slug)
+	}
+	rawSlug := strings.TrimSuffix(rawTrim, ".md")
+	if rawSlug == "" || rawSlug == "." {
 		return "", fmt.Errorf("invalid graveyard slug %q", slug)
 	}
 	srcRel := filepath.Join("graveyard", rawSlug+".md")
 	data, err := r.ReadFile(srcRel)
 	if err != nil {
-		safeSlug := okf.Slugify(rawSlug, 64)
-		srcRel = filepath.Join("graveyard", safeSlug+".md")
-		data, err = r.ReadFile(srcRel)
-		if err != nil {
-			return "", fmt.Errorf("read graveyard card %q: %w", srcRel, err)
-		}
-		rawSlug = safeSlug
+		return "", fmt.Errorf("read graveyard card %q: %w", srcRel, err)
 	}
 
 	meta, body, err := okf.ParseFrontmatter(string(data))
@@ -179,7 +190,7 @@ func ReviveFromGraveyard(root, slug, asOfISO string, boostDate *time.Time) (stri
 		meta.RevivedAt = asOfISO
 
 		dstPath := filepath.Join(root, origLayer, restoredSlug+".md")
-		if err := okf.WriteDoc(dstPath, meta, body); err != nil {
+		if err := okf.WriteDoc(root, origLayer+"/"+restoredSlug+".md", meta, body); err != nil {
 			return "", err
 		}
 		if err := r.Remove(srcRel); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -223,7 +234,7 @@ func ReviveFromGraveyard(root, slug, asOfISO string, boostDate *time.Time) (stri
 		restoredSlug = rawSlug
 	}
 	dstPath := filepath.Join(root, "insights", restoredSlug+".md")
-	if err := okf.WriteDoc(dstPath, meta, body); err != nil {
+	if err := okf.WriteDoc(root, "insights/"+restoredSlug+".md", meta, body); err != nil {
 		return "", err
 	}
 	if err := r.Remove(srcRel); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -250,15 +261,16 @@ func deleteCardNoRender(root, relPath, asOfISO string) (permanent bool, err erro
 	if err := EnsureBundle(root); err != nil {
 		return false, err
 	}
-	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
-	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, "..") || !strings.HasSuffix(cleaned, ".md") {
+	raw := strings.TrimSpace(relPath)
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.Contains(raw, "..") || strings.Contains(raw, `\`) || strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) || !strings.HasSuffix(raw, ".md") {
 		return false, fmt.Errorf("invalid card path %q", relPath)
 	}
-	parts := strings.Split(cleaned, "/")
-	if len(parts) != 2 || parts[1] == "index.md" {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[1] == ".md" || parts[1] == "index.md" {
 		return false, fmt.Errorf("invalid card path %q", relPath)
 	}
 	layer, name := parts[0], parts[1]
+	cleaned := layer + "/" + name
 	slug := strings.TrimSuffix(name, ".md")
 
 	r, err := fsutil.OpenRoot(root)
@@ -301,8 +313,7 @@ func deleteCardNoRender(root, relPath, asOfISO string) (permanent bool, err erro
 	if layer != "insights" {
 		graveName = layer + "--" + slug + ".md"
 	}
-	dstPath := filepath.Join(root, "graveyard", graveName)
-	if err := okf.WriteDoc(dstPath, meta, body); err != nil {
+	if err := okf.WriteDoc(root, "graveyard/"+graveName, meta, body); err != nil {
 		return false, err
 	}
 	if err := r.Remove(filepath.FromSlash(cleaned)); err != nil && !errors.Is(err, os.ErrNotExist) {

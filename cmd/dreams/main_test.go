@@ -34,7 +34,7 @@ func seedTestBundle(t *testing.T, okfDir string) {
 	}
 
 	// Active insight card.
-	err := okf.WriteDoc(filepath.Join(okfDir, "insights", "streaming-jsonl.md"), okf.CardMeta{
+	err := okf.WriteDoc(okfDir, "insights/streaming-jsonl.md", okf.CardMeta{
 		OKFVersion:  okf.Version,
 		Type:        "insight",
 		Origin:      "internal",
@@ -50,7 +50,7 @@ func seedTestBundle(t *testing.T, okfDir string) {
 	}
 
 	// Archived insight card in graveyard/.
-	err = okf.WriteDoc(filepath.Join(okfDir, "graveyard", "old-pattern.md"), okf.CardMeta{
+	err = okf.WriteDoc(okfDir, "graveyard/old-pattern.md", okf.CardMeta{
 		OKFVersion:  okf.Version,
 		Type:        "insight",
 		Origin:      "internal",

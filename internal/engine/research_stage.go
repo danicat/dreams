@@ -97,7 +97,7 @@ func SaveResearchStage(okfDir string, st ResearchStageState) error {
 		return fmt.Errorf("marshal research stage: %w", err)
 	}
 	raw = append(raw, '\n')
-	return fsutil.AtomicWrite(filepath.Join(okfDir, researchStageFile), raw, 0o600)
+	return fsutil.AtomicWriteInRoot(okfDir, researchStageFile, raw, 0o600)
 }
 
 func (e *Engine) runResearchGateStep(
@@ -584,8 +584,7 @@ func (e *Engine) runConsolidateStep(
 			Generated:       &okf.GeneratedInfo{At: asOfISO, By: "dreams/consolidate"},
 		}
 		body := renderDiscoveryBody(title, synthResp.Data, extSources, lead.LocalSources)
-		dst := filepath.Join(e.cfg.OKFDir, "insights", finalSlug+".md")
-		if err := okf.WriteDoc(dst, meta, body); err != nil {
+		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+finalSlug+".md", meta, body); err != nil {
 			return upserted, skipped, err
 		}
 		upserted = append(upserted, finalSlug)

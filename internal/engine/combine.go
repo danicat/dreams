@@ -58,14 +58,19 @@ func (e *Engine) CombineInsights(ctx context.Context, opts CombineInsightsOpts, 
 		return CombineInsightsResult{}, errors.New("llm client is not configured")
 	}
 
-	// Deduplicate and validate requested insight paths.
+	// Deduplicate and strictly validate requested insight paths (exact 2-segment insights/<file>.md).
 	seenPaths := make(map[string]bool)
 	var cleanPaths []string
 	for _, raw := range opts.RelPaths {
-		p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-		if p == "" || p == "." || !strings.HasPrefix(p, "insights/") || !strings.HasSuffix(p, ".md") {
-			return CombineInsightsResult{}, fmt.Errorf("combine requires insights/*.md paths, got %q", raw)
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || strings.Contains(trimmed, "..") || strings.Contains(trimmed, `\`) || strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+			return CombineInsightsResult{}, fmt.Errorf("combine requires insights/<file>.md paths, got %q", raw)
 		}
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 2 || parts[0] != "insights" || parts[1] == "" || parts[1] == ".md" || parts[1] == "index.md" || !strings.HasSuffix(parts[1], ".md") {
+			return CombineInsightsResult{}, fmt.Errorf("combine requires exact 2-segment insights/<file>.md paths, got %q", raw)
+		}
+		p := parts[0] + "/" + parts[1]
 		if !seenPaths[p] {
 			seenPaths[p] = true
 			cleanPaths = append(cleanPaths, p)
@@ -312,15 +317,14 @@ func (e *Engine) CombineInsights(ctx context.Context, opts CombineInsightsOpts, 
 	}
 	sort.Strings(archived)
 
-	dst := filepath.Join(e.cfg.OKFDir, "insights", newSlug+".md")
-	if err := okf.WriteDoc(dst, meta, strings.Join(bodyLines, "\n")+"\n"); err != nil {
+	outRel := "insights/" + newSlug + ".md"
+	if err := okf.WriteDoc(e.cfg.OKFDir, outRel, meta, strings.Join(bodyLines, "\n")+"\n"); err != nil {
 		return CombineInsightsResult{}, fmt.Errorf("write combined insight: %w", err)
 	}
 	if _, err := store.RenderBundleViews(e.cfg.OKFDir, true); err != nil {
 		return CombineInsightsResult{}, fmt.Errorf("render views: %w", err)
 	}
 
-	outRel := "insights/" + newSlug + ".md"
 	emit(4, 4, fmt.Sprintf("Created %s (archived %d source card(s))", outRel, len(archived)))
 	return CombineInsightsResult{
 		Slug:          newSlug,

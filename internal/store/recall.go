@@ -62,16 +62,19 @@ type CardDetail struct {
 	Path string       `json:"path"`
 	Meta okf.CardMeta `json:"meta"`
 	Body string       `json:"body"`
+	Raw  string       `json:"raw"`
 }
 
 // Recall searches the OKF bundle by keyword query, canonicalized territory, or
 // full index dump (showAll).
 func Recall(root, query, territory string, showAll bool) (RecallResult, error) {
 	if showAll {
-		idxPath := filepath.Join(root, "index.md")
 		txt := "No Dream index found."
-		if data, err := os.ReadFile(idxPath); err == nil {
-			txt = string(data)
+		if r, err := fsutil.OpenRoot(root); err == nil {
+			if data, err := r.ReadFile("index.md"); err == nil {
+				txt = string(data)
+			}
+			_ = r.Close()
 		}
 		atlas, _ := ListDocs(filepath.Join(root, "atlas"))
 		insights, _ := ListDocs(filepath.Join(root, "insights"))
@@ -86,12 +89,17 @@ func Recall(root, query, territory string, showAll bool) (RecallResult, error) {
 		slug := okf.CanonicalizeTerritory(territory)
 		lines := []string{fmt.Sprintf("# Recall: %s", slug)}
 
-		atlasPath := filepath.Join(root, "atlas", slug+".md")
 		hasAtlas := false
-		if _, body, err := okf.ReadDoc(atlasPath); err == nil {
-			hasAtlas = true
-			lines = append(lines, "", strings.TrimSpace(body))
-		} else {
+		if r, err := fsutil.OpenRoot(root); err == nil {
+			if data, err := r.ReadFile(filepath.Join("atlas", slug+".md")); err == nil {
+				if _, body, err := okf.ParseFrontmatter(string(data)); err == nil {
+					hasAtlas = true
+					lines = append(lines, "", strings.TrimSpace(body))
+				}
+			}
+			_ = r.Close()
+		}
+		if !hasAtlas {
 			lines = append(lines, fmt.Sprintf("\nNo spatial map yet for `%s`.", slug))
 		}
 
@@ -240,13 +248,36 @@ func Recall(root, query, territory string, showAll bool) (RecallResult, error) {
 	}, nil
 }
 
+func resolveBrainDir(override ...string) string {
+	for _, b := range override {
+		if s := strings.TrimSpace(b); s != "" {
+			return s
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("DREAM_BRAIN_DIR")); env != "" {
+		return env
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".gemini", "antigravity", "brain")
+	}
+	return ""
+}
+
 // Trace resolves a card target inside root (path-jailed via os.Root) and
 // formats its external sources, grounding episodes, and optional raw transcript steps.
-func Trace(root, target string, includeRaw bool) (string, error) {
-	rawClean := strings.TrimSuffix(strings.TrimSpace(target), ".md")
-	if rawClean == "" || strings.ContainsAny(rawClean, `/\`) || strings.Contains(rawClean, "..") {
+// When includeRaw is true, transcript reads are confined to brainDir (or
+// DREAM_BRAIN_DIR / ~/.gemini/antigravity/brain when omitted).
+func Trace(root, target string, includeRaw bool, brainDir ...string) (string, error) {
+	rawTrim := strings.TrimSpace(target)
+	if rawTrim == "" || strings.ContainsRune(rawTrim, '\x00') || strings.ContainsAny(rawTrim, `/\`) || strings.Contains(rawTrim, "..") {
 		return "", fmt.Errorf("%w: invalid Dream card target %q", os.ErrNotExist, target)
 	}
+	rawClean := strings.TrimSuffix(rawTrim, ".md")
+	if rawClean == "" || rawClean == "." {
+		return "", fmt.Errorf("%w: invalid Dream card target %q", os.ErrNotExist, target)
+	}
+
+	allowedBrain := resolveBrainDir(brainDir...)
 
 	r, err := fsutil.OpenRoot(root)
 	if err != nil {
@@ -348,6 +379,10 @@ func Trace(root, target string, includeRaw bool) (string, error) {
 		for _, src := range epMeta.EpisodeSources {
 			lines = append(lines, fmt.Sprintf("- Session `%s` steps `%s` -> `%s`", src.ID, src.Steps, src.Transcript))
 			if includeRaw {
+				if err := fsutil.VerifyFileInRoot(allowedBrain, src.Transcript); err != nil {
+					lines = append(lines, fmt.Sprintf("  (refused uncontained transcript path: %v)", err))
+					continue
+				}
 				rawLines, err := transcript.ReadRawSteps(src.Transcript, src.Steps, transcript.DefaultRawMaxLines)
 				if err != nil {
 					lines = append(lines, fmt.Sprintf("  (error reading transcript: %v)", err))
@@ -463,12 +498,22 @@ func ListCards(root, kind, territory string, limit int) ([]CardSummary, error) {
 }
 
 // ReadCard reads and parses a single OKF Markdown card by its bundle-relative
-// path (for example "schemas/my-card.md"), strictly path-jailed via os.Root.
+// path (for example "insights/my-card.md"), strictly path-jailed via os.Root.
 func ReadCard(root, relPath string) (CardDetail, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(relPath))
-	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, "..") || !strings.HasSuffix(cleaned, ".md") {
+	raw := strings.TrimSpace(relPath)
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.Contains(raw, "..") || strings.Contains(raw, `\`) || strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) || !strings.HasSuffix(raw, ".md") {
 		return CardDetail{}, fmt.Errorf("invalid card path %q", relPath)
 	}
+	parts := strings.Split(raw, "/")
+	if len(parts) > 2 {
+		return CardDetail{}, fmt.Errorf("invalid card path %q", relPath)
+	}
+	for _, p := range parts {
+		if p == "" || p == "." {
+			return CardDetail{}, fmt.Errorf("invalid card path %q", relPath)
+		}
+	}
+	cleaned := filepath.FromSlash(raw)
 	r, err := fsutil.OpenRoot(root)
 	if err != nil {
 		return CardDetail{}, err
@@ -490,6 +535,7 @@ func ReadCard(root, relPath string) (CardDetail, error) {
 		Path: filepath.ToSlash(cleaned),
 		Meta: meta,
 		Body: body,
+		Raw:  string(data),
 	}, nil
 }
 

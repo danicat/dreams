@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/danicat/dreams/internal/fsutil"
 )
 
 func writeJSONL(t *testing.T, path string, items []any, trailingRaw ...string) {
@@ -583,7 +585,7 @@ func TestRedactSecrets(t *testing.T) {
 		"GEMINI_API_KEY=supersecretvalue123",
 	}
 	for _, s := range samples {
-		out := RedactSecrets("prefix " + s + " suffix")
+		out := fsutil.RedactSecrets("prefix " + s + " suffix")
 		if out != "prefix [REDACTED] suffix" {
 			t.Errorf("RedactSecrets(%q) = %q, want %q", s, out, "prefix [REDACTED] suffix")
 		}

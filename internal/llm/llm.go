@@ -37,6 +37,8 @@ import (
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
 	"google.golang.org/genai/interactions/retry"
+
+	"github.com/danicat/dreams/internal/fsutil"
 )
 
 const (
@@ -349,15 +351,18 @@ func checkAuthWithOptions(_ context.Context, opts clientOptions) AuthStatus {
 			cleanEnv("GOOGLE_CLOUD_LOCATION"),
 			cleanEnv("GOOGLE_CLOUD_REGION"),
 		)
-		if project == "" || location == "" {
+		if project == "" {
 			return AuthStatus{
 				Configured: false,
 				Backend:    "gemini_enterprise",
 				Source:     "google_cloud_adc",
 				Project:    project,
 				Location:   location,
-				Detail:     "Gemini Enterprise backend selected, but GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION are required.",
+				Detail:     "Gemini Enterprise backend selected, but GOOGLE_CLOUD_PROJECT is required.",
 			}
+		}
+		if location == "" {
+			location = "global"
 		}
 		source := "google_cloud_adc"
 		if creds := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); creds != "" {
@@ -441,13 +446,24 @@ func configLocation(cfg *genai.ClientConfig) string {
 }
 
 func hasDefaultADCFile() bool {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return false
+	const adcFilename = "application_default_credentials.json"
+	if cfgDir := cleanEnv("CLOUDSDK_CONFIG"); cfgDir != "" {
+		info, err := os.Stat(filepath.Join(cfgDir, adcFilename))
+		return err == nil && !info.IsDir()
 	}
-	p := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	var candidates []string
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		candidates = append(candidates, filepath.Join(appData, "gcloud", adcFilename))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "gcloud", adcFilename))
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(values ...string) string {
@@ -481,7 +497,7 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 	}
 	client, err := c.sdkClient(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("init sdk client for list models: %s", RedactSecrets(err.Error()))
+		return nil, fmt.Errorf("init sdk client for list models: %s", fsutil.RedactSecrets(err.Error()))
 	}
 
 	delays := c.retrySchedule()
@@ -531,14 +547,14 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 		}
 		lastErr = iterErr
 		if ctx.Err() != nil || !isRetryableError(iterErr) || attempt == maxRetries {
-			return nil, fmt.Errorf("list models: %s", RedactSecrets(iterErr.Error()))
+			return nil, fmt.Errorf("list models: %s", fsutil.RedactSecrets(iterErr.Error()))
 		}
 		wait := computeRetryWait(delays[attempt], iterErr)
 		if err := sleepWithContext(ctx, wait); err != nil {
 			return nil, fmt.Errorf("list models cancelled during retry backoff: %w", err)
 		}
 	}
-	return nil, fmt.Errorf("list models: %s", RedactSecrets(lastErr.Error()))
+	return nil, fmt.Errorf("list models: %s", fsutil.RedactSecrets(lastErr.Error()))
 }
 
 // GenerateJSON executes a stateless structured JSON generation call.
@@ -1138,33 +1154,11 @@ func isValidRunID(id string) bool {
 	return id != "" && !strings.HasPrefix(id, "-") && runIDRe.MatchString(id)
 }
 
-var (
-	pemBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	secretRe   = regexp.MustCompile(
-		`(?i)(?:AIza[0-9A-Za-z_-]{20,}|` +
-			`sk-[0-9A-Za-z_-]{20,}|` +
-			`ghp_[0-9A-Za-z]{20,}|` +
-			`ya29\.[0-9A-Za-z._-]{20,}|` +
-			`(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY|ACCESS_TOKEN|AUTHORIZATION|X-GOOG-API-KEY)\s*[=:]\s*(?:Bearer\s+)?\S+|` +
-			`Bearer\s+[0-9A-Za-z._~+/-]+=*)`,
-	)
-)
-
-// RedactSecrets replaces API keys, OAuth tokens, bearer tokens, private key
-// blocks, and credential assignments with [REDACTED].
-func RedactSecrets(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = pemBlockRe.ReplaceAllString(s, "[REDACTED]")
-	return secretRe.ReplaceAllString(s, "[REDACTED]")
-}
-
 func redactError(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(RedactSecrets(err.Error()))
+	return errors.New(fsutil.RedactSecrets(err.Error()))
 }
 
 func clipString(s string, maxLen int) string {

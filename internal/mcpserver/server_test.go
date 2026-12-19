@@ -80,6 +80,14 @@ func (fakeSkillLLM) CheckAuth(_ context.Context) llm.AuthStatus {
 	return llm.AuthStatus{Configured: true, Backend: "fake"}
 }
 
+func newUITestClient(name string) *mcp.Client {
+	caps := &mcp.ClientCapabilities{}
+	caps.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
+	return mcp.NewClient(&mcp.Implementation{Name: name, Version: "1.0.0"}, &mcp.ClientOptions{
+		Capabilities: caps,
+	})
+}
+
 func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server, *mcp.ClientSession, func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -105,7 +113,7 @@ func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server
 		t.Fatalf("server Connect: %v", err)
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	client := newUITestClient("test-client")
 	clientSession, err := client.Connect(ctx, t2, nil)
 	if err != nil {
 		_ = srvSession.Close()
@@ -238,12 +246,12 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	}
 
 	// Seed an insight and a graveyard card.
-	if err := okf.WriteDoc(filepath.Join(okfDir, "insights", "clean-writes.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "insights/clean-writes.md", okf.CardMeta{
 		Type: "insight", Origin: "internal", Title: "Clean Writes", Description: "Use atomic write.", WhenToRead: "Writing files.", Status: "active", Score: 110, Territories: []string{"dreams"},
 	}, "# Clean Writes\n\nBody."); err != nil {
 		t.Fatalf("write insight: %v", err)
 	}
-	if err := okf.WriteDoc(filepath.Join(okfDir, "graveyard", "old-pattern.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "graveyard/old-pattern.md", okf.CardMeta{
 		Type: "insight", Origin: "internal", Title: "Old Pattern", Description: "Retired.", Status: "graveyard", Score: 0, Territories: []string{"dreams"},
 	}, "# Old Pattern\n\nRetired body."); err != nil {
 		t.Fatalf("write graveyard: %v", err)
@@ -253,28 +261,37 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	// 1. open_dreams with empty args {}
+	// 1. open_dreams with empty args {} (must not leak debug init_caps).
 	openRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "open_dreams", Arguments: map[string]any{}})
 	if err != nil || openRes.IsError {
 		t.Fatalf("open_dreams failed: err=%v res=%+v", err, openRes)
 	}
+	if openRaw, _ := json.Marshal(openRes.Content); strings.Contains(string(openRaw), "init_caps") {
+		t.Fatalf("open_dreams leaked debug init_caps: %s", string(openRaw))
+	}
 
-	// 2. app_get_routine + app_save_routine
+	// 2. app_get_routine + app_save_routine (canonical "pipeline" key, no legacy "routine" alias).
 	getRout, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_routine", Arguments: map[string]any{}})
 	if err != nil || getRout.IsError {
 		t.Fatalf("app_get_routine failed: err=%v res=%+v", err, getRout)
+	}
+	if getRoutRaw, _ := json.Marshal(getRout.StructuredContent); !strings.Contains(string(getRoutRaw), `"pipeline":`) || strings.Contains(string(getRoutRaw), `"routine":`) {
+		t.Fatalf("app_get_routine unexpected JSON keys: %s", string(getRoutRaw))
 	}
 	cfg := engine.DefaultPipelineConfig()
 	cfg.Steps[0].Enabled = false
 	saveRout, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_save_routine",
-		Arguments: map[string]any{"routine": cfg},
+		Arguments: map[string]any{"pipeline": cfg},
 	})
 	if err != nil || saveRout.IsError {
 		t.Fatalf("app_save_routine failed: err=%v res=%+v", err, saveRout)
 	}
+	if saveRoutRaw, _ := json.Marshal(saveRout.StructuredContent); !strings.Contains(string(saveRoutRaw), `"pipeline":`) || strings.Contains(string(saveRoutRaw), `"routine":`) {
+		t.Fatalf("app_save_routine unexpected JSON keys: %s", string(saveRoutRaw))
+	}
 
-	// 3. app_list_memory + app_read_card + app_revive_card
+	// 3. app_list_memory + app_read_card (including raw frontmatter + body) + app_revive_card.
 	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_list_memory",
 		Arguments: map[string]any{"kind": "insights"},
@@ -282,12 +299,23 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || listRes.IsError {
 		t.Fatalf("app_list_memory failed: err=%v res=%+v", err, listRes)
 	}
+	if listRaw, _ := json.Marshal(listRes.StructuredContent); !strings.Contains(string(listRaw), `"rel_path":"insights/clean-writes.md"`) || strings.Contains(string(listRaw), `"path":`) {
+		t.Fatalf("app_list_memory unexpected JSON keys: %s", string(listRaw))
+	}
 	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_read_card",
 		Arguments: map[string]any{"path": "insights/clean-writes.md"},
 	})
 	if err != nil || readRes.IsError {
 		t.Fatalf("app_read_card failed: err=%v res=%+v", err, readRes)
+	}
+	readRaw, _ := json.Marshal(readRes.StructuredContent)
+	var readOut mcpserver.ReadCardOutput
+	if err := json.Unmarshal(readRaw, &readOut); err != nil {
+		t.Fatalf("unmarshal app_read_card output: %v", err)
+	}
+	if !strings.HasPrefix(readOut.Raw, "---\n") || !strings.Contains(readOut.Raw, "title: Clean Writes") || !strings.Contains(readOut.Raw, "# Clean Writes") {
+		t.Fatalf("app_read_card raw missing frontmatter or body: %q", readOut.Raw)
 	}
 
 	revRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -316,6 +344,12 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	})
 	if err != nil || settingsRes.IsError {
 		t.Fatalf("app_get_settings failed: err=%v res=%+v", err, settingsRes)
+	}
+	if setRaw, _ := json.Marshal(settingsRes.StructuredContent); strings.Contains(string(setRaw), `"binary_path":`) ||
+		strings.Contains(string(setRaw), `"root_sessions":`) ||
+		strings.Contains(string(setRaw), `"manifest_present":`) ||
+		strings.Contains(string(setRaw), `"has_manifest":`) {
+		t.Fatalf("app_get_settings leaked removed legacy aliases: %s", string(setRaw))
 	}
 
 	// 5. app_run_step (dry-run map) + app_get_run_status + app_cancel_run
@@ -367,13 +401,16 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// 7. app_set_schedule enable and disable
+	// 7. app_set_schedule enable and disable (canonical schedule_configured key, no legacy configured alias).
 	schedOn, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_set_schedule",
 		Arguments: map[string]any{"enabled": true, "hour": 3, "minute": 30},
 	})
 	if err != nil || schedOn.IsError {
 		t.Fatalf("app_set_schedule(enable) failed: err=%v res=%+v", err, schedOn)
+	}
+	if schedRaw, _ := json.Marshal(schedOn.StructuredContent); !strings.Contains(string(schedRaw), `"schedule_configured":true`) || strings.Contains(string(schedRaw), `"configured":`) {
+		t.Fatalf("app_set_schedule unexpected JSON keys: %s", string(schedRaw))
 	}
 	schedOff, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_set_schedule",
@@ -524,6 +561,17 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if perm := cfgInfo.Mode().Perm(); perm != 0o600 {
 		t.Errorf("config.json perm = %04o, want 0600", perm)
 	}
+	// Saving non-secret settings must keep the existing LLM client and models cache warm.
+	modelsAfterSave, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_list_models",
+		Arguments: map[string]any{},
+	})
+	if err != nil || modelsAfterSave.IsError {
+		t.Fatalf("app_list_models after save_settings failed: err=%v res=%+v", err, modelsAfterSave)
+	}
+	if mRaw, _ := json.Marshal(modelsAfterSave.StructuredContent); !strings.Contains(string(mRaw), `"cached":true`) {
+		t.Fatalf("expected models cache to stay warm after app_save_settings, got: %s", string(mRaw))
+	}
 
 	// 10. app_delete_card moves active card to graveyard, and app_delete_all empties graveyard permanently.
 	delRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -573,7 +621,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 		LLM:      fakeSkillLLM{},
 		AuthProbe: func(_ context.Context, _ llm.Client) error {
 			if probeFail {
-				return errors.New("API key not valid")
+				return errors.New("API key not valid: AIzaSyLeakedProbeSecret1234567890123456")
 			}
 			return nil
 		},
@@ -586,7 +634,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	if _, err := srv.MCPServer().Connect(ctx, st, nil); err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	client := newUITestClient("test-client")
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		t.Fatalf("client connect: %v", err)
@@ -676,6 +724,15 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	if err == nil && (invalidKeyRes == nil || !invalidKeyRes.IsError) {
 		t.Fatalf("expected error for invalid API key, got res=%+v", invalidKeyRes)
 	}
+	if invalidKeyRes != nil {
+		rawErr, _ := json.Marshal(invalidKeyRes.Content)
+		if strings.Contains(string(rawErr), "AIzaSyLeakedProbeSecret") {
+			t.Fatalf("probeAuth leaked secret in error response: %s", string(rawErr))
+		}
+		if !strings.Contains(string(rawErr), "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in probeAuth error response: %s", string(rawErr))
+		}
+	}
 
 	// 6. Valid API key passes live probe and reloads live auth.
 	probeFail = false
@@ -689,5 +746,140 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	refRaw, _ := json.Marshal(refRes.StructuredContent)
 	if !strings.Contains(string(refRaw), `"configured":true`) || !strings.Contains(string(refRaw), `"backend":"gemini_api"`) {
 		t.Fatalf("expected live gemini_api auth after refresh, got: %s", string(refRaw))
+	}
+}
+
+func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	srv, err := mcpserver.New(mcpserver.Config{
+		OKFDir:   okfDir,
+		BrainDir: brainDir,
+		LLM:      fakeSkillLLM{},
+		AppHTML:  "<html><body>Test</body></html>",
+		InstallSchedule: func(hour, minute int, okfDir, binPath string) (string, error) {
+			return "ok", nil
+		},
+		UninstallSchedule: func(binPath string) (string, error) {
+			return "ok", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+
+	ctx := context.Background()
+	st, ct := mcp.NewInMemoryTransports()
+	srvSess, err := srv.MCPServer().Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+
+	// Plain client without io.modelcontextprotocol/ui capability.
+	plainClient := mcp.NewClient(&mcp.Implementation{Name: "plain-model-client", Version: "1.0.0"}, nil)
+	cs, err := plainClient.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Model-visible open_dreams MUST remain callable without the UI extension.
+	openRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "open_dreams", Arguments: map[string]any{}})
+	if err != nil || openRes.IsError {
+		t.Fatalf("open_dreams should succeed without UI capability: err=%v res=%+v", err, openRes)
+	}
+
+	// App-only tools MUST be rejected.
+	appCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"app_configure_enterprise_auth", map[string]any{"project": "p1"}},
+		{"app_refresh_auth", map[string]any{}},
+		{"app_delete_card", map[string]any{"rel_path": "insights/foo.md"}},
+		{"app_delete_all", map[string]any{"kind": "graveyard"}},
+		{"app_set_schedule", map[string]any{"enabled": false}},
+		{"app_save_settings", map[string]any{"default_model": "gemini-4-neon"}},
+		{"app_get_settings", map[string]any{}},
+		{"app_get_routine", map[string]any{}},
+		{"app_save_routine", map[string]any{"routine": engine.DefaultPipelineConfig()}},
+		{"app_run_step", map[string]any{"step": "map", "dry_run": true}},
+		{"app_get_run_status", map[string]any{}},
+		{"app_cancel_run", map[string]any{}},
+		{"app_list_memory", map[string]any{}},
+		{"app_read_card", map[string]any{"path": "insights/foo.md"}},
+		{"app_revive_card", map[string]any{"slug": "foo"}},
+		{"app_get_stats", map[string]any{"harvest": false}},
+		{"app_preview_skill", map[string]any{"slug": "foo"}},
+		{"app_list_skill_drafts", map[string]any{}},
+		{"app_discard_skill_draft", map[string]any{"slug": "foo"}},
+		{"app_list_models", map[string]any{}},
+		{"app_dig_deeper", map[string]any{"rel_path": "insights/foo.md"}},
+		{"app_combine_cards", map[string]any{"rel_paths": []string{"insights/a.md", "insights/b.md"}}},
+		{"app_mark_skill_promoted", map[string]any{"slug": "foo"}},
+		{"app_get_memory_graph", map[string]any{}},
+	}
+	for _, tc := range appCalls {
+		res, callErr := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Errorf("expected %s to be rejected without io.modelcontextprotocol/ui capability, got res=%+v", tc.name, res)
+		}
+	}
+
+	// Client advertising io.modelcontextprotocol/ui via Experimental MUST be accepted.
+	st2, ct2 := mcp.NewInMemoryTransports()
+	srvSess2, err := srv.MCPServer().Connect(ctx, st2, nil)
+	if err != nil {
+		t.Fatalf("server connect 2: %v", err)
+	}
+	defer func() { _ = srvSess2.Close() }()
+	expClient := mcp.NewClient(&mcp.Implementation{Name: "experimental-ui-client", Version: "1.0.0"}, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{
+			Experimental: map[string]any{"io.modelcontextprotocol/ui": map[string]any{}},
+		},
+	})
+	cs2, err := expClient.Connect(ctx, ct2, nil)
+	if err != nil {
+		t.Fatalf("exp client connect: %v", err)
+	}
+	defer func() { _ = cs2.Close() }()
+
+	okRes, err := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_settings", Arguments: map[string]any{}})
+	if err != nil || okRes.IsError {
+		t.Fatalf("expected Experimental io.modelcontextprotocol/ui client to succeed: err=%v res=%+v", err, okRes)
+	}
+
+	// Restricted projects_dir must be rejected by app_save_settings, while worktrees dir is allowed.
+	for _, badDir := range []string{"/etc", "~/.ssh", `C:\Windows`, "/tmp/bad\x00dir"} {
+		badRes, badErr := cs2.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "app_save_settings",
+			Arguments: map[string]any{"projects_dir": badDir},
+		})
+		if badErr == nil && (badRes == nil || !badRes.IsError) {
+			t.Errorf("expected app_save_settings to reject projects_dir=%q", badDir)
+		}
+	}
+	goodRes, goodErr := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_save_settings",
+		Arguments: map[string]any{"projects_dir": "~/.gemini/antigravity/worktrees"},
+	})
+	if goodErr != nil || goodRes.IsError {
+		t.Fatalf("expected ~/.gemini/antigravity/worktrees to be accepted: err=%v res=%+v", goodErr, goodRes)
+	}
+
+	// Invalid slugs must be explicitly rejected without silent slugify fallback.
+	for _, badSlug := range []string{"../escape", "a/b", `a\b`, "bad\x00slug"} {
+		r1, e1 := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_discard_skill_draft", Arguments: map[string]any{"slug": badSlug}})
+		if e1 == nil && (r1 == nil || !r1.IsError) {
+			t.Errorf("expected app_discard_skill_draft(%q) to fail", badSlug)
+		}
+		r2, e2 := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_mark_skill_promoted", Arguments: map[string]any{"slug": badSlug}})
+		if e2 == nil && (r2 == nil || !r2.IsError) {
+			t.Errorf("expected app_mark_skill_promoted(%q) to fail", badSlug)
+		}
 	}
 }

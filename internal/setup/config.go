@@ -15,7 +15,6 @@
 package setup
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +23,6 @@ import (
 	"strings"
 
 	"github.com/danicat/dreams/internal/fsutil"
-	"github.com/danicat/dreams/internal/llm"
 )
 
 // ConfigFile is the persisted non-secret app preferences file inside the OKF
@@ -34,17 +32,6 @@ const ConfigFile = "config.json"
 
 // RuntimeConfig holds non-secret app preferences stored at <okfDir>/config.json.
 type RuntimeConfig struct {
-	DefaultModel         string `json:"default_model,omitempty"`
-	NapModel             string `json:"nap_model,omitempty"`
-	DefaultThinkingLevel string `json:"default_thinking_level,omitempty"`
-	NapThinkingLevel     string `json:"nap_thinking_level,omitempty"`
-	DeepResearchAgent    string `json:"deep_research_agent,omitempty"`
-	ProjectsDir          string `json:"projects_dir,omitempty"`
-	SkillPreviewPrompt   string `json:"skill_preview_prompt,omitempty"`
-}
-
-// PublicRuntimeConfig is the UI-facing projection of RuntimeConfig.
-type PublicRuntimeConfig struct {
 	DefaultModel         string `json:"default_model,omitempty"`
 	NapModel             string `json:"nap_model,omitempty"`
 	DefaultThinkingLevel string `json:"default_thinking_level,omitempty"`
@@ -66,17 +53,142 @@ func NormalizeRuntimeConfig(rc RuntimeConfig) (RuntimeConfig, error) {
 	return rc, nil
 }
 
-// Public returns the UI-facing view of RuntimeConfig.
-func (rc RuntimeConfig) Public() PublicRuntimeConfig {
-	return PublicRuntimeConfig{
-		DefaultModel:         rc.DefaultModel,
-		NapModel:             rc.NapModel,
-		DefaultThinkingLevel: rc.DefaultThinkingLevel,
-		NapThinkingLevel:     rc.NapThinkingLevel,
-		DeepResearchAgent:    rc.DeepResearchAgent,
-		ProjectsDir:          rc.ResolvedProjectsDir(),
-		SkillPreviewPrompt:   rc.SkillPreviewPrompt,
+var (
+	blockedSystemPrefixes = []string{
+		"/etc",
+		"/private/etc",
+		"/usr",
+		"/bin",
+		"/sbin",
+		"/system",
+		"/library",
+		"/proc",
+		"/sys",
 	}
+	blockedSensitiveSegments = map[string]struct{}{
+		".ssh":             {},
+		".gnupg":           {},
+		".aws":             {},
+		".kube":            {},
+		".docker":          {},
+		".azure":           {},
+		".gcp":             {},
+		".git-credentials": {},
+		".netrc":           {},
+		".npmrc":           {},
+		"keychains":        {},
+	}
+)
+
+// ValidateProjectsDir rejects null bytes, OS system directories, and sensitive
+// credential directories while allowing normal user directories and
+// ~/.gemini/antigravity/worktrees. An empty string is allowed (resets to default).
+func ValidateProjectsDir(dir string) error {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return errors.New("projects_dir must not contain null bytes")
+	}
+
+	candidates := []string{trimmed}
+	expanded := trimmed
+	if expanded == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			expanded = home
+		}
+	} else if strings.HasPrefix(expanded, "~/") || strings.HasPrefix(expanded, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			expanded = filepath.Join(home, expanded[2:])
+		}
+	}
+	if expanded != trimmed {
+		candidates = append(candidates, expanded)
+	}
+	if abs, err := filepath.Abs(expanded); err == nil {
+		cleanedAbs := filepath.Clean(abs)
+		candidates = append(candidates, cleanedAbs)
+		if resolved, ok := resolveDeepestExistingAncestor(cleanedAbs); ok {
+			candidates = append(candidates, resolved)
+		}
+	}
+
+	for _, cand := range candidates {
+		if err := checkProjectsDirCandidate(cand, trimmed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveDeepestExistingAncestor walks filepath.Dir upward until
+// filepath.EvalSymlinks succeeds on an existing ancestor, then rejoins any
+// non-existent trailing path segments onto the resolved ancestor path.
+func resolveDeepestExistingAncestor(absPath string) (string, bool) {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved, true
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), true
+		}
+	}
+}
+
+func checkProjectsDirCandidate(cand, orig string) error {
+	slash := strings.ReplaceAll(cand, `\`, "/")
+	// Collapse repeated slashes and clean while keeping slash separators.
+	for strings.Contains(slash, "//") {
+		slash = strings.ReplaceAll(slash, "//", "/")
+	}
+	low := strings.ToLower(strings.TrimRight(slash, "/"))
+	if low == "" && strings.HasPrefix(slash, "/") {
+		return fmt.Errorf("projects_dir %q cannot be the filesystem root", orig)
+	}
+
+	// Check Windows system directory (e.g. C:\Windows, C:\Windows\System32).
+	if len(low) >= 2 && low[0] >= 'a' && low[0] <= 'z' && low[1] == ':' {
+		rest := low[2:]
+		if rest == "" || rest == "/windows" || strings.HasPrefix(rest, "/windows/") {
+			return fmt.Errorf("projects_dir %q targets a restricted OS system directory", orig)
+		}
+	}
+
+	// Check Unix / macOS system directories.
+	for _, sysPrefix := range blockedSystemPrefixes {
+		if low == sysPrefix || strings.HasPrefix(low, sysPrefix+"/") {
+			return fmt.Errorf("projects_dir %q targets a restricted OS system directory", orig)
+		}
+	}
+
+	// Check sensitive credential directories and files in path segments.
+	segs := strings.Split(low, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		if _, blocked := blockedSensitiveSegments[seg]; blocked {
+			return fmt.Errorf("projects_dir %q targets a restricted credential directory (%s)", orig, seg)
+		}
+		if seg == ".config" && i+1 < len(segs) && segs[i+1] == "gcloud" {
+			return fmt.Errorf("projects_dir %q targets a restricted credential directory (.config/gcloud)", orig)
+		}
+	}
+	return nil
 }
 
 // ResolvedProjectsDir returns ProjectsDir, DREAM_PROJECTS_DIR, or ~/projects.
@@ -102,16 +214,21 @@ func normalizeThinkingLevel(raw string) string {
 	}
 }
 
-// LoadRuntimeConfig reads <okfDir>/config.json. If absent, returns empty defaults.
+// LoadRuntimeConfig reads <okfDir>/config.json. If absent, returns defaults
+// with ProjectsDir resolved to its effective default.
 func LoadRuntimeConfig(okfDir string) (RuntimeConfig, error) {
 	if strings.TrimSpace(okfDir) == "" {
-		return RuntimeConfig{}, nil
+		var rc RuntimeConfig
+		rc.ProjectsDir = rc.ResolvedProjectsDir()
+		return rc, nil
 	}
 	path := filepath.Join(okfDir, ConfigFile)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return RuntimeConfig{}, nil
+			var rc RuntimeConfig
+			rc.ProjectsDir = rc.ResolvedProjectsDir()
+			return rc, nil
 		}
 		return RuntimeConfig{}, fmt.Errorf("read runtime config %s: %w", path, err)
 	}
@@ -119,7 +236,12 @@ func LoadRuntimeConfig(okfDir string) (RuntimeConfig, error) {
 	if err := json.Unmarshal(raw, &rc); err != nil {
 		return RuntimeConfig{}, fmt.Errorf("parse runtime config %s: %w", path, err)
 	}
-	return NormalizeRuntimeConfig(rc)
+	norm, err := NormalizeRuntimeConfig(rc)
+	if err != nil {
+		return RuntimeConfig{}, err
+	}
+	norm.ProjectsDir = norm.ResolvedProjectsDir()
+	return norm, nil
 }
 
 // SaveRuntimeConfig validates and atomically writes <okfDir>/config.json with mode 0600.
@@ -131,25 +253,17 @@ func SaveRuntimeConfig(okfDir string, rc RuntimeConfig) (RuntimeConfig, error) {
 	if err != nil {
 		return RuntimeConfig{}, err
 	}
+	if err := ValidateProjectsDir(norm.ProjectsDir); err != nil {
+		return RuntimeConfig{}, err
+	}
 	raw, err := json.MarshalIndent(norm, "", "  ")
 	if err != nil {
 		return RuntimeConfig{}, fmt.Errorf("marshal runtime config: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := fsutil.AtomicWrite(filepath.Join(okfDir, ConfigFile), raw, 0o600); err != nil {
+	if err := fsutil.AtomicWriteInRoot(okfDir, ConfigFile, raw, 0o600); err != nil {
 		return RuntimeConfig{}, err
 	}
+	norm.ProjectsDir = norm.ResolvedProjectsDir()
 	return norm, nil
-}
-
-// BuildLLMClient creates a *llm.GenAIClient configured strictly from Layer 1
-// credentials (${PLUGIN_DATA}/.env and explicit process environment variables).
-func BuildLLMClient(ctx context.Context, _ RuntimeConfig) (*llm.GenAIClient, error) {
-	return llm.NewClient(ctx)
-}
-
-// CheckAuthWithConfig reports Layer 1 auth readiness from ${PLUGIN_DATA}/.env
-// and explicit process environment variables.
-func CheckAuthWithConfig(ctx context.Context, _ RuntimeConfig) llm.AuthStatus {
-	return llm.CheckAuth(ctx)
 }

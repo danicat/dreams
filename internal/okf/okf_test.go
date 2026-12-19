@@ -58,7 +58,7 @@ func TestFrontmatterRoundtripSchema(t *testing.T) {
 		},
 	}
 
-	if err := okf.WriteDoc(docPath, orig, "# Body\n\nDetails here.\n"); err != nil {
+	if err := okf.WriteDoc(dir, "schema.md", orig, "# Body\n\nDetails here.\n"); err != nil {
 		t.Fatalf("WriteDoc failed: %v", err)
 	}
 

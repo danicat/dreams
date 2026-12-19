@@ -126,8 +126,7 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 		}
 	}
 
-	rc, _ := LoadRuntimeConfig(cfg.OKFDir)
-	auth := CheckAuthWithConfig(ctx, rc)
+	auth := llm.CheckAuth(ctx)
 
 	brainExists := false
 	rootSessions := 0
@@ -412,7 +411,64 @@ func uninstallMacOSSchedule(ctx context.Context, runner CmdRunner, home string, 
 	return fmt.Sprintf("Removed launchd schedule: %s", plistPath), nil
 }
 
+func isRegularFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func resolveLaunchMJS(binPath string) (launchMJS, pluginRoot string) {
+	for _, envName := range []string{"DREAMS_PLUGIN_ROOT", "PLUGIN_ROOT"} {
+		if root := cleanEnv(envName); root != "" {
+			cand := filepath.Join(root, "bin", "launch.mjs")
+			if isRegularFile(cand) {
+				return cand, root
+			}
+		}
+	}
+	if strings.TrimSpace(binPath) != "" {
+		binDir := filepath.Dir(binPath)
+		parentRoot := filepath.Dir(binDir)
+		if cand := filepath.Join(parentRoot, "bin", "launch.mjs"); isRegularFile(cand) {
+			return cand, parentRoot
+		}
+		if cand := filepath.Join(binDir, "launch.mjs"); isRegularFile(cand) {
+			return cand, binDir
+		}
+	}
+	return "", ""
+}
+
+// ResolveScheduleCommand resolves the command executed by nightly OS schedulers.
+// When Dreams is installed as a plugin with bin/launch.mjs and Node.js is on
+// PATH, it returns (nodePath, [launchMJS]) so scheduled jobs survive versioned
+// binary upgrades; otherwise it returns (binPath, nil).
+func ResolveScheduleCommand(binPath string) (program string, prefixArgs []string) {
+	launchMJS, _ := resolveLaunchMJS(binPath)
+	if launchMJS != "" {
+		if nodePath, err := exec.LookPath("node"); err == nil && strings.TrimSpace(nodePath) != "" {
+			return nodePath, []string{launchMJS}
+		}
+	}
+	return binPath, nil
+}
+
 func installCrontabSchedule(ctx context.Context, runner CmdRunner, hour, minute int, okfDir, binPath string) (string, error) {
+	program, prefixArgs := ResolveScheduleCommand(binPath)
+	if hasNewline(program) {
+		return "", fmt.Errorf("invalid newline in schedule program path")
+	}
+	cmdParts := make([]string, 0, 1+len(prefixArgs))
+	cmdParts = append(cmdParts, shellQuote(program))
+	for _, arg := range prefixArgs {
+		if hasNewline(arg) {
+			return "", fmt.Errorf("invalid newline in schedule argument path")
+		}
+		cmdParts = append(cmdParts, shellQuote(arg))
+	}
+
 	listCtx, cancelList := context.WithTimeout(ctx, scheduleTimeout)
 	curOut, _, _ := runner.Run(listCtx, "", "crontab", "-l")
 	cancelList()
@@ -423,7 +479,7 @@ func installCrontabSchedule(ctx context.Context, runner CmdRunner, hour, minute 
 		"%d %d * * * %s --okf-dir %s run >> %s 2>&1 %s",
 		minute,
 		hour,
-		shellQuote(binPath),
+		strings.Join(cmdParts, " "),
 		shellQuote(okfDir),
 		shellQuote(logPath),
 		crontabMarker,
@@ -475,12 +531,16 @@ func discoverMacOSPlist(home, binPath string) string {
 		return ""
 	}
 	sort.Strings(matches)
+	launchMJS, _ := resolveLaunchMJS(binPath)
 	for _, p := range matches {
-		if binPath == "" {
+		data, err := os.ReadFile(p)
+		if err != nil {
 			continue
 		}
-		data, err := os.ReadFile(p)
-		if err == nil && strings.Contains(string(data), binPath) {
+		content := string(data)
+		if (binPath != "" && strings.Contains(content, binPath)) ||
+			(launchMJS != "" && strings.Contains(content, launchMJS)) ||
+			strings.Contains(content, "launch.mjs") {
 			return p
 		}
 	}
@@ -488,6 +548,16 @@ func discoverMacOSPlist(home, binPath string) string {
 }
 
 func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) ([]byte, error) {
+	program, prefixArgs := ResolveScheduleCommand(binPath)
+	if hasNewline(program) {
+		return nil, fmt.Errorf("invalid newline in schedule program path")
+	}
+	for _, arg := range prefixArgs {
+		if hasNewline(arg) {
+			return nil, fmt.Errorf("invalid newline in schedule argument path")
+		}
+	}
+
 	pathParts := []string{
 		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, "homebrew", "bin"),
@@ -512,6 +582,16 @@ func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) (
 
 	logPath := filepath.Join(okfDir, "dream.log")
 	workDir := filepath.Dir(binPath)
+	var pluginRoot string
+	if len(prefixArgs) > 0 {
+		workDir = filepath.Dir(prefixArgs[0])
+		_, pluginRoot = resolveLaunchMJS(binPath)
+	}
+
+	progArgs := make([]string, 0, 1+len(prefixArgs)+3)
+	progArgs = append(progArgs, program)
+	progArgs = append(progArgs, prefixArgs...)
+	progArgs = append(progArgs, "--okf-dir", okfDir, "run")
 
 	var sb strings.Builder
 	sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
@@ -519,7 +599,7 @@ func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) (
 	sb.WriteString(`<plist version="1.0">` + "\n<dict>\n")
 	writePlistKeyString(&sb, "Label", label)
 	sb.WriteString("\t<key>ProgramArguments</key>\n\t<array>\n")
-	for _, arg := range []string{binPath, "--okf-dir", okfDir, "run"} {
+	for _, arg := range progArgs {
 		sb.WriteString("\t\t<string>" + xmlEscape(arg) + "</string>\n")
 	}
 	sb.WriteString("\t</array>\n")
@@ -527,6 +607,9 @@ func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) (
 	sb.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
 	sb.WriteString("\t\t<key>HOME</key>\n\t\t<string>" + xmlEscape(home) + "</string>\n")
 	sb.WriteString("\t\t<key>PATH</key>\n\t\t<string>" + xmlEscape(strings.Join(pathParts, ":")) + "</string>\n")
+	if pluginRoot != "" {
+		sb.WriteString("\t\t<key>DREAMS_PLUGIN_ROOT</key>\n\t\t<string>" + xmlEscape(pluginRoot) + "</string>\n")
+	}
 	sb.WriteString("\t</dict>\n")
 	sb.WriteString("\t<key>StartCalendarInterval</key>\n\t<dict>\n")
 	sb.WriteString("\t\t<key>Hour</key>\n\t\t<integer>" + strconv.Itoa(hour) + "</integer>\n")
@@ -660,11 +743,20 @@ func installWindowsSchedule(
 	hour, minute int,
 	okfDir, binPath string,
 ) (string, error) {
-	if strings.Contains(binPath, `"`) || strings.Contains(okfDir, `"`) {
-		return "", fmt.Errorf("invalid double quote in schedule path")
+	program, prefixArgs := ResolveScheduleCommand(binPath)
+	if strings.Contains(program, `"`) || strings.Contains(okfDir, `"`) || hasNewline(program) {
+		return "", fmt.Errorf("invalid double quote or newline in schedule path")
+	}
+	cmdParts := make([]string, 0, 1+len(prefixArgs))
+	cmdParts = append(cmdParts, fmt.Sprintf(`"%s"`, program))
+	for _, arg := range prefixArgs {
+		if strings.Contains(arg, `"`) || hasNewline(arg) {
+			return "", fmt.Errorf("invalid double quote or newline in schedule path")
+		}
+		cmdParts = append(cmdParts, fmt.Sprintf(`"%s"`, arg))
 	}
 	startTime := fmt.Sprintf("%02d:%02d", hour, minute)
-	taskRun := fmt.Sprintf(`"%s" --okf-dir "%s" run`, binPath, okfDir)
+	taskRun := fmt.Sprintf(`%s --okf-dir "%s" run`, strings.Join(cmdParts, " "), okfDir)
 
 	tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
 	defer cancel()

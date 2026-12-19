@@ -30,6 +30,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
+	"github.com/danicat/dreams/internal/fsutil"
 	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/okf"
 	"github.com/danicat/dreams/internal/setup"
@@ -46,7 +47,9 @@ const (
 	// ServerName is the MCP server implementation name.
 	ServerName = "dreams"
 	// ServerVersion is the MCP server implementation version.
-	ServerVersion = "0.1.3"
+	ServerVersion = "0.2.0"
+	// uiExtensionID is the SEP-1865 MCP App UI client capability identifier.
+	uiExtensionID = "io.modelcontextprotocol/ui"
 )
 
 // Config configures the Dreams MCP server.
@@ -79,7 +82,7 @@ type Server struct {
 }
 
 // New constructs and registers the Dreams MCP server (1 model-visible tool,
-// 1 UI resource, and 23 app-only tools).
+// 1 UI resource, and 24 app-only tools).
 func New(cfg Config) (*Server, error) {
 	if cfg.OKFDir == "" {
 		home, _ := os.UserHomeDir()
@@ -93,7 +96,7 @@ func New(cfg Config) (*Server, error) {
 	client := cfg.LLM
 	if client == nil {
 		var err error
-		client, err = setup.BuildLLMClient(context.Background(), rc)
+		client, err = llm.NewClient(context.Background())
 		if err != nil {
 			return nil, fmt.Errorf("init llm client: %w", err)
 		}
@@ -134,7 +137,39 @@ func New(cfg Config) (*Server, error) {
 
 	s.registerResources()
 	s.registerTools()
+
 	return s, nil
+}
+
+func hasUICapability(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[uiExtensionID]
+	if !ok {
+		return false
+	}
+	if b, isBool := v.(bool); isBool {
+		return b
+	}
+	return v != nil
+}
+
+// requireUICapability enforces that app-only tools are only invoked by an MCP
+// client that advertised the io.modelcontextprotocol/ui capability during initialize.
+func requireUICapability(req *mcp.CallToolRequest) error {
+	if req == nil || req.Session == nil {
+		return errors.New("app-only tool requires an initialized MCP App UI session (io.modelcontextprotocol/ui)")
+	}
+	initParams := req.Session.InitializeParams()
+	if initParams == nil || initParams.Capabilities == nil {
+		return errors.New("app-only tool requires client capability io.modelcontextprotocol/ui")
+	}
+	caps := initParams.Capabilities
+	if hasUICapability(caps.Extensions) || hasUICapability(caps.Experimental) {
+		return nil
+	}
+	return errors.New("app-only tool requires client capability io.modelcontextprotocol/ui")
 }
 
 func (s *Server) engine() *engine.Engine {
@@ -231,7 +266,6 @@ type EmptyInput struct{}
 // and embedded default prompts for every LLM stage.
 type GetRoutineOutput struct {
 	Pipeline       engine.PipelineConfig `json:"pipeline"`
-	Routine        engine.PipelineConfig `json:"routine"`
 	RunState       engine.RunState       `json:"run_state"`
 	DefaultPrompts map[string]string     `json:"default_prompts"`
 }
@@ -247,7 +281,6 @@ type SaveRoutineInput struct {
 // SaveRoutineOutput confirms the normalized routine was persisted.
 type SaveRoutineOutput struct {
 	Pipeline engine.PipelineConfig `json:"pipeline"`
-	Routine  engine.PipelineConfig `json:"routine"`
 	Saved    bool                  `json:"saved"`
 }
 
@@ -278,12 +311,11 @@ type ListMemoryInput struct {
 	Limit     int    `json:"limit,omitempty" jsonschema:"Optional maximum number of cards to return"`
 }
 
-// MemoryCardItem mirrors store.CardSummary while exposing both path and rel_path for UI clients.
+// MemoryCardItem mirrors store.CardSummary with bundle-relative rel_path for UI clients.
 type MemoryCardItem struct {
 	Kind              string             `json:"kind"`
 	Origin            string             `json:"origin,omitempty"`
 	Slug              string             `json:"slug"`
-	Path              string             `json:"path"`
 	RelPath           string             `json:"rel_path"`
 	Title             string             `json:"title"`
 	Description       string             `json:"description"`
@@ -310,7 +342,8 @@ type ReadCardInput struct {
 	RelPath string `json:"rel_path,omitempty" jsonschema:"Alias for path"`
 }
 
-// ReadCardOutput returns the parsed card metadata, Markdown body, and resolved absolute path.
+// ReadCardOutput returns the parsed card metadata, Markdown body, raw file
+// contents (frontmatter + body), and resolved absolute path.
 type ReadCardOutput struct {
 	Path        string       `json:"path"`
 	RelPath     string       `json:"rel_path"`
@@ -319,6 +352,7 @@ type ReadCardOutput struct {
 	Description string       `json:"description,omitempty"`
 	Meta        okf.CardMeta `json:"meta"`
 	Body        string       `json:"body"`
+	Raw         string       `json:"raw"`
 }
 
 // ReviveCardInput names a graveyard card slug to revive.
@@ -395,7 +429,6 @@ type SetScheduleInput struct {
 
 // SetScheduleOutput reports the resulting schedule state after installation or removal.
 type SetScheduleOutput struct {
-	Configured         bool   `json:"configured"`
 	ScheduleConfigured bool   `json:"schedule_configured"`
 	ScheduleHour       int    `json:"schedule_hour"`
 	ScheduleMinute     int    `json:"schedule_minute"`
@@ -407,13 +440,13 @@ type SetScheduleOutput struct {
 }
 
 // SaveSettingsInput updates non-secret app preferences in <okfDir>/config.json
-// and hot-reloads the running engine. Layer 1 AI auth lives strictly in Antigravity
-// plugin variables / host environment and cannot be overridden from the iframe.
+// and hot-reloads the running engine. AI credentials live in ${PLUGIN_DATA}/.env
+// or the process environment and are managed separately via the auth tools.
 type SaveSettingsInput struct {
-	DefaultModel         *string   `json:"default_model,omitempty"`
-	NapModel             *string   `json:"nap_model,omitempty"`
-	DefaultThinkingLevel *string   `json:"default_thinking_level,omitempty"`
-	NapThinkingLevel     *string   `json:"nap_thinking_level,omitempty"`
+	DefaultModel         *string `json:"default_model,omitempty"`
+	NapModel             *string `json:"nap_model,omitempty"`
+	DefaultThinkingLevel *string `json:"default_thinking_level,omitempty"`
+	NapThinkingLevel     *string `json:"nap_thinking_level,omitempty"`
 	DeepResearchAgent    *string `json:"deep_research_agent,omitempty"`
 	ProjectsDir          *string `json:"projects_dir,omitempty"`
 	SkillPreviewPrompt   *string `json:"skill_preview_prompt,omitempty"`
@@ -440,13 +473,6 @@ type DigDeeperInput struct {
 	Model         string `json:"model,omitempty" jsonschema:"Optional model override (default gemini-4-argon)"`
 	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (default high)"`
 	Focus         string `json:"focus,omitempty" jsonschema:"Optional user focus question"`
-}
-
-// RestartServerOutput confirms an in-process hot-reload of config, auth, and engine.
-type RestartServerOutput struct {
-	Reloaded bool           `json:"reloaded"`
-	Message  string         `json:"message"`
-	Auth     llm.AuthStatus `json:"auth"`
 }
 
 // PreviewSkillInput requests an Agent Skill SKILL.md draft or revision from a schema card.
@@ -487,30 +513,26 @@ type DiscardSkillDraftOutput struct {
 	Discarded bool   `json:"discarded"`
 }
 
-// SettingsOutput mirrors setup.CheckResult with UI-expected aliases and public config.
+// SettingsOutput mirrors setup.CheckResult alongside .env status and runtime config.
 type SettingsOutput struct {
-	OK                 bool                      `json:"ok"`
-	GoVersion          string                    `json:"go_version"`
-	BinPath            string                    `json:"bin_path"`
-	BinaryPath         string                    `json:"binary_path"`
-	Auth               llm.AuthStatus            `json:"auth"`
-	BrainDir           string                    `json:"brain_dir"`
-	BrainDirExists     bool                      `json:"brain_dir_exists"`
-	RootSessionCount   int                       `json:"root_session_count"`
-	RootSessions       int                       `json:"root_sessions"`
-	OKFDir             string                    `json:"okf_dir"`
-	ManifestExists     bool                      `json:"manifest_exists"`
-	ManifestPresent    bool                      `json:"manifest_present"`
-	HasManifest        bool                      `json:"has_manifest"`
-	ScheduleConfigured bool                      `json:"schedule_configured"`
-	ScheduleHour       int                       `json:"schedule_hour"`
-	ScheduleMinute     int                       `json:"schedule_minute"`
-	ScheduleStatus     string                    `json:"schedule_status"`
-	SchedulePath       string                    `json:"schedule_path,omitempty"`
-	ScheduleBackend    string                    `json:"schedule_backend"`
-	EnvPath            string                    `json:"env_path,omitempty"`
-	EnvExists          bool                      `json:"env_exists"`
-	Config             setup.PublicRuntimeConfig `json:"config"`
+	OK                 bool                `json:"ok"`
+	GoVersion          string              `json:"go_version"`
+	BinPath            string              `json:"bin_path"`
+	Auth               llm.AuthStatus      `json:"auth"`
+	BrainDir           string              `json:"brain_dir"`
+	BrainDirExists     bool                `json:"brain_dir_exists"`
+	RootSessionCount   int                 `json:"root_session_count"`
+	OKFDir             string              `json:"okf_dir"`
+	ManifestExists     bool                `json:"manifest_exists"`
+	ScheduleConfigured bool                `json:"schedule_configured"`
+	ScheduleHour       int                 `json:"schedule_hour"`
+	ScheduleMinute     int                 `json:"schedule_minute"`
+	ScheduleStatus     string              `json:"schedule_status"`
+	SchedulePath       string              `json:"schedule_path,omitempty"`
+	ScheduleBackend    string              `json:"schedule_backend"`
+	EnvPath            string              `json:"env_path,omitempty"`
+	EnvExists          bool                `json:"env_exists"`
+	Config             setup.RuntimeConfig `json:"config"`
 }
 
 // ConfigureEnterpriseAuthInput writes Gemini Enterprise / Vertex AI ADC settings
@@ -533,6 +555,17 @@ func appOnlyMeta() mcp.Meta {
 	}
 }
 
+func addAppTool[In, Out any](s *Server, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) {
+	tool.Meta = appOnlyMeta()
+	mcp.AddTool(s.mcpSrv, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		if err := requireUICapability(req); err != nil {
+			var zero Out
+			return nil, zero, err
+		}
+		return handler(ctx, req, in)
+	})
+}
+
 func (s *Server) registerTools() {
 	// 1. Model-visible tool: open_dreams
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
@@ -552,172 +585,148 @@ func (s *Server) registerTools() {
 	}, s.handleOpenDreams)
 
 	// 2. App-only tools (hidden from model via visibility: ["app"])
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_get_routine",
 		Title:       "Get Dreams Routine",
 		Description: "Load pipeline.json routine configuration and current run state.",
-		Meta:        appOnlyMeta(),
 	}, s.handleGetRoutine)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_save_routine",
 		Title:       "Save Dreams Routine",
 		Description: "Validate and save pipeline.json routine configuration atomically.",
-		Meta:        appOnlyMeta(),
 	}, s.handleSaveRoutine)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_run_step",
 		Title:       "Run Dreams Step",
 		Description: "Launch a Dreams pipeline step (or all) asynchronously.",
-		Meta:        appOnlyMeta(),
 	}, s.handleRunStep)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_get_run_status",
 		Title:       "Get Run Status",
 		Description: "Read live in-memory and persisted .run_state.json status.",
-		Meta:        appOnlyMeta(),
 	}, s.handleGetRunStatus)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_cancel_run",
 		Title:       "Cancel Active Run",
 		Description: "Cancel the currently executing Dreams pipeline run.",
-		Meta:        appOnlyMeta(),
 	}, s.handleCancelRun)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_list_memory",
 		Title:       "List Memory Cards",
 		Description: "List OKF memory cards across atlas, insights, graveyard, and episodes.",
-		Meta:        appOnlyMeta(),
 	}, s.handleListMemory)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_read_card",
 		Title:       "Read Memory Card",
 		Description: "Read a single OKF Markdown card by bundle-relative path.",
-		Meta:        appOnlyMeta(),
 	}, s.handleReadCard)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_revive_card",
 		Title:       "Revive Graveyard Card",
 		Description: "Revive a retired card from graveyard/ back to its original layer (default insights/).",
-		Meta:        appOnlyMeta(),
 	}, s.handleReviveCard)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_get_stats",
 		Title:       "Get Telemetry Stats",
 		Description: "Return Dreams telemetry summary and pull-rate report.",
-		Meta:        appOnlyMeta(),
 	}, s.handleGetStats)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_get_settings",
 		Title:       "Get Dreams Settings",
 		Description: "Return read-only runtime, auth, path, and schedule diagnostics.",
-		Meta:        appOnlyMeta(),
 	}, s.handleGetSettings)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_set_schedule",
 		Title:       "Set Dreams Nightly Schedule",
 		Description: "Install or remove the nightly OS schedule (launchd on macOS, crontab on Linux).",
-		Meta:        appOnlyMeta(),
 	}, s.handleSetSchedule)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_save_settings",
 		Title:       "Save Dreams Settings",
-		Description: "Save runtime auth/model/housekeeping settings to config.json (0600) and hot-reload the live engine.",
-		Meta:        appOnlyMeta(),
+		Description: "Save non-secret model and app preferences to config.json (0600) and hot-reload the live engine.",
 	}, s.handleSaveSettings)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_configure_enterprise_auth",
 		Title:       "Configure Gemini Enterprise Auth",
 		Description: "Write Gemini Enterprise / Vertex AI ADC configuration (project and location) to PLUGIN_DATA/.env and reload live auth.",
-		Meta:        appOnlyMeta(),
 	}, s.handleConfigureEnterpriseAuth)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_refresh_auth",
 		Title:       "Refresh AI Auth from .env",
 		Description: "Re-read PLUGIN_DATA/.env from disk and hot-reload the live LLM client and auth status.",
-		Meta:        appOnlyMeta(),
 	}, s.handleRefreshAuth)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_preview_skill",
 		Title:       "Preview Agent Skill",
 		Description: "Synthesize or revise a portable SKILL.md preview from a promotion-ready schema card and persist it.",
-		Meta:        appOnlyMeta(),
 	}, s.handlePreviewSkill)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_list_skill_drafts",
 		Title:       "List Skill Drafts",
 		Description: "List persisted Agent Skill drafts, promotion-ready schema candidates, and the active skill preview prompt.",
-		Meta:        appOnlyMeta(),
 	}, s.handleListSkillDrafts)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_discard_skill_draft",
 		Title:       "Discard Skill Draft",
 		Description: "Delete a persisted Agent Skill draft from skill_drafts/.",
-		Meta:        appOnlyMeta(),
 	}, s.handleDiscardSkillDraft)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_delete_card",
 		Title:       "Delete Memory Card",
 		Description: "Move an active memory card to graveyard/ or permanently delete a card in graveyard/.",
-		Meta:        appOnlyMeta(),
 	}, s.handleDeleteCard)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_delete_all",
 		Title:       "Delete All Cards in Layer",
 		Description: "Move all cards in an active layer (or all) to graveyard/, or permanently empty graveyard/.",
-		Meta:        appOnlyMeta(),
 	}, s.handleDeleteAll)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_list_models",
 		Title:       "List Available Gemini Models",
 		Description: "Query the live Gemini Models API for available models matching a family prefix (cached 10 minutes).",
-		Meta:        appOnlyMeta(),
 	}, s.handleListModels)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_dig_deeper",
 		Title:       "Dig Deeper on Card",
 		Description: "Run a web-grounded deep-dive investigation anchored on any memory card and write a cited insight.",
-		Meta:        appOnlyMeta(),
 	}, s.handleDigDeeper)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_combine_cards",
 		Title:       "Combine Insight Cards",
 		Description: "Synthesize two or more insight cards into one unified insight card and move absorbed originals to graveyard/.",
-		Meta:        appOnlyMeta(),
 	}, s.handleCombineCards)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_mark_skill_promoted",
 		Title:       "Mark Skill Draft Promoted",
 		Description: "Record a skill draft as created/promoted so Dreams tracks skills graduated from insights.",
-		Meta:        appOnlyMeta(),
 	}, s.handleMarkSkillPromoted)
 
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+	addAppTool(s, &mcp.Tool{
 		Name:        "app_get_memory_graph",
 		Title:       "Get Memory Graph",
 		Description: "Return structured Memory Graph data (projects, episodes, insights, skills, graveyard) for Garden and Cosmos views.",
-		Meta:        appOnlyMeta(),
 	}, s.handleGetMemoryGraph)
 }
 
@@ -755,7 +764,6 @@ func (s *Server) handleGetRoutine(_ context.Context, _ *mcp.CallToolRequest, _ E
 	rs := s.currentRunState()
 	return nil, GetRoutineOutput{
 		Pipeline:       routine,
-		Routine:        routine,
 		RunState:       rs,
 		DefaultPrompts: engine.DefaultStepPrompts(),
 	}, nil
@@ -783,17 +791,16 @@ func (s *Server) handleSaveRoutine(_ context.Context, _ *mcp.CallToolRequest, in
 	}
 	return nil, SaveRoutineOutput{
 		Pipeline: norm,
-		Routine:  norm,
 		Saved:    true,
 	}, nil
 }
 
-func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in RunStepInput) (*mcp.CallToolResult, RunStepOutput, error) {
-	stepID := strings.ToLower(strings.TrimSpace(in.Step))
-	if stepID == "" {
-		stepID = "all"
-	}
-
+func (s *Server) startAsyncRun(
+	req *mcp.CallToolRequest,
+	idPrefix, stepID, startMsg string,
+	beforeStart func(),
+	fn func(ctx context.Context, runID string, onProgress engine.ProgressFunc) (string, error),
+) (RunStepOutput, error) {
 	s.mu.Lock()
 	if s.activeCancel != nil {
 		runningID := ""
@@ -801,38 +808,27 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 			runningID = s.activeState.RunID
 		}
 		s.mu.Unlock()
-		return nil, RunStepOutput{}, fmt.Errorf("a run is already in progress (%s)", runningID)
+		return RunStepOutput{}, fmt.Errorf("a run is already in progress (%s)", runningID)
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	runID := fmt.Sprintf("run-%d", time.Now().UTC().UnixMilli())
+	runID := fmt.Sprintf("%s-%d", idPrefix, time.Now().UTC().UnixMilli())
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	initial := engine.RunState{
 		RunID:     runID,
 		Step:      stepID,
 		Status:    "running",
-		Message:   fmt.Sprintf("Starting %s", stepID),
+		Message:   startMsg,
 		StartedAt: nowISO,
-		Error:     "",
-		Logs:      engine.AppendRunLog(nil, fmt.Sprintf("Starting %s", stepID)),
+		Logs:      engine.AppendRunLog(nil, startMsg),
 	}
 	s.activeCancel = cancel
 	s.activeState = &initial
 	s.mu.Unlock()
 
-	if !in.DryRun {
-		switch stepID {
-		case "all":
-			_ = engine.ClearStepsLastRun(s.cfg.OKFDir)
-		case "nap":
-			_ = engine.ClearStepsLastRun(s.cfg.OKFDir, engine.StepMap, engine.StepSpatial, engine.StepAssociative)
-		case engine.StepResearch:
-			_ = engine.ClearStepsLastRun(s.cfg.OKFDir, engine.StepResearchGate, engine.StepResearchSearch, engine.StepResearchDeep, engine.StepConsolidate)
-		default:
-			_ = engine.ClearStepsLastRun(s.cfg.OKFDir, stepID)
-		}
+	if beforeStart != nil {
+		beforeStart()
 	}
-
 	_ = engine.SaveRunState(s.cfg.OKFDir, initial)
 
 	var progressToken any
@@ -845,6 +841,9 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 	}
 
 	onProgress := func(ev engine.ProgressEvent) {
+		safeMsg := fsutil.RedactSecrets(ev.Message)
+		safeErr := fsutil.RedactSecrets(ev.Error)
+
 		s.mu.Lock()
 		if s.activeState != nil && s.activeState.RunID == runID {
 			st := *s.activeState
@@ -856,11 +855,11 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 			}
 			st.Current = ev.Current
 			st.Total = ev.Total
-			st.Message = ev.Message
-			if ev.Message != "" {
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] %s", st.Step, ev.Message))
-			} else if ev.Error != "" {
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] ERROR: %s", st.Step, ev.Error))
+			st.Message = safeMsg
+			if safeMsg != "" {
+				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] %s", st.Step, safeMsg))
+			} else if safeErr != "" {
+				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] ERROR: %s", st.Step, safeErr))
 			}
 			s.activeState = &st
 			_ = engine.SaveRunState(s.cfg.OKFDir, st)
@@ -873,7 +872,7 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 				ProgressToken: progressToken,
 				Progress:      float64(ev.Current),
 				Total:         float64(ev.Total),
-				Message:       ev.Message,
+				Message:       safeMsg,
 			})
 			notifyCancel()
 		}
@@ -881,33 +880,7 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 
 	go func() {
 		defer cancel()
-		eng := s.engine()
-		rc, _ := setup.LoadRuntimeConfig(s.cfg.OKFDir)
-		var runErr error
-		switch stepID {
-		case "all":
-			_, runErr = eng.Run(runCtx, engine.RunOpts{
-				DryRun:               in.DryRun,
-				DefaultModel:         rc.DefaultModel,
-				DefaultThinkingLevel: rc.DefaultThinkingLevel,
-				DeepResearchAgent:    rc.DeepResearchAgent,
-			}, onProgress)
-		case "nap":
-			_, runErr = eng.Run(runCtx, engine.RunOpts{
-				Nap:                  true,
-				DryRun:               in.DryRun,
-				DefaultModel:         rc.NapModel,
-				DefaultThinkingLevel: rc.NapThinkingLevel,
-				DeepResearchAgent:    rc.DeepResearchAgent,
-			}, onProgress)
-		default:
-			_, runErr = eng.RunStep(runCtx, stepID, engine.StepOpts{
-				DryRun:               in.DryRun,
-				DefaultModel:         rc.DefaultModel,
-				DefaultThinkingLevel: rc.DefaultThinkingLevel,
-				DeepResearchAgent:    rc.DeepResearchAgent,
-			}, onProgress)
-		}
+		resultPath, runErr := fn(runCtx, runID, onProgress)
 
 		finishedAt := time.Now().UTC().Format(time.RFC3339)
 		s.mu.Lock()
@@ -922,13 +895,20 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 			st.Error = "cancelled by user"
 			st.Logs = engine.AppendRunLog(st.Logs, "Run cancelled by user")
 		case runErr != nil:
+			safeErr := fsutil.RedactSecrets(runErr.Error())
 			st.Status = "failed"
-			st.Error = runErr.Error()
-			st.Logs = engine.AppendRunLog(st.Logs, "Run failed: "+runErr.Error())
+			st.Error = safeErr
+			st.Logs = engine.AppendRunLog(st.Logs, "Run failed: "+safeErr)
 		default:
 			st.Status = "completed"
 			st.Error = ""
-			st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Completed %s", stepID))
+			if resultPath != "" {
+				st.ResultPath = resultPath
+				st.Message = fmt.Sprintf("Created %s", resultPath)
+				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Created %s", resultPath))
+			} else {
+				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Completed %s", stepID))
+			}
 		}
 		s.activeState = &st
 		s.activeCancel = nil
@@ -937,11 +917,70 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 		_ = engine.SaveRunState(s.cfg.OKFDir, st)
 	}()
 
-	return nil, RunStepOutput{
+	return RunStepOutput{
 		RunID:  runID,
 		Step:   stepID,
 		Status: "running",
 	}, nil
+}
+
+func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in RunStepInput) (*mcp.CallToolResult, RunStepOutput, error) {
+	stepID := strings.ToLower(strings.TrimSpace(in.Step))
+	if stepID == "" {
+		stepID = "all"
+	}
+
+	var beforeStart func()
+	if !in.DryRun {
+		beforeStart = func() {
+			switch stepID {
+			case "all":
+				_ = engine.ClearStepsLastRun(s.cfg.OKFDir)
+			case "nap":
+				_ = engine.ClearStepsLastRun(s.cfg.OKFDir, engine.StepMap, engine.StepSpatial, engine.StepAssociative)
+			case engine.StepResearch:
+				_ = engine.ClearStepsLastRun(s.cfg.OKFDir, engine.StepResearchGate, engine.StepResearchSearch, engine.StepResearchDeep, engine.StepConsolidate)
+			default:
+				_ = engine.ClearStepsLastRun(s.cfg.OKFDir, stepID)
+			}
+		}
+	}
+
+	out, err := s.startAsyncRun(req, "run", stepID, fmt.Sprintf("Starting %s", stepID), beforeStart, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
+		eng := s.engine()
+		rc, _ := setup.LoadRuntimeConfig(s.cfg.OKFDir)
+		switch stepID {
+		case "all":
+			_, err := eng.Run(runCtx, engine.RunOpts{
+				DryRun:               in.DryRun,
+				DefaultModel:         rc.DefaultModel,
+				DefaultThinkingLevel: rc.DefaultThinkingLevel,
+				DeepResearchAgent:    rc.DeepResearchAgent,
+			}, onProgress)
+			return "", err
+		case "nap":
+			_, err := eng.Run(runCtx, engine.RunOpts{
+				Nap:                  true,
+				DryRun:               in.DryRun,
+				DefaultModel:         rc.NapModel,
+				DefaultThinkingLevel: rc.NapThinkingLevel,
+				DeepResearchAgent:    rc.DeepResearchAgent,
+			}, onProgress)
+			return "", err
+		default:
+			_, err := eng.RunStep(runCtx, stepID, engine.StepOpts{
+				DryRun:               in.DryRun,
+				DefaultModel:         rc.DefaultModel,
+				DefaultThinkingLevel: rc.DefaultThinkingLevel,
+				DeepResearchAgent:    rc.DeepResearchAgent,
+			}, onProgress)
+			return "", err
+		}
+	})
+	if err != nil {
+		return nil, RunStepOutput{}, err
+	}
+	return nil, out, nil
 }
 
 func (s *Server) handleGetRunStatus(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, engine.RunState, error) {
@@ -1002,7 +1041,6 @@ func (s *Server) handleListMemory(_ context.Context, _ *mcp.CallToolRequest, in 
 			Kind:              c.Kind,
 			Origin:            c.Origin,
 			Slug:              c.Slug,
-			Path:              c.Path,
 			RelPath:           c.Path,
 			Title:             c.Title,
 			Description:       c.Description,
@@ -1047,6 +1085,7 @@ func (s *Server) handleReadCard(_ context.Context, _ *mcp.CallToolRequest, in Re
 		Description: detail.Meta.Description,
 		Meta:        detail.Meta,
 		Body:        detail.Body,
+		Raw:         detail.Raw,
 	}, nil
 }
 
@@ -1109,16 +1148,12 @@ func (s *Server) buildSettingsOutput(ctx context.Context) SettingsOutput {
 		OK:                 res.OK,
 		GoVersion:          res.GoVersion,
 		BinPath:            res.BinPath,
-		BinaryPath:         res.BinPath,
 		Auth:               res.Auth,
 		BrainDir:           res.BrainDir,
 		BrainDirExists:     res.BrainDirExists,
 		RootSessionCount:   res.RootSessionCount,
-		RootSessions:       res.RootSessionCount,
 		OKFDir:             res.OKFDir,
 		ManifestExists:     res.ManifestExists,
-		ManifestPresent:    res.ManifestExists,
-		HasManifest:        res.ManifestExists,
 		ScheduleConfigured: res.ScheduleConfigured,
 		ScheduleHour:       res.ScheduleHour,
 		ScheduleMinute:     res.ScheduleMinute,
@@ -1127,7 +1162,7 @@ func (s *Server) buildSettingsOutput(ctx context.Context) SettingsOutput {
 		ScheduleBackend:    res.ScheduleBackend,
 		EnvPath:            setup.DotEnvPath(),
 		EnvExists:          setup.DotEnvExists(),
-		Config:             rc.Public(),
+		Config:             rc,
 	}
 }
 
@@ -1139,7 +1174,7 @@ func (s *Server) reloadEngineFromEnv(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load runtime config: %w", err)
 	}
-	client, err := setup.BuildLLMClient(ctx, rc)
+	client, err := llm.NewClient(ctx)
 	if err != nil {
 		return fmt.Errorf("reload llm client: %w", err)
 	}
@@ -1164,13 +1199,16 @@ func (s *Server) reloadEngineFromEnv(ctx context.Context) error {
 func (s *Server) probeAuth(ctx context.Context) error {
 	client := s.llm()
 	if s.cfg.AuthProbe != nil {
-		return s.cfg.AuthProbe(ctx, client)
+		if err := s.cfg.AuthProbe(ctx, client); err != nil {
+			return errors.New(fsutil.RedactSecrets(err.Error()))
+		}
+		return nil
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, err := client.ListModels(probeCtx, "gemini-")
 	if err != nil {
-		return errors.New(llm.RedactSecrets(err.Error()))
+		return errors.New(fsutil.RedactSecrets(err.Error()))
 	}
 	return nil
 }
@@ -1263,34 +1301,28 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, SettingsOutput{}, err
 	}
 
-	// Hot-reload live LLM client and Engine so updated preferences take effect immediately.
-	client, err := setup.BuildLLMClient(ctx, saved)
-	if err != nil {
-		return nil, SettingsOutput{}, fmt.Errorf("reload llm client: %w", err)
-	}
+	// Rebuild only the Engine with the existing LLM client so updated
+	// non-secret preferences take effect without resetting auth or model cache.
 	newEng, err := engine.New(engine.Config{
 		OKFDir:      s.cfg.OKFDir,
 		BrainDir:    s.cfg.BrainDir,
 		ProjectsDir: saved.ProjectsDir,
-		LLM:         client,
+		LLM:         s.llm(),
 	})
 	if err != nil {
 		return nil, SettingsOutput{}, fmt.Errorf("reload dreams engine: %w", err)
 	}
 	s.mu.Lock()
 	s.eng = newEng
-	s.llmClient = client
-	s.modelsCache = nil
-	s.modelsCacheAt = time.Time{}
 	s.mu.Unlock()
 
 	return nil, s.buildSettingsOutput(ctx), nil
 }
 
 func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest, in PreviewSkillInput) (*mcp.CallToolResult, PreviewSkillOutput, error) {
-	slug := okf.Slugify(in.Slug, 64)
-	if strings.TrimSpace(in.Slug) == "" {
-		return nil, PreviewSkillOutput{}, errors.New("slug is required")
+	slug, err := validateSlugInput(in.Slug)
+	if err != nil {
+		return nil, PreviewSkillOutput{}, err
 	}
 	detail, err := s.engine().ReadCard("insights/" + slug + ".md")
 	if err != nil {
@@ -1426,12 +1458,16 @@ func (s *Server) handleListSkillDrafts(_ context.Context, _ *mcp.CallToolRequest
 }
 
 func (s *Server) handleDiscardSkillDraft(_ context.Context, _ *mcp.CallToolRequest, in DiscardSkillDraftInput) (*mcp.CallToolResult, DiscardSkillDraftOutput, error) {
-	discarded, err := discardSkillDraft(s.cfg.OKFDir, in.Slug)
+	safeSlug, err := validateSlugInput(in.Slug)
+	if err != nil {
+		return nil, DiscardSkillDraftOutput{}, err
+	}
+	discarded, err := discardSkillDraft(s.cfg.OKFDir, safeSlug)
 	if err != nil {
 		return nil, DiscardSkillDraftOutput{}, err
 	}
 	return nil, DiscardSkillDraftOutput{
-		Slug:      okf.Slugify(in.Slug, 64),
+		Slug:      safeSlug,
 		Discarded: discarded,
 	}, nil
 }
@@ -1494,7 +1530,7 @@ func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, ListModelsOutput{
 			Models:       []llm.ModelInfo{},
 			FamilyFilter: prefix,
-			Error:        err.Error(),
+			Error:        fsutil.RedactSecrets(err.Error()),
 		}, nil
 	}
 	if models == nil {
@@ -1522,119 +1558,22 @@ func (s *Server) handleDigDeeper(_ context.Context, req *mcp.CallToolRequest, in
 		return nil, RunStepOutput{}, errors.New("rel_path is required")
 	}
 
-	s.mu.Lock()
-	if s.activeCancel != nil {
-		runningID := ""
-		if s.activeState != nil {
-			runningID = s.activeState.RunID
-		}
-		s.mu.Unlock()
-		return nil, RunStepOutput{}, fmt.Errorf("a run is already in progress (%s)", runningID)
-	}
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	runID := fmt.Sprintf("dig-%d", time.Now().UTC().UnixMilli())
-	nowISO := time.Now().UTC().Format(time.RFC3339)
-	initial := engine.RunState{
-		RunID:     runID,
-		Step:      "dig_deeper",
-		Status:    "running",
-		Message:   fmt.Sprintf("Digging deeper into %s", rel),
-		StartedAt: nowISO,
-		Logs:      engine.AppendRunLog(nil, fmt.Sprintf("Digging deeper into %s", rel)),
-	}
-	s.activeCancel = cancel
-	s.activeState = &initial
-	s.mu.Unlock()
-
-	_ = engine.SaveRunState(s.cfg.OKFDir, initial)
-
-	var progressToken any
-	var session *mcp.ServerSession
-	if req != nil {
-		if req.Params != nil {
-			progressToken = req.Params.GetProgressToken()
-		}
-		session = req.Session
-	}
-
-	onProgress := func(ev engine.ProgressEvent) {
-		s.mu.Lock()
-		if s.activeState != nil && s.activeState.RunID == runID {
-			st := *s.activeState
-			if ev.Step != "" {
-				st.Step = ev.Step
-			}
-			if ev.Status != "" {
-				st.Status = ev.Status
-			}
-			st.Current = ev.Current
-			st.Total = ev.Total
-			st.Message = ev.Message
-			if ev.Message != "" {
-				st.Logs = engine.AppendRunLog(st.Logs, ev.Message)
-			}
-			s.activeState = &st
-			_ = engine.SaveRunState(s.cfg.OKFDir, st)
-		}
-		s.mu.Unlock()
-
-		if progressToken != nil && session != nil {
-			notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
-				ProgressToken: progressToken,
-				Progress:      float64(ev.Current),
-				Total:         float64(ev.Total),
-				Message:       ev.Message,
-			})
-			notifyCancel()
-		}
-	}
-
-	go func() {
-		defer cancel()
-		res, runErr := s.engine().DigDeeper(runCtx, engine.DigDeeperOpts{
+	out, err := s.startAsyncRun(req, "dig", "dig_deeper", fmt.Sprintf("Digging deeper into %s", rel), nil, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
+		res, err := s.engine().DigDeeper(runCtx, engine.DigDeeperOpts{
 			RelPath:       rel,
 			Model:         in.Model,
 			ThinkingLevel: in.ThinkingLevel,
 			Focus:         in.Focus,
 		}, onProgress)
-
-		finishedAt := time.Now().UTC().Format(time.RFC3339)
-		s.mu.Lock()
-		st := initial
-		if s.activeState != nil && s.activeState.RunID == runID {
-			st = *s.activeState
+		if err != nil {
+			return "", err
 		}
-		st.FinishedAt = finishedAt
-		switch {
-		case errors.Is(runErr, context.Canceled):
-			st.Status = "cancelled"
-			st.Error = "cancelled by user"
-			st.Logs = engine.AppendRunLog(st.Logs, "Deep dive cancelled by user")
-		case runErr != nil:
-			st.Status = "failed"
-			st.Error = runErr.Error()
-			st.Logs = engine.AppendRunLog(st.Logs, "Deep dive failed: "+runErr.Error())
-		default:
-			st.Status = "completed"
-			st.Error = ""
-			st.ResultPath = res.RelPath
-			st.Message = fmt.Sprintf("Created %s", res.RelPath)
-			st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Saved discovery %s", res.RelPath))
-		}
-		s.activeState = &st
-		s.activeCancel = nil
-		s.mu.Unlock()
-
-		_ = engine.SaveRunState(s.cfg.OKFDir, st)
-	}()
-
-	return nil, RunStepOutput{
-		RunID:  runID,
-		Step:   "dig_deeper",
-		Status: "running",
-	}, nil
+		return res.RelPath, nil
+	})
+	if err != nil {
+		return nil, RunStepOutput{}, err
+	}
+	return nil, out, nil
 }
 
 func (s *Server) handleGetMemoryGraph(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, MemoryGraphData, error) {
@@ -1716,7 +1655,6 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 		schedMinute = minute
 	}
 	return nil, SetScheduleOutput{
-		Configured:         configured,
 		ScheduleConfigured: configured,
 		ScheduleHour:       schedHour,
 		ScheduleMinute:     schedMinute,

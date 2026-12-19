@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/danicat/dreams/internal/fsutil"
 )
 
 const (
@@ -50,13 +52,6 @@ var (
 	skillPathRe      = regexp.MustCompile(`/skills/([A-Za-z0-9_.-]+)/SKILL\.md`)
 	stepRangeRe      = regexp.MustCompile(`^(\d+)\.\.(\d+)$`)
 	singleStepRe     = regexp.MustCompile(`^(\d+)$`)
-
-	secretRedactRe = regexp.MustCompile(
-		`(?i)(?:AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|` +
-			`ya29\.[0-9A-Za-z._-]{20,}|Bearer\s+[0-9A-Za-z._~+/-]+=*|` +
-			`(?s)-----BEGIN [A-Z ]+ PRIVATE KEY-----.*?-----END [A-Z ]+ PRIVATE KEY-----|` +
-			`\b(?:GEMINI_API_KEY|GOOGLE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|TOKEN|PASSWORD)\s*[=:]\s*['"]?[^\s'"]{8,})`,
-	)
 )
 
 // ExtractedDelta holds the compact narrative slice and metadata extracted from
@@ -115,15 +110,6 @@ func StripRuntimeXML(rawContent string) string {
 	text = settingsChangeRe.ReplaceAllString(text, "")
 	text = userReqTagRe.ReplaceAllString(text, "")
 	return strings.TrimSpace(text)
-}
-
-// RedactSecrets replaces API keys, bearer tokens, private keys, and sensitive
-// key=value assignments with "[REDACTED]".
-func RedactSecrets(text string) string {
-	if text == "" {
-		return ""
-	}
-	return secretRedactRe.ReplaceAllString(text, "[REDACTED]")
 }
 
 func stripHeader(content string) string {
@@ -501,7 +487,7 @@ func ExtractDelta(transcriptPath string, afterStep int, untilISO string, enforce
 	}
 	headerLines = append(headerLines, "")
 
-	narrative := RedactSecrets(strings.Join(append(headerLines, lines...), "\n"))
+	narrative := fsutil.RedactSecrets(strings.Join(append(headerLines, lines...), "\n"))
 	if len([]rune(narrative)) > MaxDeltaChars {
 		narrative = clipText(narrative, MaxDeltaChars)
 	}
@@ -562,6 +548,7 @@ func ReadRawSteps(transcriptPath string, stepRange string, maxLines int) ([]stri
 		if content == "" {
 			return true
 		}
+		content = fsutil.RedactSecrets(content)
 		out = append(out, fmt.Sprintf("  [Step %d %s] %s", step.StepIndex, step.Type, truncateRunes(content, 240)))
 		if len(out) >= maxLines {
 			out = append(out, fmt.Sprintf("  ... (truncated at %d steps; inspect %s)", maxLines, transcriptPath))

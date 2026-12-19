@@ -162,16 +162,15 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 	}
 	body := renderDiscoveryBody(title, resp.Data, extSources, localSources)
 
-	emit("dig_deeper", "running", 3, 4, fmt.Sprintf("Writing insights/%s.md", finalSlug))
-	dst := filepath.Join(e.cfg.OKFDir, "insights", finalSlug+".md")
-	if err := okf.WriteDoc(dst, meta, body); err != nil {
+	outRel := "insights/" + finalSlug + ".md"
+	emit("dig_deeper", "running", 3, 4, fmt.Sprintf("Writing %s", outRel))
+	if err := okf.WriteDoc(e.cfg.OKFDir, outRel, meta, body); err != nil {
 		return DigDeeperResult{}, fmt.Errorf("write insight card: %w", err)
 	}
 	if _, err := store.RenderBundleViews(e.cfg.OKFDir, true); err != nil {
 		return DigDeeperResult{}, fmt.Errorf("render views: %w", err)
 	}
 
-	outRel := "insights/" + finalSlug + ".md"
 	emit("dig_deeper", "running", 4, 4, fmt.Sprintf("Created %s (%d external sources)", outRel, len(extSources)))
 	return DigDeeperResult{
 		Slug:       finalSlug,

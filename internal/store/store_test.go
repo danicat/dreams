@@ -31,11 +31,16 @@ func seedTestBundle(t *testing.T) (string, string) {
 	t.Helper()
 	base := t.TempDir()
 	root := filepath.Join(base, "dreams")
+	brainDir := filepath.Join(base, "brain")
 	if err := store.EnsureBundle(root); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatalf("mkdir brainDir: %v", err)
+	}
+	t.Setenv("DREAM_BRAIN_DIR", brainDir)
 
-	transcriptPath := filepath.Join(base, "transcript_full.jsonl")
+	transcriptPath := filepath.Join(brainDir, "transcript_full.jsonl")
 	lines := []string{
 		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Build Go Dreams"}`,
 		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Implemented store and score."}`,
@@ -55,7 +60,7 @@ func seedTestBundle(t *testing.T) (string, string) {
 			{ID: "sess-1", Steps: "0..10", Transcript: transcriptPath},
 		},
 	}
-	if err := okf.WriteDoc(filepath.Join(root, "episodes", "20261120_sess1.md"), epMeta, "# Episode\n\nBuilt Go core."); err != nil {
+	if err := okf.WriteDoc(root, "episodes/20261120_sess1.md", epMeta, "# Episode\n\nBuilt Go core."); err != nil {
 		t.Fatalf("write episode: %v", err)
 	}
 
@@ -69,7 +74,7 @@ func seedTestBundle(t *testing.T) (string, string) {
 		ADRTitles:        []string{"ADR-1: Pure Go OKF"},
 		Sources:          []string{"../episodes/20261120_sess1.md"},
 	}
-	if err := okf.WriteDoc(filepath.Join(root, "atlas", "dreams.md"), atlasMeta, "# Dreams\n\nSpatial map."); err != nil {
+	if err := okf.WriteDoc(root, "atlas/dreams.md", atlasMeta, "# Dreams\n\nSpatial map."); err != nil {
 		t.Fatalf("write atlas: %v", err)
 	}
 
@@ -93,7 +98,7 @@ func seedTestBundle(t *testing.T) (string, string) {
 			Rationale:  "Prevents torn JSONL.",
 		},
 	}
-	if err := okf.WriteDoc(filepath.Join(root, "insights", "atomic-writes.md"), schemaMeta, "# Atomic Writes\n\nSee [Dreams](../atlas/dreams.md)."); err != nil {
+	if err := okf.WriteDoc(root, "insights/atomic-writes.md", schemaMeta, "# Atomic Writes\n\nSee [Dreams](../atlas/dreams.md)."); err != nil {
 		t.Fatalf("write insight: %v", err)
 	}
 
@@ -113,7 +118,7 @@ func seedTestBundle(t *testing.T) (string, string) {
 			{URL: "https://pkg.go.dev/os#Root", Title: "os.Root docs", Tier: "T1"},
 		},
 	}
-	if err := okf.WriteDoc(filepath.Join(root, "insights", "go-os-root.md"), discMeta, "# os.Root\n\nJailed FS."); err != nil {
+	if err := okf.WriteDoc(root, "insights/go-os-root.md", discMeta, "# os.Root\n\nJailed FS."); err != nil {
 		t.Fatalf("write external insight: %v", err)
 	}
 
@@ -254,6 +259,9 @@ func TestVisualizerListCardsAndReadCard(t *testing.T) {
 	if detail.Meta.Title != "Atomic File Writes" {
 		t.Errorf("ReadCard meta = %+v", detail.Meta)
 	}
+	if !strings.HasPrefix(detail.Raw, "---\n") || !strings.Contains(detail.Raw, "title: Atomic File Writes") || !strings.Contains(detail.Raw, "# Atomic Writes") {
+		t.Errorf("ReadCard Raw missing frontmatter or body: %q", detail.Raw)
+	}
 
 	if _, err := store.ReadCard(root, "../transcript_full.jsonl"); err == nil {
 		t.Error("expected ReadCard traversal to fail")
@@ -301,5 +309,74 @@ func TestDeleteCardReviveOriginalLayerAndDeleteAll(t *testing.T) {
 	rem, err := store.ListDocs(filepath.Join(root, "graveyard"))
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected empty graveyard, got %d docs (err=%v)", len(rem), err)
+	}
+}
+
+func TestPathContainmentAndInputValidation(t *testing.T) {
+	root, _ := seedTestBundle(t)
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secretFile, []byte("---\ntype: insight\ntitle: Secret\n---\nTOP_SECRET_DATA\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+
+	// 1. ListDocs must refuse symlinked .md files pointing outside the layer root.
+	symlinkCard := filepath.Join(root, "insights", "escaped.md")
+	if err := os.Symlink(secretFile, symlinkCard); err != nil {
+		t.Fatalf("symlink escaped.md: %v", err)
+	}
+	if _, err := store.ListDocs(filepath.Join(root, "insights")); err == nil {
+		t.Fatal("expected ListDocs to reject symlink escaping layer dir")
+	}
+	_ = os.Remove(symlinkCard)
+
+	// 2. Trace & ValidateBundle must refuse uncontained transcript paths outside brainDir.
+	outsideTranscript := filepath.Join(outside, "evil.jsonl")
+	if err := os.WriteFile(outsideTranscript, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"EVIL_LEAK"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write outside transcript: %v", err)
+	}
+	if err := okf.WriteDoc(root, "episodes/20261121_evil.md", okf.CardMeta{
+		Type:        "episode",
+		Title:       "Evil Episode",
+		Description: "Points outside brain dir.",
+		Status:      "active",
+		EpisodeSources: []okf.EpisodeSource{
+			{ID: "evil", Steps: "0..1", Transcript: outsideTranscript},
+		},
+	}, "# Evil\n\nSee [Escape](../../outside/secret.md)."); err != nil {
+		t.Fatalf("write evil episode: %v", err)
+	}
+	tr, err := store.Trace(root, "20261121_evil", true)
+	if err != nil {
+		t.Fatalf("Trace evil episode returned unexpected error: %v", err)
+	}
+	if strings.Contains(tr, "EVIL_LEAK") {
+		t.Fatalf("Trace leaked content from uncontained transcript:\n%s", tr)
+	}
+	if !strings.Contains(tr, "refused uncontained transcript path") {
+		t.Fatalf("expected refusal notice in Trace output:\n%s", tr)
+	}
+	valErrs, err := store.ValidateBundle(root, true)
+	if err != nil {
+		t.Fatalf("ValidateBundle: %v", err)
+	}
+	joined := strings.Join(valErrs, "\n")
+	if !strings.Contains(joined, "uncontained transcript path") || !strings.Contains(joined, "uncontained relative link") {
+		t.Fatalf("expected uncontained transcript and link errors, got: %v", valErrs)
+	}
+
+	// 3. Explicit rejection of null bytes, .., /, and \ across ReadCard, DeleteCard, and ReviveFromGraveyard.
+	for _, bad := range []string{"insights/a\x00b.md", "insights/../atlas/dreams.md", `insights\atomic-writes.md`, "/etc/passwd.md"} {
+		if _, err := store.ReadCard(root, bad); err == nil {
+			t.Errorf("ReadCard(%q) expected error", bad)
+		}
+		if _, err := store.DeleteCard(root, bad, "2026-12-02T00:00:00Z"); err == nil {
+			t.Errorf("DeleteCard(%q) expected error", bad)
+		}
+	}
+	for _, badSlug := range []string{"bad\x00slug", "../escape", "a/b", `a\b`, ".."} {
+		if _, err := store.ReviveFromGraveyard(root, badSlug, "2026-12-02T00:00:00Z", nil); err == nil {
+			t.Errorf("ReviveFromGraveyard(%q) expected error", badSlug)
+		}
 	}
 }

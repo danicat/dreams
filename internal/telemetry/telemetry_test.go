@@ -55,13 +55,13 @@ func TestHarvestSummarizeAndFormat(t *testing.T) {
 
 	// Seed an active external insight and internal insight card.
 	discPath := filepath.Join(root, "insights", "os-root.md")
-	if err := okf.WriteDoc(discPath, okf.CardMeta{
+	if err := okf.WriteDoc(root, "insights/os-root.md", okf.CardMeta{
 		Type: "insight", Origin: "external", Title: "os.Root", Description: "Jailed FS.", Status: "active", WhenToRead: "Reading paths.",
 	}, "# os.Root"); err != nil {
 		t.Fatalf("write external insight: %v", err)
 	}
 	schemaPath := filepath.Join(root, "insights", "unpulled.md")
-	if err := okf.WriteDoc(schemaPath, okf.CardMeta{
+	if err := okf.WriteDoc(root, "insights/unpulled.md", okf.CardMeta{
 		Type: "insight", Origin: "internal", Title: "Unpulled", Description: "Never read.", Status: "active", WhenToRead: "Testing.",
 	}, "# Unpulled"); err != nil {
 		t.Fatalf("write internal insight: %v", err)
@@ -190,7 +190,7 @@ func TestHarvestDoesNotAdvanceWatermarksOnAppendFailure(t *testing.T) {
 	}
 
 	cardPath := filepath.Join(root, "atlas", "dreams.md")
-	if err := okf.WriteDoc(cardPath, okf.CardMeta{Type: "territory", Title: "Dreams", Description: "d", Status: "active"}, "# D"); err != nil {
+	if err := okf.WriteDoc(root, "atlas/dreams.md", okf.CardMeta{Type: "territory", Title: "Dreams", Description: "d", Status: "active"}, "# D"); err != nil {
 		t.Fatalf("write card: %v", err)
 	}
 

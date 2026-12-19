@@ -147,5 +147,5 @@ This is not an officially supported Google product.
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="https://danicat.dev">=^.^= Cat-Verse Plugins</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="https://github.com/danicat/speedgrapher">Speedgrapher →</a>
+  <a href="https://github.com/danicat/game-studio">Game Studio →</a>
 </p>

@@ -134,8 +134,7 @@ func TestDiamond1EndToEndWithPromotionNote(t *testing.T) {
 		{"20261205_sess0000_s0-14", "alpha"},
 		{"20261206_sess0001_s0-14", "beta"},
 	} {
-		p := filepath.Join(okfDir, "episodes", epSeed.id+".md")
-		if err := okf.WriteDoc(p, okf.CardMeta{
+		if err := okf.WriteDoc(okfDir, "episodes/"+epSeed.id+".md", okf.CardMeta{
 			Type:        "episode",
 			Title:       "Prior cross-repo trap",
 			Description: "Prior episode hitting the same trap in " + epSeed.terr + ".",
@@ -318,7 +317,7 @@ func TestDiamond2CollapsedTier1AndCappedTier2(t *testing.T) {
 	if err := store.EnsureBundle(okfDir); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
-	if err := okf.WriteDoc(filepath.Join(okfDir, "episodes", "2026-12-07_sess1111_s0-14.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "episodes/2026-12-07_sess1111_s0-14.md", okf.CardMeta{
 		Type:        "episode",
 		Title:       "Custom retry loop",
 		Description: "Hand-rolled retry backoff in alpha.",
@@ -429,7 +428,7 @@ func TestDiamond2ZeroEmissionAndNapSkip(t *testing.T) {
 	if err := store.EnsureBundle(okfDir); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
-	if err := okf.WriteDoc(filepath.Join(okfDir, "episodes", "2026-12-07_sess1111_s0-14.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "episodes/2026-12-07_sess1111_s0-14.md", okf.CardMeta{
 		Type: "episode", Title: "Routine chore", Description: "Routine.", Status: "active", Territories: []string{"alpha"},
 	}, "# Routine"); err != nil {
 		t.Fatalf("write ep: %v", err)
@@ -479,7 +478,7 @@ func TestPipelineWeekdayGating(t *testing.T) {
 	if err := store.EnsureBundle(okfDir); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
-	if err := okf.WriteDoc(filepath.Join(okfDir, "episodes", "2026-12-06_sess1111_s0-14.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "episodes/2026-12-06_sess1111_s0-14.md", okf.CardMeta{
 		Type: "episode", Title: "Ep", Description: "Ep", Status: "active", Territories: []string{"alpha"},
 	}, "# Ep"); err != nil {
 		t.Fatalf("write ep: %v", err)
@@ -540,7 +539,7 @@ func TestRunStepClearsStaleLastRunImmediately(t *testing.T) {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
 	epID := "20261208_sess1_s0-10"
-	if err := okf.WriteDoc(filepath.Join(okfDir, "episodes", epID+".md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "episodes/"+epID+".md", okf.CardMeta{
 		Type: "episode", Title: "Ep", Description: "d", Status: "active", Territories: []string{"alpha"},
 	}, "# Ep\n"); err != nil {
 		t.Fatalf("write ep: %v", err)
@@ -597,7 +596,7 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
 	epID := "20261208_sess2_s0-10"
-	if err := okf.WriteDoc(filepath.Join(okfDir, "episodes", epID+".md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "episodes/"+epID+".md", okf.CardMeta{
 		Type: "episode", Title: "Ep", Description: "d", Status: "active", Territories: []string{"alpha"},
 	}, "# Ep\n"); err != nil {
 		t.Fatalf("write ep: %v", err)
@@ -728,7 +727,7 @@ func TestCombineInsightsMergesAndArchivesOriginals(t *testing.T) {
 	}
 
 	// Seed one internal insight and one external insight.
-	if err := okf.WriteDoc(filepath.Join(okfDir, "insights", "quota-backoff.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "insights/quota-backoff.md", okf.CardMeta{
 		Type:        "insight",
 		Origin:      "internal",
 		Title:       "Retry 429 With Jitter",
@@ -744,7 +743,7 @@ func TestCombineInsightsMergesAndArchivesOriginals(t *testing.T) {
 	}, "# Retry 429\n\nUse exponential backoff."); err != nil {
 		t.Fatalf("write internal insight: %v", err)
 	}
-	if err := okf.WriteDoc(filepath.Join(okfDir, "insights", "vertex-paygo-limits.md"), okf.CardMeta{
+	if err := okf.WriteDoc(okfDir, "insights/vertex-paygo-limits.md", okf.CardMeta{
 		Type:        "insight",
 		Origin:      "external",
 		Title:       "Vertex PayGo Rate Limits",

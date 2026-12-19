@@ -332,18 +332,27 @@ func LoadPipelineConfig(okfDir string) (PipelineConfig, error) {
 	return NormalizePipelineConfig(cfg)
 }
 
-// SavePipelineConfig validates and atomically writes pipeline.json with mode 0600.
+// SavePipelineConfig validates, redacts secrets from last-run errors, and
+// atomically writes pipeline.json with mode 0600 inside okfDir.
 func SavePipelineConfig(okfDir string, cfg PipelineConfig) error {
 	norm, err := NormalizePipelineConfig(cfg)
 	if err != nil {
 		return err
+	}
+	for i := range norm.Steps {
+		if norm.Steps[i].LastRun != nil {
+			cp := *norm.Steps[i].LastRun
+			cp.Error = fsutil.RedactSecrets(cp.Error)
+			cp.Summary = fsutil.RedactSecrets(cp.Summary)
+			norm.Steps[i].LastRun = &cp
+		}
 	}
 	data, err := json.MarshalIndent(norm, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal pipeline config: %w", err)
 	}
 	data = append(data, '\n')
-	return fsutil.AtomicWrite(filepath.Join(okfDir, "pipeline.json"), data, 0o600)
+	return fsutil.AtomicWriteInRoot(okfDir, "pipeline.json", data, 0o600)
 }
 
 // UpdateStepLastRun updates the LastRun metadata for stepID in pipeline.json.
@@ -419,9 +428,10 @@ type RunState struct {
 	Logs       []string `json:"logs,omitempty"`
 }
 
-// AppendRunLog appends a [HH:MM:SS]-prefixed line to logs and keeps the most recent MaxRunLogs lines.
+// AppendRunLog appends a secret-redacted [HH:MM:SS]-prefixed line to logs and
+// keeps the most recent MaxRunLogs lines.
 func AppendRunLog(logs []string, msg string) []string {
-	m := strings.TrimSpace(msg)
+	m := fsutil.RedactSecrets(strings.TrimSpace(msg))
 	if m == "" {
 		return logs
 	}
@@ -473,12 +483,21 @@ func LoadRunState(okfDir string) (RunState, error) {
 	return st, nil
 }
 
-// SaveRunState atomically persists .run_state.json with mode 0600.
+// SaveRunState redacts secrets and atomically persists .run_state.json with mode 0600.
 func SaveRunState(okfDir string, st RunState) error {
+	st.Error = fsutil.RedactSecrets(st.Error)
+	st.Message = fsutil.RedactSecrets(st.Message)
+	if len(st.Logs) > 0 {
+		redactedLogs := make([]string, len(st.Logs))
+		for i, line := range st.Logs {
+			redactedLogs[i] = fsutil.RedactSecrets(line)
+		}
+		st.Logs = redactedLogs
+	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal run state: %w", err)
 	}
 	data = append(data, '\n')
-	return fsutil.AtomicWrite(filepath.Join(okfDir, ".run_state.json"), data, 0o600)
+	return fsutil.AtomicWriteInRoot(okfDir, ".run_state.json", data, 0o600)
 }

@@ -110,15 +110,15 @@ func ReadDoc(path string) (CardMeta, string, error) {
 	return meta, body, nil
 }
 
-// WriteDoc marshals meta and body as an OKF Markdown card and writes it atomically
-// with mode 0600.
-func WriteDoc(path string, meta CardMeta, body string) error {
+// WriteDoc marshals meta and body as an OKF Markdown card and writes it
+// atomically with mode 0600 at relPath strictly inside allowedRoot.
+func WriteDoc(allowedRoot, relPath string, meta CardMeta, body string) error {
 	data, err := MarshalDoc(meta, body)
 	if err != nil {
-		return fmt.Errorf("marshal doc %q: %w", path, err)
+		return fmt.Errorf("marshal doc %q: %w", relPath, err)
 	}
-	if err := fsutil.AtomicWrite(path, data, 0o600); err != nil {
-		return fmt.Errorf("write doc %q: %w", path, err)
+	if err := fsutil.AtomicWriteInRoot(allowedRoot, relPath, data, 0o600); err != nil {
+		return fmt.Errorf("write doc %q: %w", relPath, err)
 	}
 	return nil
 }

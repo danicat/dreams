@@ -170,7 +170,7 @@ func SaveState(root string, st State) error {
 		return fmt.Errorf("marshal dream state: %w", err)
 	}
 	data = append(data, '\n')
-	return fsutil.AtomicWrite(filepath.Join(root, "state.json"), data, 0o600)
+	return fsutil.AtomicWriteInRoot(root, "state.json", data, 0o600)
 }
 
 // RunOpts configures a full Dream pipeline run.
@@ -800,7 +800,7 @@ func (e *Engine) applyDailyDecay(asOf time.Time, asOfISO string) ([]string, erro
 		if doc.Meta.Score != res.Score || doc.Meta.Status != newStatus {
 			doc.Meta.Score = res.Score
 			doc.Meta.Status = newStatus
-			if err := okf.WriteDoc(doc.Path, doc.Meta, doc.Body); err != nil {
+			if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+doc.Name, doc.Meta, doc.Body); err != nil {
 				return retired, err
 			}
 		}
@@ -1082,8 +1082,7 @@ func (e *Engine) writeEpisodeCard(delta transcript.ExtractedDelta, ep map[string
 			Transcript: delta.TranscriptPath,
 		}},
 	}
-	epPath := filepath.Join(e.cfg.OKFDir, "episodes", epID+".md")
-	if err := okf.WriteDoc(epPath, meta, strings.Join(lines, "\n")); err != nil {
+	if err := okf.WriteDoc(e.cfg.OKFDir, "episodes/"+epID+".md", meta, strings.Join(lines, "\n")); err != nil {
 		return "", err
 	}
 	return epID, nil
@@ -1348,7 +1347,7 @@ func (e *Engine) runSpatialPhase(
 			whenToRead = fmt.Sprintf("Modifying core packages, build/test pipelines, or interfaces in %s.", res.slug)
 		}
 
-		atlasPath := filepath.Join(e.cfg.OKFDir, "atlas", res.slug+".md")
+		atlasRel := "atlas/" + res.slug + ".md"
 		if status == "archived" {
 			tail := res.allEpIDs
 			if len(tail) > 5 {
@@ -1366,7 +1365,7 @@ func (e *Engine) runSpatialPhase(
 				Generated:   &okf.GeneratedInfo{At: asOfISO, By: "dream/spatial:" + model},
 				Sources:     sources,
 			}
-			if err := okf.WriteDoc(atlasPath, meta, fmt.Sprintf("# %s (Archived)\n\n%s", title, desc)); err != nil {
+			if err := okf.WriteDoc(e.cfg.OKFDir, atlasRel, meta, fmt.Sprintf("# %s (Archived)\n\n%s", title, desc)); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -1445,7 +1444,7 @@ func (e *Engine) runSpatialPhase(
 			Generated:        &okf.GeneratedInfo{At: asOfISO, By: "dream/spatial:" + model},
 			Sources:          citedEps,
 		}
-		if err := okf.WriteDoc(atlasPath, meta, strings.Join(bodyLines, "\n")); err != nil {
+		if err := okf.WriteDoc(e.cfg.OKFDir, atlasRel, meta, strings.Join(bodyLines, "\n")); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1720,7 +1719,7 @@ func (e *Engine) runAssociativePhase(
 			} else {
 				meta.Status = "active"
 			}
-			_ = okf.WriteDoc(schemaPath, meta, body)
+			_ = okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, body)
 		}
 	}
 
@@ -1827,7 +1826,10 @@ func (e *Engine) runAssociativePhase(
 		}
 
 		if isRegularFile(gravePath) {
-			_ = os.Remove(gravePath)
+			if r, err := fsutil.OpenRoot(e.cfg.OKFDir); err == nil {
+				_ = r.Remove(filepath.Join("graveyard", slug+".md"))
+				_ = r.Close()
+			}
 		}
 
 		title := okf.SanitizeProse(firstNonEmptyStr(strField(pat, "title"), slug))
@@ -1915,7 +1917,7 @@ func (e *Engine) runAssociativePhase(
 			Generated:      &okf.GeneratedInfo{At: asOfISO, By: "dream/associative:" + model},
 			Sources:        sources,
 		}
-		if err := okf.WriteDoc(schemaPath, meta, strings.Join(bodyLines, "\n")); err != nil {
+		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, strings.Join(bodyLines, "\n")); err != nil {
 			return upserted, retired, err
 		}
 		upserted = append(upserted, slug)
@@ -2156,7 +2158,7 @@ func (e *Engine) Recall(query, territory string, showAll bool) (store.RecallResu
 
 // Trace follows provenance links for a card target.
 func (e *Engine) Trace(target string, includeRaw bool) (string, error) {
-	return store.Trace(e.cfg.OKFDir, target, includeRaw)
+	return store.Trace(e.cfg.OKFDir, target, includeRaw, e.cfg.BrainDir)
 }
 
 // Stats optionally harvests telemetry (using .telemetry.lock) and summarizes usage.
