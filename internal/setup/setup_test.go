@@ -76,7 +76,7 @@ func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...s
 }
 
 func TestCheckDiagnostics(t *testing.T) {
-	secretKey := "AIzaSySecretKeyDoNotLeak1234567890"
+	secretKey := "test-secret-value-do-not-leak"
 	t.Setenv("GEMINI_API_KEY", secretKey)
 	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")

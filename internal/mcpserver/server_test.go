@@ -621,7 +621,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 		LLM:      fakeSkillLLM{},
 		AuthProbe: func(_ context.Context, _ llm.Client) error {
 			if probeFail {
-				return errors.New("API key not valid: AIzaSyLeakedProbeSecret1234567890123456")
+				return errors.New("API key not valid: test-leaked-probe-secret (x-goog-api-key: test-header-secret)")
 			}
 			return nil
 		},
@@ -715,8 +715,8 @@ func TestServer_AuthSetupTools(t *testing.T) {
 		t.Fatalf("expected error when refreshing API key against Enterprise .env, got res=%+v", mismatchRes)
 	}
 
-	// 5. Invalid API key fails live probe and returns an error.
-	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=bad-key\n"), 0o600); err != nil {
+	// 5. Invalid API key fails live probe and returns a redacted error.
+	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-leaked-probe-secret\n"), 0o600); err != nil {
 		t.Fatalf("write api key .env: %v", err)
 	}
 	probeFail = true
@@ -729,7 +729,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	}
 	if invalidKeyRes != nil {
 		rawErr, _ := json.Marshal(invalidKeyRes.Content)
-		if strings.Contains(string(rawErr), "AIzaSyLeakedProbeSecret") {
+		if strings.Contains(string(rawErr), "test-leaked-probe-secret") || strings.Contains(string(rawErr), "test-header-secret") {
 			t.Fatalf("probeAuth leaked secret in error response: %s", string(rawErr))
 		}
 		if !strings.Contains(string(rawErr), "[REDACTED]") {

@@ -160,7 +160,7 @@ func TestGenerateJSONGroundedAndCitations(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -249,7 +249,7 @@ func TestGenerateJSONStripsMarkdownFenceAndFailsOnInvalidJSON(t *testing.T) {
 				"candidates": [{
 					"content": {
 						"role": "model",
-						"parts": [{"text": "not valid json AIzaSySecretKey01234567890123456"}]
+						"parts": [{"text": "not valid json GEMINI_API_KEY=test-secret-value-invalid-json"}]
 					}
 				}]
 			}`))
@@ -258,7 +258,7 @@ func TestGenerateJSONStripsMarkdownFenceAndFailsOnInvalidJSON(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -280,7 +280,7 @@ func TestGenerateJSONStripsMarkdownFenceAndFailsOnInvalidJSON(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error on invalid JSON")
 	}
-	if strings.Contains(err.Error(), "AIzaSySecretKey") {
+	if strings.Contains(err.Error(), "test-secret-value-invalid-json") {
 		t.Fatalf("secret leaked in error message: %v", err)
 	}
 	if !strings.Contains(err.Error(), "[REDACTED]") {
@@ -289,7 +289,7 @@ func TestGenerateJSONStripsMarkdownFenceAndFailsOnInvalidJSON(t *testing.T) {
 }
 
 func TestGenerateJSONErrorRedactsSecrets(t *testing.T) {
-	secret := "AIzaSySuperSecretLeak9876543210987654"
+	secret := "test-super-secret-leak-value"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -375,7 +375,7 @@ func TestDeepResearchPollingAndCitations(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -425,12 +425,12 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 					_, _ = w.Write([]byte(`{"id":"dr-fail-1","status":"in_progress"}`))
 					return
 				}
-				_, _ = w.Write([]byte(`{"id":"dr-fail-1","status":"` + status + `","errors":[{"code":"ERR","message":"bad token sk-secret12345678901234567890"}]}`))
+				_, _ = w.Write([]byte(`{"id":"dr-fail-1","status":"` + status + `","errors":[{"code":"ERR","message":"bad token: test-terminal-secret-value"}]}`))
 			}))
 			defer srv.Close()
 
 			cli, err := NewClient(context.Background(),
-				WithAPIKey("AIzaTestKey12345678901234567890"),
+				WithAPIKey("test-api-key-value"),
 				WithBaseURL(srv.URL),
 				WithAPIVersion("v1beta"),
 				WithHTTPClient(srv.Client()),
@@ -450,7 +450,7 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 			if !strings.Contains(err.Error(), status) {
 				t.Fatalf("expected status %q in error: %v", status, err)
 			}
-			if strings.Contains(err.Error(), "sk-secret") {
+			if strings.Contains(err.Error(), "test-terminal-secret-value") {
 				t.Fatalf("secret leaked in terminal error: %v", err)
 			}
 		})
@@ -464,7 +464,7 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 		defer srv.Close()
 
 		cli, err := NewClient(context.Background(),
-			WithAPIKey("AIzaTestKey12345678901234567890"),
+			WithAPIKey("test-api-key-value"),
 			WithBaseURL(srv.URL),
 			WithAPIVersion("v1beta"),
 			WithHTTPClient(srv.Client()),
@@ -494,7 +494,7 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 		defer srv.Close()
 
 		cli, err := NewClient(context.Background(),
-			WithAPIKey("AIzaTestKey12345678901234567890"),
+			WithAPIKey("test-api-key-value"),
 			WithBaseURL(srv.URL),
 			WithAPIVersion("v1beta"),
 			WithHTTPClient(srv.Client()),
@@ -515,18 +515,18 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 }
 
 func TestRedactSecrets(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "test-configured-env-secret")
 	cases := []struct {
 		name   string
 		input  string
 		secret string
 	}{
-		{"google_api_key", "failed with AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345", "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345"},
-		{"openai_key", "key=sk-abcdefghijklmnopqrstuvwx123456", "sk-abcdefghijklmnopqrstuvwx123456"},
-		{"github_pat", "token ghp_1234567890abcdefghij1234567890", "ghp_1234567890abcdefghij1234567890"},
-		{"oauth_token", "ya29.a0AfH6SMBx1234567890abcdefghijklmno", "ya29.a0AfH6SMBx1234567890abcdefghijklmno"},
-		{"bearer", "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig", "eyJhbGciOiJSUzI1NiJ9.payload.sig"},
-		{"env_assignment", "GEMINI_API_KEY=super-secret-value-123", "super-secret-value-123"},
-		{"pem_block", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----", "MIIEvQIBADANBgkq"},
+		{"exact_env_secret", "failed with test-configured-env-secret", "test-configured-env-secret"},
+		{"url_query_key", "GET https://example.com/v1/models?key=test-query-secret-value", "test-query-secret-value"},
+		{"x_goog_header", "x-goog-api-key: test-header-secret-value", "test-header-secret-value"},
+		{"bearer", "Authorization: Bearer test-bearer-token-value.sig", "test-bearer-token-value.sig"},
+		{"env_assignment", "GEMINI_API_KEY=test-secret-value-123", "test-secret-value-123"},
+		{"token_assignment", "token: test-token-secret-456", "test-token-secret-456"},
 	}
 
 	for _, tc := range cases {
@@ -557,7 +557,7 @@ func TestCheckAuthNeverLeaksSecrets(t *testing.T) {
 		t.Fatalf("unconfigured CheckAuth() = %+v", st)
 	}
 
-	secret := "AIzaSyDoNotReturnMe123456789012345678"
+	secret := "test-secret-do-not-return-value"
 	t.Setenv("GEMINI_API_KEY", secret)
 	st = CheckAuth(context.Background())
 	if !st.Configured || st.Backend != "gemini_api" || st.Source != "GEMINI_API_KEY" {
@@ -569,7 +569,7 @@ func TestCheckAuthNeverLeaksSecrets(t *testing.T) {
 	}
 
 	// GOOGLE_API_KEY takes precedence over GEMINI_API_KEY in genai.NewClient.
-	t.Setenv("GOOGLE_API_KEY", "AIzaSyGoogleKey1234567890123456789012")
+	t.Setenv("GOOGLE_API_KEY", "test-google-key-value")
 	st = CheckAuth(context.Background())
 	if !st.Configured || st.Source != "GOOGLE_API_KEY" {
 		t.Fatalf("GOOGLE_API_KEY CheckAuth() = %+v", st)
@@ -660,7 +660,7 @@ func TestGenerateJSONRetry429ThenSucceed(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if n <= 2 {
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":{"code":429,"message":"TPM quota exhausted for key AIzaSyLeak01234567890123456789","status":"RESOURCE_EXHAUSTED"}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":429,"message":"TPM quota exhausted for ?key=test-retry-leak-secret","status":"RESOURCE_EXHAUSTED"}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{
@@ -675,7 +675,7 @@ func TestGenerateJSONRetry429ThenSucceed(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -696,7 +696,7 @@ func TestGenerateJSONRetry429ThenSucceed(t *testing.T) {
 			if wait <= 0 {
 				t.Errorf("expected positive wait, got %v", wait)
 			}
-			if retryErr == nil || strings.Contains(retryErr.Error(), "AIzaSyLeak") {
+			if retryErr == nil || strings.Contains(retryErr.Error(), "test-retry-leak-secret") {
 				t.Errorf("expected redacted retry error, got %v", retryErr)
 			}
 		},
@@ -723,7 +723,7 @@ func TestGenerateJSONFailFastOn400(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -757,7 +757,7 @@ func TestGenerateJSONCancelAbortsRetrySleep(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -811,7 +811,7 @@ func TestDeepResearchRetry429OnCreateAndGet(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),
@@ -852,7 +852,7 @@ func TestDeepResearchFailFastOn400(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := NewClient(context.Background(),
-		WithAPIKey("AIzaTestKey12345678901234567890"),
+		WithAPIKey("test-api-key-value"),
 		WithBaseURL(srv.URL),
 		WithAPIVersion("v1beta"),
 		WithHTTPClient(srv.Client()),

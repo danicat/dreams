@@ -314,7 +314,7 @@ func (c *GenAIClient) sdkClient(ctx context.Context) (*genai.Client, error) {
 
 	cli, err := genai.NewClient(ctx, &cfg)
 	if err != nil {
-		return nil, redactError(fmt.Errorf("initialize genai client: %w", err))
+		return nil, c.redactError(fmt.Errorf("initialize genai client: %w", err))
 	}
 	c.client = cli
 	return cli, nil
@@ -497,7 +497,7 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 	}
 	client, err := c.sdkClient(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("init sdk client for list models: %s", fsutil.RedactSecrets(err.Error()))
+		return nil, c.redactError(fmt.Errorf("init sdk client for list models: %w", err))
 	}
 
 	delays := c.retrySchedule()
@@ -547,14 +547,14 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 		}
 		lastErr = iterErr
 		if ctx.Err() != nil || !isRetryableError(iterErr) || attempt == maxRetries {
-			return nil, fmt.Errorf("list models: %s", fsutil.RedactSecrets(iterErr.Error()))
+			return nil, c.redactError(fmt.Errorf("list models: %w", iterErr))
 		}
 		wait := computeRetryWait(delays[attempt], iterErr)
 		if err := sleepWithContext(ctx, wait); err != nil {
 			return nil, fmt.Errorf("list models cancelled during retry backoff: %w", err)
 		}
 	}
-	return nil, fmt.Errorf("list models: %s", fsutil.RedactSecrets(lastErr.Error()))
+	return nil, c.redactError(fmt.Errorf("list models: %w", lastErr))
 }
 
 // GenerateJSON executes a stateless structured JSON generation call.
@@ -632,18 +632,18 @@ func (c *GenAIClient) GenerateJSON(ctx context.Context, req JSONRequest) (JSONRe
 		}
 		lastErr = callErr
 		if ctx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-			return JSONResponse{}, redactError(fmt.Errorf("generate content (model=%q): %w", model, callErr))
+			return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q): %w", model, callErr))
 		}
 		wait := computeRetryWait(delays[attempt], callErr)
 		if req.OnRetry != nil {
-			req.OnRetry(attempt+1, maxRetries, wait, redactError(callErr))
+			req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
 		}
 		if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
-			return JSONResponse{}, redactError(fmt.Errorf("generate content (model=%q) cancelled during retry backoff: %w", model, sleepErr))
+			return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q) cancelled during retry backoff: %w", model, sleepErr))
 		}
 	}
 	if lastErr != nil {
-		return JSONResponse{}, redactError(fmt.Errorf("generate content (model=%q): %w", model, lastErr))
+		return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q): %w", model, lastErr))
 	}
 	if resp == nil {
 		return JSONResponse{}, fmt.Errorf("generate content (model=%q): empty response", model)
@@ -657,7 +657,7 @@ func (c *GenAIClient) GenerateJSON(ctx context.Context, req JSONRequest) (JSONRe
 
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(rawText), &parsed); err != nil {
-		return JSONResponse{}, redactError(fmt.Errorf("model %q returned invalid JSON object: %w (raw: %s)", model, err, clipString(rawText, 500)))
+		return JSONResponse{}, c.redactError(fmt.Errorf("model %q returned invalid JSON object: %w (raw: %s)", model, err, clipString(rawText, 500)))
 	}
 	if parsed == nil {
 		return JSONResponse{}, fmt.Errorf("model %q returned null JSON payload; expected object", model)
@@ -730,14 +730,14 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 			break
 		}
 		if runCtx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-			return DeepResearchResponse{}, redactError(fmt.Errorf("start deep research (agent=%q): %w", agent, callErr))
+			return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q): %w", agent, callErr))
 		}
 		wait := computeRetryWait(delays[attempt], callErr)
 		if req.OnRetry != nil {
-			req.OnRetry(attempt+1, maxRetries, wait, redactError(callErr))
+			req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
 		}
 		if sleepErr := sleepWithContext(runCtx, wait); sleepErr != nil {
-			return DeepResearchResponse{}, redactError(fmt.Errorf("start deep research (agent=%q) cancelled during retry backoff: %w", agent, sleepErr))
+			return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q) cancelled during retry backoff: %w", agent, sleepErr))
 		}
 	}
 	if startResp == nil || startResp.Interaction == nil {
@@ -746,12 +746,12 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 
 	runID := strings.TrimSpace(derefString(startResp.Interaction.ID))
 	if !isValidRunID(runID) {
-		return DeepResearchResponse{}, redactError(fmt.Errorf("start deep research (agent=%q): invalid interaction id %q", agent, runID))
+		return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q): invalid interaction id %q", agent, runID))
 	}
 
 	// Handle immediate completion or terminal failure if returned synchronously.
 	if resp, done, err := evaluateInteraction(runID, startResp.Interaction); done || err != nil {
-		return resp, err
+		return resp, c.redactError(err)
 	}
 
 	ticker := time.NewTicker(pollInterval)
@@ -764,7 +764,7 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
 			}
-			return DeepResearchResponse{}, redactError(fmt.Errorf("deep research run %q cancelled: %w", runID, runCtx.Err()))
+			return DeepResearchResponse{}, c.redactError(fmt.Errorf("deep research run %q cancelled: %w", runID, runCtx.Err()))
 		case <-ticker.C:
 		}
 
@@ -782,17 +782,17 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
 			}
 			if runCtx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-				return DeepResearchResponse{}, redactError(fmt.Errorf("poll deep research run %q: %w", runID, callErr))
+				return DeepResearchResponse{}, c.redactError(fmt.Errorf("poll deep research run %q: %w", runID, callErr))
 			}
 			wait := computeRetryWait(delays[attempt], callErr)
 			if req.OnRetry != nil {
-				req.OnRetry(attempt+1, maxRetries, wait, redactError(callErr))
+				req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
 			}
 			if sleepErr := sleepWithContext(runCtx, wait); sleepErr != nil {
 				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 					return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
 				}
-				return DeepResearchResponse{}, redactError(fmt.Errorf("poll deep research run %q cancelled during retry backoff: %w", runID, sleepErr))
+				return DeepResearchResponse{}, c.redactError(fmt.Errorf("poll deep research run %q cancelled during retry backoff: %w", runID, sleepErr))
 			}
 		}
 		if getResp == nil || getResp.Interaction == nil {
@@ -801,7 +801,7 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 
 		lastStatus = string(getResp.Interaction.Status)
 		if resp, done, err := evaluateInteraction(runID, getResp.Interaction); done || err != nil {
-			return resp, err
+			return resp, c.redactError(err)
 		}
 	}
 }
@@ -1152,6 +1152,13 @@ var runIDRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 func isValidRunID(id string) bool {
 	return id != "" && !strings.HasPrefix(id, "-") && runIDRe.MatchString(id)
+}
+
+func (c *GenAIClient) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(fsutil.RedactSecretsWithValues(err.Error(), c.opts.apiKey))
 }
 
 func redactError(err error) error {

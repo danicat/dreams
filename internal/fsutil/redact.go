@@ -14,9 +14,20 @@
 
 package fsutil
 
-import "regexp"
+import (
+	"os"
+	"regexp"
+	"strings"
+)
 
 var (
+	secretEnvVars = []string{
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"AWS_SECRET_ACCESS_KEY",
+	}
 	pemBlockRe     = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	urlKeyRedactRe = regexp.MustCompile(`(?i)([?&]key=)[^&\s'"#]+`)
 	secretRedactRe = regexp.MustCompile(
@@ -32,13 +43,42 @@ var (
 	)
 )
 
-// RedactSecrets replaces API keys, bearer tokens, PEM private keys, URL query
-// key parameters, and common KEY=value secret assignments with "[REDACTED]".
+// RedactSecrets replaces active configured secret environment values (loaded from
+// .env or process env), structural auth headers/query params/key assignments,
+// PEM private keys, and known provider token formats with "[REDACTED]".
 func RedactSecrets(s string) string {
+	return RedactSecretsWithValues(s)
+}
+
+// RedactSecretsWithValues runs RedactSecrets and also redacts any exact matches
+// of extraSecrets (such as explicit client API keys not stored in process env).
+func RedactSecretsWithValues(s string, extraSecrets ...string) string {
 	if s == "" {
 		return ""
+	}
+	for _, envName := range secretEnvVars {
+		val := strings.TrimSpace(os.Getenv(envName))
+		if isRedactableSecretValue(val) {
+			s = strings.ReplaceAll(s, val, "[REDACTED]")
+		}
+	}
+	for _, raw := range extraSecrets {
+		val := strings.TrimSpace(raw)
+		if isRedactableSecretValue(val) {
+			s = strings.ReplaceAll(s, val, "[REDACTED]")
+		}
 	}
 	s = pemBlockRe.ReplaceAllString(s, "[REDACTED]")
 	s = urlKeyRedactRe.ReplaceAllString(s, "${1}[REDACTED]")
 	return secretRedactRe.ReplaceAllString(s, "[REDACTED]")
+}
+
+func isRedactableSecretValue(val string) bool {
+	if len(val) < 6 {
+		return false
+	}
+	if strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}") {
+		return false
+	}
+	return true
 }

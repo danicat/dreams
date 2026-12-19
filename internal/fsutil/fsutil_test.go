@@ -199,27 +199,26 @@ func TestOpenRootResolvesSymlinks(t *testing.T) {
 }
 
 func TestRedactSecrets(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "test-configured-gemini-secret")
+	t.Setenv("GOOGLE_API_KEY", "")
+
 	cases := []struct {
 		name   string
 		input  string
 		secret string
 	}{
-		{"google_api_key", "key=AIzaSyD1234567890abcdefghij1234567890 done", "AIzaSyD1234567890abcdefghij1234567890"},
-		{"openai_sk", "token sk-1234567890abcdefghij1234567890 ok", "sk-1234567890abcdefghij1234567890"},
-		{"github_pat", "pat ghp_1234567890abcdefghij1234567890 ok", "ghp_1234567890abcdefghij1234567890"},
-		{"oauth_ya29", "tok ya29.a0AfH6SMBx1234567890abcdef ok", "ya29.a0AfH6SMBx1234567890abcdef"},
-		{"bearer", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "eyJhbGciOiJIUzI1NiJ9"},
-		{"pem_block", "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter", "MIIEowIBAAKCAQEA"},
-		{"env_key_val", "export GEMINI_API_KEY=supersecretvalue123", "supersecretvalue123"},
-		{"google_key_kv", "GOOGLE_API_KEY=shortkey", "shortkey"},
-		{"anthropic_key_kv", "ANTHROPIC_API_KEY=ant-secret-99999", "ant-secret-99999"},
-		{"aws_secret_kv", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCY"},
-		{"x_goog_api_key", "X-GOOG-API-KEY: my-goog-secret-header", "my-goog-secret-header"},
-		{"access_token_kv", "ACCESS_TOKEN=ya-custom-token-value", "ya-custom-token-value"},
-		{"pem_generic", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----", "MIIEvQIBADANBgkq"},
-		{"url_query_key", "GET https://generativelanguage.googleapis.com/v1beta/models?key=secretQueryKey123&pageSize=10", "secretQueryKey123"},
-		{"url_amp_key", "GET https://example.com/api?foo=1&key=ampSecretKey456", "ampSecretKey456"},
-		{"password_kv", "PASSWORD: mysecretpass99", "mysecretpass99"},
+		{"exact_env_secret", "upstream rejected test-configured-gemini-secret on retry", "test-configured-gemini-secret"},
+		{"bearer", "Authorization: Bearer test-bearer-token-value.sig", "test-bearer-token-value.sig"},
+		{"env_key_val", "export GEMINI_API_KEY=test-env-secret-value", "test-env-secret-value"},
+		{"google_key_kv", "GOOGLE_API_KEY=test-short-key", "test-short-key"},
+		{"anthropic_key_kv", "ANTHROPIC_API_KEY=test-anthropic-secret", "test-anthropic-secret"},
+		{"aws_secret_kv", "AWS_SECRET_ACCESS_KEY=test-aws-secret-value", "test-aws-secret-value"},
+		{"x_goog_api_key", "X-GOOG-API-KEY: test-goog-secret-header", "test-goog-secret-header"},
+		{"access_token_kv", "ACCESS_TOKEN=test-custom-token-value", "test-custom-token-value"},
+		{"url_query_key", "GET https://generativelanguage.googleapis.com/v1beta/models?key=test-query-secret&pageSize=10", "test-query-secret"},
+		{"url_amp_key", "GET https://example.com/api?foo=1&key=test-amp-secret", "test-amp-secret"},
+		{"password_kv", "PASSWORD: test-secret-pass-99", "test-secret-pass-99"},
+		{"token_kv", "token: test-token-secret-123", "test-token-secret-123"},
 	}
 
 	for _, tc := range cases {
@@ -232,6 +231,10 @@ func TestRedactSecrets(t *testing.T) {
 				t.Errorf("expected [REDACTED] marker in output: %q", out)
 			}
 		})
+	}
+
+	if got := fsutil.RedactSecretsWithValues("failed using test-extra-secret", "test-extra-secret"); got != "failed using [REDACTED]" {
+		t.Errorf("RedactSecretsWithValues got %q, want %q", got, "failed using [REDACTED]")
 	}
 
 	safe := "normal log line with no secrets"

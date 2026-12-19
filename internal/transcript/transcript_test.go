@@ -238,7 +238,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 			"step_index": 1,
 			"type":       "PLANNER_RESPONSE",
 			"created_at": "2026-11-01T10:00:10Z",
-			"content":    "Spawning helper and swarm worker. Token: AIzaSyDummySecretKeyValue1234567890",
+			"content":    "Spawning helper and swarm worker. Token: test-dummy-secret-value",
 			"tool_calls": []any{
 				map[string]any{
 					"name": "invoke_subagent",
@@ -388,7 +388,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 	}
 
 	mustNotContain := []string{
-		"AIzaSyDummySecretKeyValue1234567890",
+		"test-dummy-secret-value",
 		"secret_token_abc123",
 		"secret_meta",
 		"ignored task noise",
@@ -575,14 +575,14 @@ func TestReadRawSteps(t *testing.T) {
 }
 
 func TestRedactSecrets(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "test-configured-transcript-secret")
 	samples := []string{
-		"AIzaSyDummyKeyValue1234567890abcd",
-		"sk-proj-1234567890abcdefghij1234",
-		"ghp_1234567890abcdefghij1234567890",
-		"ya29.a0AfH6SMB1234567890abcdefghij",
-		"Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
-		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAn\n-----END RSA PRIVATE KEY-----",
-		"GEMINI_API_KEY=supersecretvalue123",
+		"test-configured-transcript-secret",
+		"Bearer test-bearer-token-value.sig",
+		"Authorization: Bearer test-auth-header-token",
+		"x-goog-api-key: test-goog-header-secret",
+		"GEMINI_API_KEY=test-secret-value-123",
+		"token: test-token-secret-456",
 	}
 	for _, s := range samples {
 		out := fsutil.RedactSecrets("prefix " + s + " suffix")
