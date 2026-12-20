@@ -171,9 +171,122 @@ func TestCLIStatusRecallTraceReviveStatsAndSyncDryRun(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		cancelCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		code := runCLI(cancelCtx, []string{"--okf-dir", okfDir, "--brain-dir", brainDir, "mcp"}, strings.NewReader(""), &stdout, &stderr)
+		code := runCLI(cancelCtx, []string{"--data-dir", t.TempDir(), "--okf-dir", okfDir, "--brain-dir", brainDir, "mcp"}, strings.NewReader(""), &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("mcp cancelled exit = %d, stderr = %s", code, stderr.String())
+		}
+	}
+}
+
+func TestCLIStdioBootstrapAndSetupAuth(t *testing.T) {
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	t.Setenv("PLUGIN_DATA", "")
+
+	// 1. --version prints name and version and exits 0.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--version"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("--version exit = %d, stderr = %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "dreams "+version {
+			t.Fatalf("--version stdout = %q, want %q", got, "dreams "+version)
+		}
+	}
+
+	// 2. Unexpanded ${PLUGIN_DATA} placeholder is rejected with exit code 2.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", "${PLUGIN_DATA}", "setup", "auth", "--path"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("unexpanded --data-dir exit = %d, want 2 (stderr=%s)", code, stderr.String())
+		}
+	}
+	{
+		t.Setenv("PLUGIN_DATA", "${PLUGIN_DATA}")
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"setup", "auth", "--path"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("unexpanded PLUGIN_DATA exit = %d, want 2 (stderr=%s)", code, stderr.String())
+		}
+		t.Setenv("PLUGIN_DATA", "")
+	}
+
+	// 3. Zero-arg invocation starts MCP stdio server and exits 0 cleanly on stdin EOF.
+	{
+		dataDir := t.TempDir()
+		okfDir := t.TempDir()
+		brainDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "--brain-dir", brainDir}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("zero-arg MCP EOF exit = %d, stderr = %s", code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("zero-arg MCP EOF must keep stdout clean, got: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "starting Dreams MCP stdio server") {
+			t.Fatalf("expected structured startup log on stderr, got: %q", stderr.String())
+		}
+	}
+
+	// 4. setup auth --path, --init, --enterprise, --check against --data-dir.
+	dataDir := t.TempDir()
+	wantEnvPath := filepath.Join(dataDir, ".env")
+
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "setup", "auth", "--path"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("setup auth --path exit = %d, stderr = %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != wantEnvPath {
+			t.Fatalf("setup auth --path = %q, want %q", got, wantEnvPath)
+		}
+	}
+
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "setup", "auth", "--init"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("setup auth --init exit = %d, stderr = %s", code, stderr.String())
+		}
+		info, err := os.Stat(wantEnvPath)
+		if err != nil {
+			t.Fatalf("stat initialized .env: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf(".env perm = %04o, want 0600", perm)
+		}
+	}
+
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "setup", "auth", "--check"}, strings.NewReader(""), &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("setup auth --check on unconfigured .env should fail, stdout=%s", stdout.String())
+		}
+	}
+
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "setup", "auth", "--enterprise", "demo-proj", "--location", "us-central1"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("setup auth --enterprise exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "demo-proj") || !strings.Contains(stdout.String(), "us-central1") {
+			t.Fatalf("unexpected --enterprise output: %s", stdout.String())
+		}
+	}
+
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "setup", "auth", "--check"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("setup auth --check after --enterprise exit = %d, stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Configured: true") || !strings.Contains(stdout.String(), "demo-proj") {
+			t.Fatalf("unexpected --check output:\n%s", stdout.String())
 		}
 	}
 }

@@ -21,16 +21,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
+	"github.com/danicat/mcp-app-kit/jobs"
+	"github.com/danicat/mcp-app-kit/mcpui"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
-	"github.com/danicat/dreams/internal/fsutil"
 	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/okf"
 	"github.com/danicat/dreams/internal/setup"
@@ -43,13 +47,11 @@ const (
 	// AppResourceURI is the SEP-1865 UI resource URI for the Dreams MCP App.
 	AppResourceURI = "ui://dreams/app.html"
 	// AppMIMEType is the required MIME type for Antigravity MCP Apps.
-	AppMIMEType = "text/html;profile=mcp-app"
+	AppMIMEType = mcpui.AppResourceMIME
 	// ServerName is the MCP server implementation name.
 	ServerName = "dreams"
 	// ServerVersion is the MCP server implementation version.
-	ServerVersion = "0.2.1"
-	// uiExtensionID is the SEP-1865 MCP App UI client capability identifier.
-	uiExtensionID = "io.modelcontextprotocol/ui"
+	ServerVersion = "0.2.2"
 )
 
 // Config configures the Dreams MCP server.
@@ -57,32 +59,41 @@ type Config struct {
 	OKFDir            string
 	BrainDir          string
 	BinPath           string
+	DataDir           string
+	AuthStore         *auth.Store
+	AuthProvider      auth.Provider
+	BaseContext       context.Context
+	Logger            *slog.Logger
 	Engine            *engine.Engine
 	LLM               llm.Client
 	AppHTML           string
-	InstallSchedule   func(hour, minute int, okfDir, binPath string) (string, error)
+	InstallSchedule   func(hour, minute int, okfDir, binPath, dataDir string) (string, error)
 	UninstallSchedule func(binPath string) (string, error)
-	AuthProbe         func(ctx context.Context, client llm.Client) error
 }
 
-// Server wraps an *mcp.Server with Dreams engine operations and detached run tracking.
+// Server wraps an *mcp.Server with Dreams engine operations, isolated auth, and
+// bounded background job tracking.
 type Server struct {
-	cfg       Config
-	eng       *engine.Engine
-	llmClient llm.Client
-	mcpSrv    *mcp.Server
-	appHTML   string
+	cfg        Config
+	authStore  *auth.Store
+	jobMgr     *jobs.Manager
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	logger     *slog.Logger
+	eng        *engine.Engine
+	llmClient  llm.Client
+	mcpSrv     *mcp.Server
+	appHTML    string
 
-	mu                sync.Mutex
-	activeCancel      context.CancelFunc
-	activeState       *engine.RunState
-	modelsCache       []llm.ModelInfo
-	modelsCachePrefix string
-	modelsCacheAt     time.Time
+	mu                 sync.Mutex
+	modelsCache        []llm.ModelInfo
+	modelsCachePrefix  string
+	modelsCacheAt      time.Time
+	modelsCacheAuthRev uint64
 }
 
 // New constructs and registers the Dreams MCP server (1 model-visible tool,
-// 1 UI resource, and 24 app-only tools).
+// 1 UI resource, and 26 app-only tools).
 func New(cfg Config) (*Server, error) {
 	if cfg.OKFDir == "" {
 		home, _ := os.UserHomeDir()
@@ -92,15 +103,72 @@ func New(cfg Config) (*Server, error) {
 		home, _ := os.UserHomeDir()
 		cfg.BrainDir = filepath.Join(home, ".gemini", "antigravity", "brain")
 	}
+	if cfg.InstallSchedule == nil {
+		cfg.InstallSchedule = func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
+			return setup.InstallScheduleWith(context.Background(), setup.ScheduleOptions{
+				Hour:    hour,
+				Minute:  minute,
+				OKFDir:  okfDir,
+				BinPath: binPath,
+				DataDir: dataDir,
+				UID:     os.Getuid(),
+			})
+		}
+	}
+	if cfg.UninstallSchedule == nil {
+		cfg.UninstallSchedule = setup.UninstallSchedule
+	}
+	baseParent := cfg.BaseContext
+	if baseParent == nil {
+		baseParent = context.Background()
+	}
+	baseCtx, baseCancel := context.WithCancel(baseParent)
+
+	appHTML := cfg.AppHTML
+	if appHTML == "" {
+		appHTML = ui.AppHTML
+	}
+
+	s := &Server{
+		cfg:        cfg,
+		jobMgr:     jobs.NewManager(jobs.Options{MaxConcurrent: 1}),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		logger:     cfg.Logger,
+		appHTML:    appHTML,
+		mcpSrv: mcp.NewServer(&mcp.Implementation{
+			Name:    ServerName,
+			Version: ServerVersion,
+		}, nil),
+	}
+
+	authStore := cfg.AuthStore
+	if authStore == nil {
+		var err error
+		authStore, err = setup.NewAuthStore(cfg.DataDir, cfg.AuthProvider, nil)
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("init auth store: %w", err)
+		}
+	}
+	s.authStore = authStore
+
 	rc, _ := setup.LoadRuntimeConfig(cfg.OKFDir)
 	client := cfg.LLM
 	if client == nil {
+		llmOpts := []llm.Option{llm.WithAuthStore(authStore)}
+		if gp, ok := cfg.AuthProvider.(*gemini.Provider); ok && gp != nil {
+			llmOpts = append(llmOpts, llm.WithProvider(gp))
+		}
 		var err error
-		client, err = llm.NewClient(context.Background())
+		client, err = llm.NewClient(context.Background(), llmOpts...)
 		if err != nil {
+			s.Close()
 			return nil, fmt.Errorf("init llm client: %w", err)
 		}
 	}
+	s.llmClient = client
+
 	eng := cfg.Engine
 	if eng == nil {
 		var err error
@@ -111,77 +179,39 @@ func New(cfg Config) (*Server, error) {
 			LLM:         client,
 		})
 		if err != nil {
+			s.Close()
 			return nil, fmt.Errorf("init dreams engine: %w", err)
 		}
 	}
-	if cfg.InstallSchedule == nil {
-		cfg.InstallSchedule = setup.InstallSchedule
-	}
-	if cfg.UninstallSchedule == nil {
-		cfg.UninstallSchedule = setup.UninstallSchedule
-	}
-	appHTML := cfg.AppHTML
-	if appHTML == "" {
-		appHTML = ui.AppHTML
-	}
-	s := &Server{
-		cfg:       cfg,
-		eng:       eng,
-		llmClient: client,
-		appHTML:   appHTML,
-		mcpSrv: mcp.NewServer(&mcp.Implementation{
-			Name:    ServerName,
-			Version: ServerVersion,
-		}, nil),
-	}
+	s.eng = eng
 
-	s.registerResources()
-	s.registerTools()
+	if err := s.registerResources(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.registerTools(); err != nil {
+		s.Close()
+		return nil, err
+	}
 
 	return s, nil
 }
 
-func hasUICapability(m map[string]any) bool {
-	if m == nil {
-		return false
+// Close cancels the server's background job context and waits for all active
+// background jobs to finish cleanly.
+func (s *Server) Close() {
+	if s.baseCancel != nil {
+		s.baseCancel()
 	}
-	v, ok := m[uiExtensionID]
-	if !ok {
-		return false
+	if s.jobMgr != nil {
+		s.jobMgr.Close()
 	}
-	if b, isBool := v.(bool); isBool {
-		return b
-	}
-	return v != nil
-}
-
-// requireUICapability enforces that app-only tools are only invoked by an MCP
-// client that advertised the io.modelcontextprotocol/ui capability during initialize.
-func requireUICapability(req *mcp.CallToolRequest) error {
-	if req == nil || req.Session == nil {
-		return errors.New("app-only tool requires an initialized MCP App UI session (io.modelcontextprotocol/ui)")
-	}
-	initParams := req.Session.InitializeParams()
-	if initParams == nil || initParams.Capabilities == nil {
-		return errors.New("app-only tool requires client capability io.modelcontextprotocol/ui")
-	}
-	caps := initParams.Capabilities
-	if hasUICapability(caps.Extensions) || hasUICapability(caps.Experimental) {
-		return nil
-	}
-	return errors.New("app-only tool requires client capability io.modelcontextprotocol/ui")
 }
 
 func (s *Server) engine() *engine.Engine {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.eng
-}
-
-func (s *Server) llm() llm.Client {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.llmClient
 }
 
 // MCPServer returns the underlying *mcp.Server for custom transports or testing.
@@ -194,35 +224,16 @@ func (s *Server) RunStdio(ctx context.Context) error {
 	return s.mcpSrv.Run(ctx, &mcp.StdioTransport{})
 }
 
-func (s *Server) registerResources() {
-	s.mcpSrv.AddResource(&mcp.Resource{
-		URI:         AppResourceURI,
-		Name:        "Dreams App",
-		Title:       "Dreams",
-		Description: "Two-tab Dreams Routine and Memory & Triage MCP App.",
-		MIMEType:    AppMIMEType,
-		Meta: mcp.Meta{
-			"ui": map[string]any{
-				"prefersBorder": false,
-			},
-		},
-	}, s.handleAppResource)
-}
-
-func (s *Server) handleAppResource(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	html, err := s.resolveAppHTML()
-	if err != nil {
-		return nil, err
-	}
-	return &mcp.ReadResourceResult{
-		Contents: []*mcp.ResourceContents{
-			{
-				URI:      req.Params.URI,
-				MIMEType: AppMIMEType,
-				Text:     html,
-			},
-		},
-	}, nil
+func (s *Server) registerResources() error {
+	return mcpui.AddUIResourceFunc(s.mcpSrv, AppResourceURI, "Dreams App", func(_ context.Context) ([]byte, error) {
+		html, err := s.resolveAppHTML()
+		if err != nil {
+			return nil, err
+		}
+		return []byte(html), nil
+	}, mcpui.ResourceMetaOptions{
+		PrefersBorder: mcpui.Bool(false),
+	})
 }
 
 func (s *Server) resolveAppHTML() (string, error) {
@@ -292,16 +303,22 @@ type RunStepInput struct {
 
 // RunStepOutput acknowledges an asynchronously started run.
 type RunStepOutput struct {
-	RunID  string `json:"run_id"`
-	Step   string `json:"step"`
-	Status string `json:"status"`
+	RunID     string         `json:"run_id"`
+	Step      string         `json:"step"`
+	Status    string         `json:"status"`
+	Message   string         `json:"message,omitempty"`
+	StartedAt string         `json:"started_at,omitempty"`
+	Job       *jobs.Snapshot `json:"job,omitempty"`
 }
 
-// CancelRunOutput reports whether an active run was cancelled.
-type CancelRunOutput struct {
-	Cancelled bool   `json:"cancelled"`
-	RunID     string `json:"run_id,omitempty"`
-	Status    string `json:"status"`
+// ListJobsOutput returns log-free summaries of all tracked background jobs.
+type ListJobsOutput struct {
+	Jobs []jobs.Snapshot `json:"jobs"`
+}
+
+// JobIDInput identifies a specific background job.
+type JobIDInput struct {
+	ID string `json:"id" jsonschema:"Background job ID"`
 }
 
 // ListMemoryInput filters cards for the Memory & Triage tab.
@@ -513,12 +530,12 @@ type DiscardSkillDraftOutput struct {
 	Discarded bool   `json:"discarded"`
 }
 
-// SettingsOutput mirrors setup.CheckResult alongside .env status and runtime config.
-type SettingsOutput struct {
+// AppConfigOutput returns non-secret runtime diagnostics, schedule state, and
+// app preferences from <okfDir>/config.json.
+type AppConfigOutput struct {
 	OK                 bool                `json:"ok"`
 	GoVersion          string              `json:"go_version"`
 	BinPath            string              `json:"bin_path"`
-	Auth               llm.AuthStatus      `json:"auth"`
 	BrainDir           string              `json:"brain_dir"`
 	BrainDirExists     bool                `json:"brain_dir_exists"`
 	RootSessionCount   int                 `json:"root_session_count"`
@@ -530,204 +547,168 @@ type SettingsOutput struct {
 	ScheduleStatus     string              `json:"schedule_status"`
 	SchedulePath       string              `json:"schedule_path,omitempty"`
 	ScheduleBackend    string              `json:"schedule_backend"`
-	EnvPath            string              `json:"env_path,omitempty"`
-	EnvExists          bool                `json:"env_exists"`
 	Config             setup.RuntimeConfig `json:"config"`
 }
 
-// ConfigureEnterpriseAuthInput writes Gemini Enterprise / Vertex AI ADC settings
-// into ${PLUGIN_DATA}/.env and reloads live auth in-process.
-type ConfigureEnterpriseAuthInput struct {
-	Project  string `json:"project" jsonschema:"Google Cloud Project ID"`
-	Location string `json:"location,omitempty" jsonschema:"Google Cloud Location (default global)"`
-}
-
-// RefreshAuthInput reloads ${PLUGIN_DATA}/.env and verifies live credentials.
-type RefreshAuthInput struct {
-	ExpectedBackend string `json:"expected_backend,omitempty" jsonschema:"Optional expected auth backend (gemini_api or gemini_enterprise)"`
-}
-
-func appOnlyMeta() mcp.Meta {
-	return mcp.Meta{
-		"ui": map[string]any{
-			"visibility": []string{"app"},
-		},
-	}
-}
-
-func addAppTool[In, Out any](s *Server, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) {
-	tool.Meta = appOnlyMeta()
-	mcp.AddTool(s.mcpSrv, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
-		if err := requireUICapability(req); err != nil {
-			var zero Out
-			return nil, zero, err
-		}
-		return handler(ctx, req, in)
-	})
-}
-
-func (s *Server) registerTools() {
+func (s *Server) registerTools() error {
 	// 1. Model-visible tool: open_dreams
+	openMeta, err := mcpui.ToolMeta(mcpui.ToolMetaOptions{
+		ResourceURI: AppResourceURI,
+		Entrypoints: []mcpui.Entrypoint{{Type: "global", Title: "Dreams"}},
+	})
+	if err != nil {
+		return fmt.Errorf("build open_dreams metadata: %w", err)
+	}
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "open_dreams",
 		Title:       "Dreams",
 		Description: "Open the Dreams Routine and Memory & Triage app.",
-		Meta: mcp.Meta{
-			"ui": map[string]any{
-				"resourceUri": AppResourceURI,
-			},
-			"com.google.antigravity/ui": map[string]any{
-				"entrypoints": []map[string]any{
-					{"type": "global", "title": "Dreams"},
-				},
-			},
-		},
+		Meta:        openMeta,
 	}, s.handleOpenDreams)
 
-	// 2. App-only tools (hidden from model via visibility: ["app"])
-	addAppTool(s, &mcp.Tool{
+	// 2. Layer 1 Auth tools via mcp-app-kit/auth (app_get_settings, app_configure_enterprise_auth, app_refresh_auth)
+	auth.RegisterAuthTools(s.mcpSrv, s.authStore)
+
+	// 3. App-only tools (hidden from model via visibility: ["app"])
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_get_app_config",
+		Title:       "Get Dreams App Config",
+		Description: "Return non-secret runtime diagnostics, schedule status, and app preferences from config.json.",
+	}, s.handleGetAppConfig)
+
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_get_routine",
 		Title:       "Get Dreams Routine",
 		Description: "Load pipeline.json routine configuration and current run state.",
 	}, s.handleGetRoutine)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_save_routine",
 		Title:       "Save Dreams Routine",
 		Description: "Validate and save pipeline.json routine configuration atomically.",
 	}, s.handleSaveRoutine)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_run_step",
 		Title:       "Run Dreams Step",
 		Description: "Launch a Dreams pipeline step (or all) asynchronously.",
 	}, s.handleRunStep)
 
-	addAppTool(s, &mcp.Tool{
-		Name:        "app_get_run_status",
-		Title:       "Get Run Status",
-		Description: "Read live in-memory and persisted .run_state.json status.",
-	}, s.handleGetRunStatus)
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_list_jobs",
+		Title:       "List Background Jobs",
+		Description: "Return log-free summaries of all tracked background jobs ordered newest first.",
+	}, s.handleListJobs)
 
-	addAppTool(s, &mcp.Tool{
-		Name:        "app_cancel_run",
-		Title:       "Cancel Active Run",
-		Description: "Cancel the currently executing Dreams pipeline run.",
-	}, s.handleCancelRun)
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_job_status",
+		Title:       "Background Job Status",
+		Description: "Return live state and full bounded logs for a specific background job.",
+	}, s.handleJobStatus)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_cancel_job",
+		Title:       "Cancel Background Job",
+		Description: "Cancel a running background job by ID.",
+	}, s.handleCancelJob)
+
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_list_memory",
 		Title:       "List Memory Cards",
 		Description: "List OKF memory cards across atlas, insights, graveyard, and episodes.",
 	}, s.handleListMemory)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_read_card",
 		Title:       "Read Memory Card",
 		Description: "Read a single OKF Markdown card by bundle-relative path.",
 	}, s.handleReadCard)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_revive_card",
 		Title:       "Revive Graveyard Card",
 		Description: "Revive a retired card from graveyard/ back to its original layer (default insights/).",
 	}, s.handleReviveCard)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_get_stats",
 		Title:       "Get Telemetry Stats",
 		Description: "Return Dreams telemetry summary and pull-rate report.",
 	}, s.handleGetStats)
 
-	addAppTool(s, &mcp.Tool{
-		Name:        "app_get_settings",
-		Title:       "Get Dreams Settings",
-		Description: "Return read-only runtime, auth, path, and schedule diagnostics.",
-	}, s.handleGetSettings)
-
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_set_schedule",
 		Title:       "Set Dreams Nightly Schedule",
 		Description: "Install or remove the nightly OS schedule (launchd on macOS, crontab on Linux).",
 	}, s.handleSetSchedule)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_save_settings",
 		Title:       "Save Dreams Settings",
 		Description: "Save non-secret model and app preferences to config.json (0600) and hot-reload the live engine.",
 	}, s.handleSaveSettings)
 
-	addAppTool(s, &mcp.Tool{
-		Name:        "app_configure_enterprise_auth",
-		Title:       "Configure Gemini Enterprise Auth",
-		Description: "Write Gemini Enterprise / Vertex AI ADC configuration (project and location) to PLUGIN_DATA/.env and reload live auth.",
-	}, s.handleConfigureEnterpriseAuth)
-
-	addAppTool(s, &mcp.Tool{
-		Name:        "app_refresh_auth",
-		Title:       "Refresh AI Auth from .env",
-		Description: "Re-read PLUGIN_DATA/.env from disk and hot-reload the live LLM client and auth status.",
-	}, s.handleRefreshAuth)
-
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_preview_skill",
 		Title:       "Preview Agent Skill",
 		Description: "Synthesize or revise a portable SKILL.md preview from a promotion-ready schema card and persist it.",
 	}, s.handlePreviewSkill)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_list_skill_drafts",
 		Title:       "List Skill Drafts",
 		Description: "List persisted Agent Skill drafts, promotion-ready schema candidates, and the active skill preview prompt.",
 	}, s.handleListSkillDrafts)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_discard_skill_draft",
 		Title:       "Discard Skill Draft",
 		Description: "Delete a persisted Agent Skill draft from skill_drafts/.",
 	}, s.handleDiscardSkillDraft)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_delete_card",
 		Title:       "Delete Memory Card",
 		Description: "Move an active memory card to graveyard/ or permanently delete a card in graveyard/.",
 	}, s.handleDeleteCard)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_delete_all",
 		Title:       "Delete All Cards in Layer",
 		Description: "Move all cards in an active layer (or all) to graveyard/, or permanently empty graveyard/.",
 	}, s.handleDeleteAll)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_list_models",
 		Title:       "List Available Gemini Models",
 		Description: "Query the live Gemini Models API for available models matching a family prefix (cached 10 minutes).",
 	}, s.handleListModels)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_dig_deeper",
 		Title:       "Dig Deeper on Card",
 		Description: "Run a web-grounded deep-dive investigation anchored on any memory card and write a cited insight.",
 	}, s.handleDigDeeper)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_combine_cards",
 		Title:       "Combine Insight Cards",
 		Description: "Synthesize two or more insight cards into one unified insight card and move absorbed originals to graveyard/.",
 	}, s.handleCombineCards)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_mark_skill_promoted",
 		Title:       "Mark Skill Draft Promoted",
 		Description: "Record a skill draft as created/promoted so Dreams tracks skills graduated from insights.",
 	}, s.handleMarkSkillPromoted)
 
-	addAppTool(s, &mcp.Tool{
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_get_memory_graph",
 		Title:       "Get Memory Graph",
 		Description: "Return structured Memory Graph data (projects, episodes, insights, skills, graveyard) for Garden and Cosmos views.",
 	}, s.handleGetMemoryGraph)
+
+	return nil
 }
 
 func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in OpenDreamsInput) (*mcp.CallToolResult, OpenDreamsOutput, error) {
@@ -751,9 +732,7 @@ func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in 
 	} else if out.Territory != "" {
 		msg = fmt.Sprintf("Opened Dreams filtered to territory %s.", out.Territory)
 	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: msg}},
-	}, out, nil
+	return mcpui.StructuredResult(msg, out)
 }
 
 func (s *Server) handleGetRoutine(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, GetRoutineOutput, error) {
@@ -797,40 +776,10 @@ func (s *Server) handleSaveRoutine(_ context.Context, _ *mcp.CallToolRequest, in
 
 func (s *Server) startAsyncRun(
 	req *mcp.CallToolRequest,
-	idPrefix, stepID, startMsg string,
+	stepID, startMsg string,
 	beforeStart func(),
 	fn func(ctx context.Context, runID string, onProgress engine.ProgressFunc) (string, error),
 ) (RunStepOutput, error) {
-	s.mu.Lock()
-	if s.activeCancel != nil {
-		runningID := ""
-		if s.activeState != nil {
-			runningID = s.activeState.RunID
-		}
-		s.mu.Unlock()
-		return RunStepOutput{}, fmt.Errorf("a run is already in progress (%s)", runningID)
-	}
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	runID := fmt.Sprintf("%s-%d", idPrefix, time.Now().UTC().UnixMilli())
-	nowISO := time.Now().UTC().Format(time.RFC3339)
-	initial := engine.RunState{
-		RunID:     runID,
-		Step:      stepID,
-		Status:    "running",
-		Message:   startMsg,
-		StartedAt: nowISO,
-		Logs:      engine.AppendRunLog(nil, startMsg),
-	}
-	s.activeCancel = cancel
-	s.activeState = &initial
-	s.mu.Unlock()
-
-	if beforeStart != nil {
-		beforeStart()
-	}
-	_ = engine.SaveRunState(s.cfg.OKFDir, initial)
-
 	var progressToken any
 	var session *mcp.ServerSession
 	if req != nil {
@@ -840,87 +789,133 @@ func (s *Server) startAsyncRun(
 		session = req.Session
 	}
 
-	onProgress := func(ev engine.ProgressEvent) {
-		safeMsg := fsutil.RedactSecrets(ev.Message)
-		safeErr := fsutil.RedactSecrets(ev.Error)
-
-		s.mu.Lock()
-		if s.activeState != nil && s.activeState.RunID == runID {
-			st := *s.activeState
-			if ev.Step != "" {
-				st.Step = ev.Step
+	snap, err := s.jobMgr.Start(s.baseCtx, stepID, func(jobCtx context.Context, rep *jobs.Reporter) (any, error) {
+		runID := rep.ID()
+		persistState := func(override func(*jobs.Snapshot)) {
+			cur, ok := s.jobMgr.Status(runID)
+			if !ok {
+				return
 			}
-			if ev.Status != "" {
-				st.Status = ev.Status
+			if override != nil {
+				override(&cur)
 			}
-			st.Current = ev.Current
-			st.Total = ev.Total
-			st.Message = safeMsg
-			if safeMsg != "" {
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] %s", st.Step, safeMsg))
-			} else if safeErr != "" {
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("[%s] ERROR: %s", st.Step, safeErr))
-			}
-			s.activeState = &st
-			_ = engine.SaveRunState(s.cfg.OKFDir, st)
+			_ = engine.SaveRunState(s.cfg.OKFDir, snapshotToRunState(cur))
 		}
-		s.mu.Unlock()
 
-		if progressToken != nil && session != nil {
-			notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
-				ProgressToken: progressToken,
-				Progress:      float64(ev.Current),
-				Total:         float64(ev.Total),
-				Message:       safeMsg,
+		rep.SetStage(stepID)
+		rep.SetMeta("current", 0)
+		rep.SetMeta("total", 0)
+		rep.SetMeta("message", startMsg)
+		rep.Log(startMsg)
+		if beforeStart != nil {
+			beforeStart()
+		}
+		persistState(nil)
+
+		onProgress := func(ev engine.ProgressEvent) {
+			step := ev.Step
+			if step == "" {
+				step = stepID
+			}
+			rep.SetStage(step)
+			rep.SetMeta("current", ev.Current)
+			rep.SetMeta("total", ev.Total)
+			rep.SetMeta("message", ev.Message)
+			if ev.Total > 0 {
+				rep.SetProgress(float64(ev.Current) / float64(ev.Total))
+			}
+			if ev.Message != "" {
+				rep.Logf("[%s] %s", step, ev.Message)
+			} else if ev.Error != "" {
+				rep.Logf("[%s] ERROR: %s", step, ev.Error)
+			}
+			persistState(nil)
+
+			if progressToken != nil && session != nil {
+				notifyCtx, notifyCancel := context.WithTimeout(s.baseCtx, 2*time.Second)
+				_ = session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
+					ProgressToken: progressToken,
+					Progress:      float64(ev.Current),
+					Total:         float64(ev.Total),
+					Message:       ev.Message,
+				})
+				notifyCancel()
+			}
+		}
+
+		resultPath, runErr := fn(jobCtx, runID, onProgress)
+
+		finishedAt := time.Now().UTC()
+		switch {
+		case errors.Is(runErr, context.Canceled) || errors.Is(jobCtx.Err(), context.Canceled):
+			rep.Log("Run cancelled by user")
+			persistState(func(sp *jobs.Snapshot) {
+				sp.State = jobs.StateCancelled
+				sp.Error = "cancelled by user"
+				sp.FinishedAt = &finishedAt
 			})
-			notifyCancel()
+			if runErr == nil {
+				return nil, context.Canceled
+			}
+			return nil, runErr
+		case runErr != nil:
+			rep.Logf("Run failed: %s", runErr.Error())
+			persistState(func(sp *jobs.Snapshot) {
+				sp.State = jobs.StateFailed
+				sp.Error = runErr.Error()
+				sp.FinishedAt = &finishedAt
+			})
+			return nil, runErr
+		default:
+			if resultPath != "" {
+				msg := fmt.Sprintf("Created %s", resultPath)
+				res := map[string]any{"result_path": resultPath}
+				rep.SetMeta("result_path", resultPath)
+				rep.SetMeta("message", msg)
+				rep.SetProgress(1)
+				rep.Log(msg)
+				persistState(func(sp *jobs.Snapshot) {
+					sp.State = jobs.StateSucceeded
+					sp.Error = ""
+					sp.FinishedAt = &finishedAt
+					sp.Result = res
+				})
+				return res, nil
+			}
+			res := map[string]any{"step": stepID}
+			rep.SetProgress(1)
+			rep.Logf("Completed %s", stepID)
+			persistState(func(sp *jobs.Snapshot) {
+				sp.State = jobs.StateSucceeded
+				sp.Error = ""
+				sp.FinishedAt = &finishedAt
+				sp.Result = res
+			})
+			return res, nil
+		}
+	})
+	if err != nil {
+		return RunStepOutput{}, err
+	}
+
+	if snap.Stage == "" {
+		snap.Stage = stepID
+	}
+	if snap.Meta == nil {
+		snap.Meta = map[string]any{
+			"current": 0,
+			"total":   0,
+			"message": startMsg,
 		}
 	}
 
-	go func() {
-		defer cancel()
-		resultPath, runErr := fn(runCtx, runID, onProgress)
-
-		finishedAt := time.Now().UTC().Format(time.RFC3339)
-		s.mu.Lock()
-		st := initial
-		if s.activeState != nil && s.activeState.RunID == runID {
-			st = *s.activeState
-		}
-		st.FinishedAt = finishedAt
-		switch {
-		case errors.Is(runErr, context.Canceled):
-			st.Status = "cancelled"
-			st.Error = "cancelled by user"
-			st.Logs = engine.AppendRunLog(st.Logs, "Run cancelled by user")
-		case runErr != nil:
-			safeErr := fsutil.RedactSecrets(runErr.Error())
-			st.Status = "failed"
-			st.Error = safeErr
-			st.Logs = engine.AppendRunLog(st.Logs, "Run failed: "+safeErr)
-		default:
-			st.Status = "completed"
-			st.Error = ""
-			if resultPath != "" {
-				st.ResultPath = resultPath
-				st.Message = fmt.Sprintf("Created %s", resultPath)
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Created %s", resultPath))
-			} else {
-				st.Logs = engine.AppendRunLog(st.Logs, fmt.Sprintf("Completed %s", stepID))
-			}
-		}
-		s.activeState = &st
-		s.activeCancel = nil
-		s.mu.Unlock()
-
-		_ = engine.SaveRunState(s.cfg.OKFDir, st)
-	}()
-
 	return RunStepOutput{
-		RunID:  runID,
-		Step:   stepID,
-		Status: "running",
+		RunID:     snap.ID,
+		Step:      stepID,
+		Status:    "running",
+		Message:   startMsg,
+		StartedAt: snap.StartedAt.UTC().Format(time.RFC3339),
+		Job:       &snap,
 	}, nil
 }
 
@@ -946,7 +941,7 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 		}
 	}
 
-	out, err := s.startAsyncRun(req, "run", stepID, fmt.Sprintf("Starting %s", stepID), beforeStart, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
+	out, err := s.startAsyncRun(req, stepID, fmt.Sprintf("Starting %s", stepID), beforeStart, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
 		eng := s.engine()
 		rc, _ := setup.LoadRuntimeConfig(s.cfg.OKFDir)
 		switch stepID {
@@ -983,19 +978,12 @@ func (s *Server) handleRunStep(_ context.Context, req *mcp.CallToolRequest, in R
 	return nil, out, nil
 }
 
-func (s *Server) handleGetRunStatus(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, engine.RunState, error) {
-	return nil, s.currentRunState(), nil
-}
-
 func (s *Server) currentRunState() engine.RunState {
-	s.mu.Lock()
-	if s.activeState != nil {
-		st := *s.activeState
-		s.mu.Unlock()
-		return st
+	if list := s.jobMgr.List(); len(list) > 0 {
+		if snap, ok := s.jobMgr.Status(list[0].ID); ok {
+			return snapshotToRunState(snap)
+		}
 	}
-	s.mu.Unlock()
-
 	st, err := engine.LoadRunState(s.cfg.OKFDir)
 	if err != nil {
 		return engine.RunState{Status: "idle"}
@@ -1006,28 +994,110 @@ func (s *Server) currentRunState() engine.RunState {
 	return st
 }
 
-func (s *Server) handleCancelRun(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, CancelRunOutput, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeCancel == nil {
-		return nil, CancelRunOutput{
-			Cancelled: false,
-			Status:    "idle",
-		}, nil
+func snapshotToRunState(snap jobs.Snapshot) engine.RunState {
+	status := "idle"
+	switch snap.State {
+	case jobs.StateRunning:
+		status = "running"
+	case jobs.StateSucceeded:
+		status = "completed"
+	case jobs.StateFailed:
+		status = "failed"
+	case jobs.StateCancelled:
+		status = "cancelled"
 	}
-	s.activeCancel()
-	runID := ""
-	if s.activeState != nil {
-		runID = s.activeState.RunID
-		st := *s.activeState
-		st.Status = "cancelling"
-		s.activeState = &st
+
+	step := snap.Stage
+	if step == "" {
+		step = snap.Kind
 	}
-	return nil, CancelRunOutput{
-		Cancelled: true,
-		RunID:     runID,
-		Status:    "cancelling",
-	}, nil
+
+	st := engine.RunState{
+		RunID:     snap.ID,
+		Step:      step,
+		Status:    status,
+		StartedAt: snap.StartedAt.UTC().Format(time.RFC3339),
+		Error:     snap.Error,
+	}
+	if snap.FinishedAt != nil {
+		st.FinishedAt = snap.FinishedAt.UTC().Format(time.RFC3339)
+	}
+	if snap.Meta != nil {
+		if cur, ok := metaInt(snap.Meta["current"]); ok {
+			st.Current = cur
+		}
+		if tot, ok := metaInt(snap.Meta["total"]); ok {
+			st.Total = tot
+		}
+		if msg, ok := snap.Meta["message"].(string); ok {
+			st.Message = msg
+		}
+		if rp, ok := snap.Meta["result_path"].(string); ok {
+			st.ResultPath = rp
+		}
+	}
+	if st.ResultPath == "" {
+		if resMap, ok := snap.Result.(map[string]any); ok {
+			if rp, ok := resMap["result_path"].(string); ok {
+				st.ResultPath = rp
+			}
+		}
+	}
+	if len(snap.Logs) > 0 {
+		logs := make([]string, len(snap.Logs))
+		for i, entry := range snap.Logs {
+			logs[i] = fmt.Sprintf("[%s] %s", entry.Timestamp.Format("15:04:05"), entry.Message)
+		}
+		st.Logs = logs
+	}
+	return st
+}
+
+func metaInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func (s *Server) handleListJobs(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, ListJobsOutput, error) {
+	allJobs := s.jobMgr.List()
+	if allJobs == nil {
+		allJobs = []jobs.Snapshot{}
+	}
+	return mcpui.StructuredResult(fmt.Sprintf("Tracked jobs: %d.", len(allJobs)), ListJobsOutput{
+		Jobs: allJobs,
+	})
+}
+
+func (s *Server) handleJobStatus(_ context.Context, _ *mcp.CallToolRequest, in JobIDInput) (*mcp.CallToolResult, jobs.Snapshot, error) {
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		return mcpui.ErrorResult("job id is required"), jobs.Snapshot{}, nil
+	}
+	snap, ok := s.jobMgr.Status(id)
+	if !ok {
+		return mcpui.ErrorResult("job %q not found", id), jobs.Snapshot{}, nil
+	}
+	return mcpui.StructuredResult(fmt.Sprintf("Job %s is %s (%d log lines).", snap.ID, snap.State, len(snap.Logs)), snap)
+}
+
+func (s *Server) handleCancelJob(_ context.Context, _ *mcp.CallToolRequest, in JobIDInput) (*mcp.CallToolResult, jobs.Snapshot, error) {
+	id := strings.TrimSpace(in.ID)
+	if id == "" {
+		return mcpui.ErrorResult("job id is required"), jobs.Snapshot{}, nil
+	}
+	snap, err := s.jobMgr.Cancel(id)
+	if err != nil {
+		return mcpui.ErrorResult("cancel job %q: %v", id, err), jobs.Snapshot{}, nil
+	}
+	return mcpui.StructuredResult(fmt.Sprintf("Cancellation requested for job %s (current state: %s).", snap.ID, snap.State), snap)
 }
 
 func (s *Server) handleListMemory(_ context.Context, _ *mcp.CallToolRequest, in ListMemoryInput) (*mcp.CallToolResult, ListMemoryOutput, error) {
@@ -1137,18 +1207,19 @@ func (s *Server) handleGetStats(_ context.Context, _ *mcp.CallToolRequest, in Ge
 	}, nil
 }
 
-func (s *Server) buildSettingsOutput(ctx context.Context) SettingsOutput {
+func (s *Server) buildAppConfigOutput(ctx context.Context) AppConfigOutput {
 	res := setup.Check(ctx, setup.Config{
-		OKFDir:   s.cfg.OKFDir,
-		BrainDir: s.cfg.BrainDir,
-		BinPath:  s.cfg.BinPath,
+		OKFDir:    s.cfg.OKFDir,
+		BrainDir:  s.cfg.BrainDir,
+		BinPath:   s.cfg.BinPath,
+		DataDir:   s.cfg.DataDir,
+		AuthStore: s.authStore,
 	})
 	rc, _ := setup.LoadRuntimeConfig(s.cfg.OKFDir)
-	return SettingsOutput{
+	return AppConfigOutput{
 		OK:                 res.OK,
 		GoVersion:          res.GoVersion,
 		BinPath:            res.BinPath,
-		Auth:               res.Auth,
 		BrainDir:           res.BrainDir,
 		BrainDirExists:     res.BrainDirExists,
 		RootSessionCount:   res.RootSessionCount,
@@ -1160,119 +1231,18 @@ func (s *Server) buildSettingsOutput(ctx context.Context) SettingsOutput {
 		ScheduleStatus:     res.ScheduleStatus,
 		SchedulePath:       res.SchedulePath,
 		ScheduleBackend:    res.ScheduleBackend,
-		EnvPath:            setup.DotEnvPath(),
-		EnvExists:          setup.DotEnvExists(),
 		Config:             rc,
 	}
 }
 
-func (s *Server) reloadEngineFromEnv(ctx context.Context) error {
-	if _, _, err := setup.ReloadDotEnv(); err != nil {
-		return fmt.Errorf("reload .env: %w", err)
-	}
+func (s *Server) handleGetAppConfig(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, AppConfigOutput, error) {
+	return nil, s.buildAppConfigOutput(ctx), nil
+}
+
+func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest, in SaveSettingsInput) (*mcp.CallToolResult, AppConfigOutput, error) {
 	rc, err := setup.LoadRuntimeConfig(s.cfg.OKFDir)
 	if err != nil {
-		return fmt.Errorf("load runtime config: %w", err)
-	}
-	client, err := llm.NewClient(ctx)
-	if err != nil {
-		return fmt.Errorf("reload llm client: %w", err)
-	}
-	newEng, err := engine.New(engine.Config{
-		OKFDir:      s.cfg.OKFDir,
-		BrainDir:    s.cfg.BrainDir,
-		ProjectsDir: rc.ProjectsDir,
-		LLM:         client,
-	})
-	if err != nil {
-		return fmt.Errorf("reload dreams engine: %w", err)
-	}
-	s.mu.Lock()
-	s.eng = newEng
-	s.llmClient = client
-	s.modelsCache = nil
-	s.modelsCacheAt = time.Time{}
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *Server) probeAuth(ctx context.Context) error {
-	client := s.llm()
-	if s.cfg.AuthProbe != nil {
-		if err := s.cfg.AuthProbe(ctx, client); err != nil {
-			return errors.New(fsutil.RedactSecrets(err.Error()))
-		}
-		return nil
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	_, err := client.ListModels(probeCtx, "gemini-")
-	if err != nil {
-		return errors.New(fsutil.RedactSecrets(err.Error()))
-	}
-	return nil
-}
-
-func (s *Server) handleConfigureEnterpriseAuth(ctx context.Context, _ *mcp.CallToolRequest, in ConfigureEnterpriseAuthInput) (*mcp.CallToolResult, SettingsOutput, error) {
-	project := strings.TrimSpace(in.Project)
-	location := strings.TrimSpace(in.Location)
-	if project == "" {
-		return nil, SettingsOutput{}, errors.New("Google Cloud Project ID is required")
-	}
-	if location == "" {
-		location = "global"
-	}
-	if _, err := setup.WriteEnterpriseDotEnv(project, location); err != nil {
-		return nil, SettingsOutput{}, err
-	}
-	if err := s.reloadEngineFromEnv(ctx); err != nil {
-		return nil, SettingsOutput{}, err
-	}
-	return nil, s.buildSettingsOutput(ctx), nil
-}
-
-func (s *Server) handleRefreshAuth(ctx context.Context, _ *mcp.CallToolRequest, in RefreshAuthInput) (*mcp.CallToolResult, SettingsOutput, error) {
-	envPath := setup.DotEnvPath()
-	if !setup.DotEnvExists() {
-		return nil, SettingsOutput{}, fmt.Errorf("Config file not found at %s. Create it with your credentials and click Refresh.", envPath)
-	}
-	if err := s.reloadEngineFromEnv(ctx); err != nil {
-		return nil, SettingsOutput{}, err
-	}
-	out := s.buildSettingsOutput(ctx)
-	expected := strings.TrimSpace(in.ExpectedBackend)
-	if expected != "" && out.Auth.Backend != expected {
-		if expected == "gemini_api" {
-			return nil, SettingsOutput{}, fmt.Errorf(
-				"%s is not configured for API key auth (currently: %s). Set GOOGLE_GENAI_USE_ENTERPRISE=false and GEMINI_API_KEY=<your-key> in %s, then click Refresh.",
-				envPath, out.Auth.Backend, envPath,
-			)
-		}
-		return nil, SettingsOutput{}, fmt.Errorf(
-			"%s is configured for %s instead of %s.",
-			envPath, out.Auth.Backend, expected,
-		)
-	}
-	if !out.Auth.Configured {
-		return nil, SettingsOutput{}, errors.New(out.Auth.Detail)
-	}
-	if err := s.probeAuth(ctx); err != nil {
-		if expected == "gemini_api" || out.Auth.Backend == "gemini_api" {
-			return nil, SettingsOutput{}, fmt.Errorf("API key validation failed: %w", err)
-		}
-		return nil, SettingsOutput{}, fmt.Errorf("Credential validation failed: %w", err)
-	}
-	return nil, out, nil
-}
-
-func (s *Server) handleGetSettings(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, SettingsOutput, error) {
-	return nil, s.buildSettingsOutput(ctx), nil
-}
-
-func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest, in SaveSettingsInput) (*mcp.CallToolResult, SettingsOutput, error) {
-	rc, err := setup.LoadRuntimeConfig(s.cfg.OKFDir)
-	if err != nil {
-		return nil, SettingsOutput{}, err
+		return nil, AppConfigOutput{}, err
 	}
 	if in.DefaultModel != nil {
 		rc.DefaultModel = *in.DefaultModel
@@ -1298,7 +1268,7 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 
 	saved, err := setup.SaveRuntimeConfig(s.cfg.OKFDir, rc)
 	if err != nil {
-		return nil, SettingsOutput{}, err
+		return nil, AppConfigOutput{}, err
 	}
 
 	// Rebuild only the Engine with the existing LLM client so updated
@@ -1307,16 +1277,16 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		OKFDir:      s.cfg.OKFDir,
 		BrainDir:    s.cfg.BrainDir,
 		ProjectsDir: saved.ProjectsDir,
-		LLM:         s.llm(),
+		LLM:         s.llmClient,
 	})
 	if err != nil {
-		return nil, SettingsOutput{}, fmt.Errorf("reload dreams engine: %w", err)
+		return nil, AppConfigOutput{}, fmt.Errorf("reload dreams engine: %w", err)
 	}
 	s.mu.Lock()
 	s.eng = newEng
 	s.mu.Unlock()
 
-	return nil, s.buildSettingsOutput(ctx), nil
+	return nil, s.buildAppConfigOutput(ctx), nil
 }
 
 func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest, in PreviewSkillInput) (*mcp.CallToolResult, PreviewSkillOutput, error) {
@@ -1363,7 +1333,7 @@ func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest,
 			in.PreviousDraft, in.Feedback)
 	}
 
-	resp, err := s.llm().GenerateJSON(ctx, llm.JSONRequest{
+	resp, err := s.llmClient.GenerateJSON(ctx, llm.JSONRequest{
 		Model:             model,
 		SystemInstruction: sysPrompt,
 		Prompt:            userPrompt.String(),
@@ -1513,8 +1483,10 @@ func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, i
 		prefix = "gemini-4"
 	}
 
+	snap, _ := s.authStore.Reload()
+	authRev := snap.Revision()
 	s.mu.Lock()
-	if !in.Refresh && s.modelsCachePrefix == prefix && len(s.modelsCache) > 0 && time.Since(s.modelsCacheAt) < 10*time.Minute {
+	if !in.Refresh && s.modelsCachePrefix == prefix && s.modelsCacheAuthRev == authRev && len(s.modelsCache) > 0 && time.Since(s.modelsCacheAt) < 10*time.Minute {
 		cached := append([]llm.ModelInfo(nil), s.modelsCache...)
 		s.mu.Unlock()
 		return nil, ListModelsOutput{
@@ -1525,12 +1497,12 @@ func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, i
 	}
 	s.mu.Unlock()
 
-	models, err := s.llm().ListModels(ctx, prefix)
+	models, err := s.llmClient.ListModels(ctx, prefix)
 	if err != nil {
 		return nil, ListModelsOutput{
 			Models:       []llm.ModelInfo{},
 			FamilyFilter: prefix,
-			Error:        fsutil.RedactSecrets(err.Error()),
+			Error:        err.Error(),
 		}, nil
 	}
 	if models == nil {
@@ -1541,6 +1513,7 @@ func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, i
 	s.modelsCache = append([]llm.ModelInfo(nil), models...)
 	s.modelsCachePrefix = prefix
 	s.modelsCacheAt = time.Now()
+	s.modelsCacheAuthRev = authRev
 	s.mu.Unlock()
 
 	return nil, ListModelsOutput{
@@ -1558,7 +1531,7 @@ func (s *Server) handleDigDeeper(_ context.Context, req *mcp.CallToolRequest, in
 		return nil, RunStepOutput{}, errors.New("rel_path is required")
 	}
 
-	out, err := s.startAsyncRun(req, "dig", "dig_deeper", fmt.Sprintf("Digging deeper into %s", rel), nil, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
+	out, err := s.startAsyncRun(req, "dig_deeper", fmt.Sprintf("Digging deeper into %s", rel), nil, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
 		res, err := s.engine().DigDeeper(runCtx, engine.DigDeeperOpts{
 			RelPath:       rel,
 			Model:         in.Model,
@@ -1629,7 +1602,7 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 		if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
 			return nil, SetScheduleOutput{}, fmt.Errorf("invalid schedule time %02d:%02d", hour, minute)
 		}
-		msg, err = s.cfg.InstallSchedule(hour, minute, s.cfg.OKFDir, binPath)
+		msg, err = s.cfg.InstallSchedule(hour, minute, s.cfg.OKFDir, binPath, s.cfg.DataDir)
 		if err != nil {
 			return nil, SetScheduleOutput{}, err
 		}
@@ -1641,9 +1614,11 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 
 	res := setup.Check(ctx, setup.Config{
-		OKFDir:   s.cfg.OKFDir,
-		BrainDir: s.cfg.BrainDir,
-		BinPath:  binPath,
+		OKFDir:    s.cfg.OKFDir,
+		BrainDir:  s.cfg.BrainDir,
+		BinPath:   binPath,
+		DataDir:   s.cfg.DataDir,
+		AuthStore: s.authStore,
 	})
 	configured := res.ScheduleConfigured
 	schedHour := res.ScheduleHour

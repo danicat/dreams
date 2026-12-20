@@ -23,8 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/danicat/dreams/internal/fsutil"
 )
 
 const (
@@ -487,7 +485,7 @@ func ExtractDelta(transcriptPath string, afterStep int, untilISO string, enforce
 	}
 	headerLines = append(headerLines, "")
 
-	narrative := fsutil.RedactSecrets(strings.Join(append(headerLines, lines...), "\n"))
+	narrative := strings.Join(append(headerLines, lines...), "\n")
 	if len([]rune(narrative)) > MaxDeltaChars {
 		narrative = clipText(narrative, MaxDeltaChars)
 	}
@@ -548,7 +546,6 @@ func ReadRawSteps(transcriptPath string, stepRange string, maxLines int) ([]stri
 		if content == "" {
 			return true
 		}
-		content = fsutil.RedactSecrets(content)
 		out = append(out, fmt.Sprintf("  [Step %d %s] %s", step.StepIndex, step.Type, truncateRunes(content, 240)))
 		if len(out) >= maxLines {
 			out = append(out, fmt.Sprintf("  ... (truncated at %d steps; inspect %s)", maxLines, transcriptPath))

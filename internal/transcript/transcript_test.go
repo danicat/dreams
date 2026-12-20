@@ -21,8 +21,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/danicat/dreams/internal/fsutil"
 )
 
 func writeJSONL(t *testing.T, path string, items []any, trailingRaw ...string) {
@@ -238,7 +236,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 			"step_index": 1,
 			"type":       "PLANNER_RESPONSE",
 			"created_at": "2026-11-01T10:00:10Z",
-			"content":    "Spawning helper and swarm worker. Token: test-dummy-secret-value",
+			"content":    "Spawning helper and swarm worker.",
 			"tool_calls": []any{
 				map[string]any{
 					"name": "invoke_subagent",
@@ -346,7 +344,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 			"step_index": 15,
 			"type":       "ERROR_MESSAGE",
 			"created_at": "2026-11-01T10:01:15Z",
-			"error":      "rate limit exceeded with Bearer secret_token_abc123",
+			"error":      "rate limit exceeded",
 		},
 	}
 	writeJSONL(t, tf, steps)
@@ -378,8 +376,8 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 		"[Step 12 SKILL_LOAD kungfu load godoctor]",
 		"[Step 13 USER_ANSWER] Yes, ship it!",
 		"--- [COMPACTION step=14] ---",
-		"[Step 15 API_ERROR] rate limit exceeded with [REDACTED]",
-		"Spawning helper and swarm worker. [REDACTED]",
+		"[Step 15 API_ERROR] rate limit exceeded",
+		"Spawning helper and swarm worker.",
 	}
 	for _, sub := range mustContain {
 		if !strings.Contains(delta.NarrativeText, sub) {
@@ -388,8 +386,6 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 	}
 
 	mustNotContain := []string{
-		"test-dummy-secret-value",
-		"secret_token_abc123",
 		"secret_meta",
 		"ignored task noise",
 		"skill:kungfu",
@@ -571,24 +567,6 @@ func TestReadRawSteps(t *testing.T) {
 	}
 	if _, err := ReadRawSteps(tf, "10..5", 10); err == nil {
 		t.Fatalf("expected error for reversed step range")
-	}
-}
-
-func TestRedactSecrets(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "test-configured-transcript-secret")
-	samples := []string{
-		"test-configured-transcript-secret",
-		"Bearer test-bearer-token-value.sig",
-		"Authorization: Bearer test-auth-header-token",
-		"x-goog-api-key: test-goog-header-secret",
-		"GEMINI_API_KEY=test-secret-value-123",
-		"token: test-token-secret-456",
-	}
-	for _, s := range samples {
-		out := fsutil.RedactSecrets("prefix " + s + " suffix")
-		if out != "prefix [REDACTED] suffix" {
-			t.Errorf("RedactSecrets(%q) = %q, want %q", s, out, "prefix [REDACTED] suffix")
-		}
 	}
 }
 

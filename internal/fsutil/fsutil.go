@@ -13,12 +13,10 @@
 // limitations under the License.
 
 // Package fsutil provides atomic filesystem operations, advisory file locking,
-// symlink-safe os.Root opening, and secret redaction for Dreams.
+// and symlink-safe os.Root confinement for Dreams.
 package fsutil
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -26,6 +24,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/danicat/mcp-app-kit/pathguard"
 )
 
 // EnsureBundleDirs creates root and every listed layer subdirectory with 0700 permissions.
@@ -68,37 +68,7 @@ func AtomicWrite(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create parent dir %q: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file in %q: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("write temp file %q: %w", tmpName, err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
-		return fmt.Errorf("chmod temp file %q: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("sync temp file %q: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temp file %q: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("rename %q to %q: %w", tmpName, path, err)
-	}
-	return nil
+	return pathguard.WriteFileAtomic(path, data, perm)
 }
 
 // AppendJSONL appends lines to path using O_WRONLY|O_CREATE|O_APPEND with mode 0600.
@@ -174,109 +144,102 @@ func Lock(lockPath string) (unlock func() error, err error) {
 	}, nil
 }
 
-// OpenRoot resolves any symlinks on dir before opening an *os.Root scoped to it.
+var guardCache sync.Map // map[string]*pathguard.Guard
+
+func cachedGuard() (*pathguard.Guard, error) {
+	pluginRoot := os.Getenv("PLUGIN_ROOT")
+	if v, ok := guardCache.Load(pluginRoot); ok {
+		return v.(*pathguard.Guard), nil
+	}
+	g, err := pathguard.New(pathguard.Config{PluginRoot: pluginRoot})
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := guardCache.LoadOrStore(pluginRoot, g)
+	return actual.(*pathguard.Guard), nil
+}
+
+// OpenRoot validates dir via pathguard and opens an *os.Root scoped to it.
 func OpenRoot(dir string) (*os.Root, error) {
 	if dir == "" {
 		return nil, errors.New("open root: dir is empty")
 	}
-	resolved, err := filepath.EvalSymlinks(dir)
+	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve symlinks for %q: %w", dir, err)
+		return nil, fmt.Errorf("resolve absolute path for %q: %w", dir, err)
 	}
-	root, err := os.OpenRoot(resolved)
+	guard, err := cachedGuard()
 	if err != nil {
-		return nil, fmt.Errorf("open root %q: %w", resolved, err)
+		return nil, fmt.Errorf("open root guard: %w", err)
+	}
+	root, err := guard.OpenRoot(abs)
+	if err != nil {
+		return nil, fmt.Errorf("open root %q: %w", dir, err)
 	}
 	return root, nil
 }
 
 // AtomicWriteInRoot writes data to relPath inside rootDir using a kernel-enforced
-// *os.Root. It rejects empty paths, null bytes, absolute or backslash paths, and
-// ".." components, creates rootDir and any parent subdirectories inside the root,
-// writes to a unique temporary file, syncs it, and atomically renames it into place.
+// *os.Root. It validates relPath via pathguard.ValidateLocal, rejects writes inside
+// PLUGIN_ROOT via AssertNotPluginRoot, creates rootDir and any parent subdirectories
+// inside the root, rejects symlink targets, and atomically writes via
+// pathguard.WriteFileAtomicInRoot.
 func AtomicWriteInRoot(rootDir, relPath string, data []byte, perm os.FileMode) error {
 	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(relPath) == "" {
 		return errors.New("atomic write in root: root dir and relative path must be non-empty")
 	}
-	if strings.ContainsRune(rootDir, '\x00') || strings.ContainsRune(relPath, '\x00') {
-		return errors.New("atomic write in root: path contains null byte")
+	if strings.ContainsRune(rootDir, '\x00') || strings.ContainsRune(relPath, '\\') {
+		return fmt.Errorf("atomic write in root: invalid path %q", relPath)
 	}
-	if strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, `\`) || strings.ContainsRune(relPath, '\\') {
-		return fmt.Errorf("atomic write in root: invalid relative path %q", relPath)
+	guard, err := cachedGuard()
+	if err != nil {
+		return fmt.Errorf("atomic write in root: guard: %w", err)
 	}
-	for _, seg := range strings.Split(relPath, "/") {
-		if seg == ".." {
-			return fmt.Errorf("atomic write in root: path %q contains '..' component", relPath)
-		}
+	if err := guard.ValidateLocal(relPath); err != nil {
+		return fmt.Errorf("atomic write in root: %w", err)
 	}
-	rel := path.Clean(strings.TrimPrefix(relPath, "./"))
-	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+	cleanRel := path.Clean(strings.TrimPrefix(relPath, "./"))
+	if cleanRel == "" || cleanRel == "." {
 		return fmt.Errorf("atomic write in root: invalid relative path %q", relPath)
 	}
 	if perm == 0 {
 		perm = 0o600
 	}
 
-	if err := os.MkdirAll(rootDir, 0o700); err != nil {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return fmt.Errorf("atomic write in root: resolve root %q: %w", rootDir, err)
+	}
+	if err := guard.AssertNotPluginRoot(absRoot); err != nil {
+		return fmt.Errorf("atomic write in root: %w", err)
+	}
+	if err := os.MkdirAll(absRoot, 0o700); err != nil {
 		return fmt.Errorf("atomic write in root: create root %q: %w", rootDir, err)
 	}
-	r, err := OpenRoot(rootDir)
+	r, err := guard.OpenRoot(absRoot)
 	if err != nil {
 		return fmt.Errorf("atomic write in root: %w", err)
 	}
 	defer func() { _ = r.Close() }()
 
-	dir := path.Dir(rel)
-	if dir != "." && dir != "" {
+	if dir := path.Dir(cleanRel); dir != "." && dir != "" {
 		if err := r.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("atomic write in root: mkdir %q: %w", dir, err)
 		}
 	}
 
-	if fi, err := r.Lstat(rel); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if fi, err := r.Lstat(cleanRel); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("atomic write in root: target %q is a symlink", relPath)
 	}
 
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("atomic write in root: generate temp suffix: %w", err)
-	}
-	tmpRel := path.Join(dir, "."+path.Base(rel)+"."+hex.EncodeToString(rnd[:])+".tmp")
-
-	tmp, err := r.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return fmt.Errorf("atomic write in root: create temp %q: %w", tmpRel, err)
-	}
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = r.Remove(tmpRel)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("atomic write in root: write temp %q: %w", tmpRel, err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
-		return fmt.Errorf("atomic write in root: chmod temp %q: %w", tmpRel, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("atomic write in root: sync temp %q: %w", tmpRel, err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = r.Remove(tmpRel)
-		return fmt.Errorf("atomic write in root: close temp %q: %w", tmpRel, err)
-	}
-	if err := r.Rename(tmpRel, rel); err != nil {
-		_ = r.Remove(tmpRel)
-		return fmt.Errorf("atomic write in root: rename %q to %q: %w", tmpRel, rel, err)
+	if err := pathguard.WriteFileAtomicInRoot(r, cleanRel, data, perm); err != nil {
+		return fmt.Errorf("atomic write in root: %w", err)
 	}
 	return nil
 }
 
-// VerifyFileInRoot verifies via a kernel-enforced *os.Root that targetPath
-// refers to an existing regular file strictly contained within rootDir.
+// VerifyFileInRoot verifies via pathguard and a kernel-enforced *os.Root that
+// targetPath refers to an existing regular file strictly contained within rootDir.
 func VerifyFileInRoot(rootDir, targetPath string) error {
 	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(targetPath) == "" {
 		return errors.New("verify file in root: root dir and target path must be non-empty")
@@ -289,33 +252,37 @@ func VerifyFileInRoot(rootDir, targetPath string) error {
 	if err != nil {
 		return fmt.Errorf("verify file in root: resolve root %q: %w", rootDir, err)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return fmt.Errorf("verify file in root: resolve root symlinks %q: %w", rootDir, err)
-	}
 	absTarget, err := filepath.Abs(targetPath)
 	if err != nil {
 		return fmt.Errorf("verify file in root: resolve target %q: %w", targetPath, err)
 	}
 
-	rel := containedRelPath(resolvedRoot, absTarget)
-	if rel == "" && absRoot != resolvedRoot {
-		rel = containedRelPath(absRoot, absTarget)
+	if err := pathguard.EnsureConfined([]string{absRoot}, absTarget); err != nil {
+		return fmt.Errorf("verify file in root: %w", err)
+	}
+
+	guard, err := cachedGuard()
+	if err != nil {
+		return fmt.Errorf("verify file in root: guard: %w", err)
+	}
+	r, err := guard.OpenRoot(absRoot)
+	if err != nil {
+		return fmt.Errorf("verify file in root: %w", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	rel := containedRelPath(absRoot, absTarget)
+	if rel == "" {
+		rel = containedRelPath(r.Name(), absTarget)
 	}
 	if rel == "" {
 		if resolvedTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
-			rel = containedRelPath(resolvedRoot, resolvedTarget)
+			rel = containedRelPath(r.Name(), resolvedTarget)
 		}
 	}
 	if rel == "" {
 		return fmt.Errorf("verify file in root: %q escapes root %q", targetPath, rootDir)
 	}
-
-	r, err := os.OpenRoot(resolvedRoot)
-	if err != nil {
-		return fmt.Errorf("verify file in root: open root %q: %w", resolvedRoot, err)
-	}
-	defer func() { _ = r.Close() }()
 
 	info, err := r.Stat(filepath.ToSlash(rel))
 	if err != nil {
@@ -323,6 +290,9 @@ func VerifyFileInRoot(rootDir, targetPath string) error {
 	}
 	if info.IsDir() {
 		return fmt.Errorf("verify file in root: %q is a directory", targetPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("verify file in root: %q is not a regular file", targetPath)
 	}
 	return nil
 }

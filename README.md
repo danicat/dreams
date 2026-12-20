@@ -59,8 +59,10 @@ You can also configure credentials from the terminal:
 gcloud auth application-default login
 dreams setup auth --enterprise <your-gcp-project-id> --location global
 
-# Option B: Gemini Developer API Key (hidden prompt)
-dreams setup auth --set-secret GEMINI_API_KEY
+# Option B: Gemini Developer API Key (initialize .env, then edit it locally)
+dreams setup auth --init
+dreams setup auth --path
+# Add GOOGLE_GENAI_USE_ENTERPRISE=false and GEMINI_API_KEY=<your-key> to that .env file
 ```
 
 Verify with `dreams setup --check`, then open **Dreams** from the sidebar to:

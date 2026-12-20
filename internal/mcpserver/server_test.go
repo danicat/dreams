@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/jobs"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
@@ -94,9 +96,10 @@ func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server
 	srv, err := mcpserver.New(mcpserver.Config{
 		OKFDir:   okfDir,
 		BrainDir: brainDir,
+		DataDir:  t.TempDir(),
 		LLM:      fakeSkillLLM{},
 		AppHTML:  "<!doctype html><html><body>Dreams Test UI</body></html>",
-		InstallSchedule: func(hour, minute int, okfDir, binPath string) (string, error) {
+		InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 			return "installed test schedule", nil
 		},
 		UninstallSchedule: func(binPath string) (string, error) {
@@ -110,6 +113,7 @@ func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server
 	t1, t2 := mcp.NewInMemoryTransports()
 	srvSession, err := srv.MCPServer().Connect(ctx, t1, nil)
 	if err != nil {
+		srv.Close()
 		t.Fatalf("server Connect: %v", err)
 	}
 
@@ -117,12 +121,14 @@ func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server
 	clientSession, err := client.Connect(ctx, t2, nil)
 	if err != nil {
 		_ = srvSession.Close()
+		srv.Close()
 		t.Fatalf("client Connect: %v", err)
 	}
 
 	cleanup := func() {
 		_ = clientSession.Close()
 		_ = srvSession.Close()
+		srv.Close()
 	}
 	return srv, clientSession, cleanup
 }
@@ -177,8 +183,11 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	if len(modelVisible) != 1 {
 		t.Errorf("model-visible tools = %v, want exactly [open_dreams]", modelVisible)
 	}
-	if appOnlyCount != 24 {
-		t.Errorf("app-only tool count = %d, want 24", appOnlyCount)
+	if appOnlyCount != 26 {
+		t.Errorf("app-only tool count = %d, want 26", appOnlyCount)
+	}
+	if len(toolsRes.Tools) != 27 {
+		t.Errorf("total tool count = %d, want 27", len(toolsRes.Tools))
 	}
 
 	// Read embedded UI resource.
@@ -208,10 +217,11 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	}
 
 	// Verify default embedded ui.AppHTML is served when Config.AppHTML is empty.
-	srvDefault, err := mcpserver.New(mcpserver.Config{OKFDir: okfDir, BrainDir: brainDir})
+	srvDefault, err := mcpserver.New(mcpserver.Config{OKFDir: okfDir, BrainDir: brainDir, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("mcpserver.New default UI: %v", err)
 	}
+	defer srvDefault.Close()
 	dt1, dt2 := mcp.NewInMemoryTransports()
 	dss, err := srvDefault.MCPServer().Connect(ctx, dt1, nil)
 	if err != nil {
@@ -329,7 +339,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("revived insight missing: %v", err)
 	}
 
-	// 4. app_get_stats + app_get_settings
+	// 4. app_get_stats + app_get_settings + app_get_app_config
 	statsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_get_stats",
 		Arguments: map[string]any{"days": 30, "harvest": false},
@@ -345,14 +355,27 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || settingsRes.IsError {
 		t.Fatalf("app_get_settings failed: err=%v res=%+v", err, settingsRes)
 	}
-	if setRaw, _ := json.Marshal(settingsRes.StructuredContent); strings.Contains(string(setRaw), `"binary_path":`) ||
-		strings.Contains(string(setRaw), `"root_sessions":`) ||
-		strings.Contains(string(setRaw), `"manifest_present":`) ||
-		strings.Contains(string(setRaw), `"has_manifest":`) {
-		t.Fatalf("app_get_settings leaked removed legacy aliases: %s", string(setRaw))
+	if setRaw, _ := json.Marshal(settingsRes.StructuredContent); !strings.Contains(string(setRaw), `"env_path":`) || !strings.Contains(string(setRaw), `"auth":`) {
+		t.Fatalf("app_get_settings missing expected auth.SettingsPayload keys: %s", string(setRaw))
 	}
 
-	// 5. app_run_step (dry-run map) + app_get_run_status + app_cancel_run
+	cfgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_app_config",
+		Arguments: map[string]any{},
+	})
+	if err != nil || cfgRes.IsError {
+		t.Fatalf("app_get_app_config failed: err=%v res=%+v", err, cfgRes)
+	}
+	if cfgRaw, _ := json.Marshal(cfgRes.StructuredContent); !strings.Contains(string(cfgRaw), `"schedule_backend":`) ||
+		!strings.Contains(string(cfgRaw), `"config":`) ||
+		strings.Contains(string(cfgRaw), `"binary_path":`) ||
+		strings.Contains(string(cfgRaw), `"root_sessions":`) ||
+		strings.Contains(string(cfgRaw), `"manifest_present":`) ||
+		strings.Contains(string(cfgRaw), `"has_manifest":`) {
+		t.Fatalf("app_get_app_config unexpected JSON keys: %s", string(cfgRaw))
+	}
+
+	// 5. app_run_step (dry-run map) + app_list_jobs + app_job_status + app_cancel_job
 	runRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_run_step",
 		Arguments: map[string]any{"step": "map", "dry_run": true},
@@ -360,24 +383,89 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || runRes.IsError {
 		t.Fatalf("app_run_step failed: err=%v res=%+v", err, runRes)
 	}
-
-	// Poll until completed (should finish almost instantly).
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
-		if err != nil || stRes.IsError {
-			t.Fatalf("app_get_run_status failed: err=%v res=%+v", err, stRes)
-		}
-		raw, _ := json.Marshal(stRes.StructuredContent)
-		if strings.Contains(string(raw), `"completed"`) || strings.Contains(string(raw), `"failed"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	var runOut mcpserver.RunStepOutput
+	runRaw, _ := json.Marshal(runRes.StructuredContent)
+	if err := json.Unmarshal(runRaw, &runOut); err != nil {
+		t.Fatalf("unmarshal app_run_step output: %v", err)
+	}
+	if runOut.RunID == "" || runOut.Job == nil || runOut.Job.ID != runOut.RunID {
+		t.Fatalf("expected run_id and job snapshot in app_run_step output, got: %s", string(runRaw))
+	}
+	if runOut.Message != "Starting map" || runOut.StartedAt == "" || runOut.Job.Stage != "map" || runOut.Job.Meta["message"] != "Starting map" {
+		t.Fatalf("expected synchronous message/started_at/stage/meta on frame 0, got: %s", string(runRaw))
 	}
 
-	cancelRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_cancel_run", Arguments: map[string]any{}})
-	if err != nil || cancelRes.IsError {
-		t.Fatalf("app_cancel_run failed: err=%v res=%+v", err, cancelRes)
+	// Poll via app_job_status until completed (should finish almost instantly).
+	pollJob := func(jobID string) jobs.Snapshot {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "app_job_status",
+				Arguments: map[string]any{"id": jobID},
+			})
+			if err != nil || stRes.IsError {
+				t.Fatalf("app_job_status(%s) failed: err=%v res=%+v", jobID, err, stRes)
+			}
+			var snap jobs.Snapshot
+			raw, _ := json.Marshal(stRes.StructuredContent)
+			if err := json.Unmarshal(raw, &snap); err != nil {
+				t.Fatalf("unmarshal app_job_status(%s): %v", jobID, err)
+			}
+			if snap.State != jobs.StateRunning {
+				return snap
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for job %s to finish", jobID)
+		return jobs.Snapshot{}
+	}
+
+	jobSnap := pollJob(runOut.RunID)
+	if jobSnap.State != jobs.StateSucceeded || len(jobSnap.Logs) == 0 {
+		t.Fatalf("expected succeeded job with logs from app_job_status, got: %+v", jobSnap)
+	}
+
+	// app_list_jobs returns log-free summaries (Logs == nil).
+	listJobsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_jobs", Arguments: map[string]any{}})
+	if err != nil || listJobsRes.IsError {
+		t.Fatalf("app_list_jobs failed: err=%v res=%+v", err, listJobsRes)
+	}
+	var listJobsOut mcpserver.ListJobsOutput
+	ljRaw, _ := json.Marshal(listJobsRes.StructuredContent)
+	if err := json.Unmarshal(ljRaw, &listJobsOut); err != nil {
+		t.Fatalf("unmarshal app_list_jobs: %v", err)
+	}
+	if len(listJobsOut.Jobs) == 0 || listJobsOut.Jobs[0].ID != runOut.RunID {
+		t.Fatalf("expected job %q in app_list_jobs, got %+v", runOut.RunID, listJobsOut.Jobs)
+	}
+	if listJobsOut.Jobs[0].Logs != nil {
+		t.Fatalf("expected app_list_jobs summaries to have Logs == nil, got %d log entries", len(listJobsOut.Jobs[0].Logs))
+	}
+
+	// app_job_status and app_cancel_job return IsError on unknown job ID.
+	missingJobRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_job_status",
+		Arguments: map[string]any{"id": "job-does-not-exist"},
+	})
+	if err != nil || missingJobRes == nil || !missingJobRes.IsError {
+		t.Fatalf("expected IsError for unknown job id in app_job_status, got err=%v res=%+v", err, missingJobRes)
+	}
+	cancelUnknownRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_cancel_job",
+		Arguments: map[string]any{"id": "job-does-not-exist"},
+	})
+	if err != nil || cancelUnknownRes == nil || !cancelUnknownRes.IsError {
+		t.Fatalf("expected IsError for unknown job id in app_cancel_job, got err=%v res=%+v", err, cancelUnknownRes)
+	}
+
+	// app_cancel_job on a finished job returns its final snapshot without error.
+	cancelJobRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_cancel_job",
+		Arguments: map[string]any{"id": runOut.RunID},
+	})
+	if err != nil || cancelJobRes.IsError {
+		t.Fatalf("app_cancel_job on finished job failed: err=%v res=%+v", err, cancelJobRes)
 	}
 
 	// 6. app_run_step with step="nap" (dry-run)
@@ -388,17 +476,14 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || napRes.IsError {
 		t.Fatalf("app_run_step(nap) failed: err=%v res=%+v", err, napRes)
 	}
-	deadlineNap := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadlineNap) {
-		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
-		if err != nil || stRes.IsError {
-			t.Fatalf("app_get_run_status(nap) failed: err=%v res=%+v", err, stRes)
-		}
-		raw, _ := json.Marshal(stRes.StructuredContent)
-		if strings.Contains(string(raw), `"completed"`) || strings.Contains(string(raw), `"failed"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	var napOut mcpserver.RunStepOutput
+	napRaw, _ := json.Marshal(napRes.StructuredContent)
+	if err := json.Unmarshal(napRaw, &napOut); err != nil {
+		t.Fatalf("unmarshal app_run_step(nap): %v", err)
+	}
+	napSnap := pollJob(napOut.RunID)
+	if napSnap.State != jobs.StateSucceeded {
+		t.Fatalf("expected nap job to succeed, got: %+v", napSnap)
 	}
 
 	// 7. app_set_schedule enable and disable (canonical schedule_configured key, no legacy configured alias).
@@ -493,22 +578,29 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || digRes.IsError {
 		t.Fatalf("app_dig_deeper failed: err=%v res=%+v", err, digRes)
 	}
-	deadlineDig := time.Now().Add(3 * time.Second)
-	var digStatusRaw string
-	for time.Now().Before(deadlineDig) {
-		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_run_status", Arguments: map[string]any{}})
-		if err != nil || stRes.IsError {
-			t.Fatalf("app_get_run_status(dig) failed: err=%v res=%+v", err, stRes)
-		}
-		raw, _ := json.Marshal(stRes.StructuredContent)
-		digStatusRaw = string(raw)
-		if strings.Contains(digStatusRaw, `"completed"`) || strings.Contains(digStatusRaw, `"failed"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	var digOut mcpserver.RunStepOutput
+	digRaw, _ := json.Marshal(digRes.StructuredContent)
+	if err := json.Unmarshal(digRaw, &digOut); err != nil {
+		t.Fatalf("unmarshal app_dig_deeper output: %v", err)
 	}
-	if !strings.Contains(digStatusRaw, `"insights/deep-clean-writes.md"`) || !strings.Contains(digStatusRaw, `"logs":[`) {
-		t.Fatalf("unexpected dig_deeper run status: %s", digStatusRaw)
+	digSnap := pollJob(digOut.RunID)
+	digStatusRawBytes, _ := json.Marshal(digSnap)
+	digStatusRaw := string(digStatusRawBytes)
+	if digSnap.State != jobs.StateSucceeded || !strings.Contains(digStatusRaw, `"insights/deep-clean-writes.md"`) || len(digSnap.Logs) == 0 {
+		t.Fatalf("unexpected dig_deeper job status: %s", digStatusRaw)
+	}
+	// app_get_routine cold-boot run_state reflects the completed dig_deeper run.
+	routineAfterDig, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_routine", Arguments: map[string]any{}})
+	if err != nil || routineAfterDig.IsError {
+		t.Fatalf("app_get_routine(after dig) failed: err=%v res=%+v", err, routineAfterDig)
+	}
+	var routineOut mcpserver.GetRoutineOutput
+	routineRaw, _ := json.Marshal(routineAfterDig.StructuredContent)
+	if err := json.Unmarshal(routineRaw, &routineOut); err != nil {
+		t.Fatalf("unmarshal app_get_routine: %v", err)
+	}
+	if routineOut.RunState.Status != "completed" || routineOut.RunState.ResultPath != "insights/deep-clean-writes.md" {
+		t.Fatalf("expected completed dig_deeper in app_get_routine run_state, got: %+v", routineOut.RunState)
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "insights", "deep-clean-writes.md")); err != nil {
 		t.Fatalf("expected insights/deep-clean-writes.md on disk: %v", err)
@@ -599,36 +691,28 @@ func TestAppToolsEndToEnd(t *testing.T) {
 
 func TestServer_AuthSetupTools(t *testing.T) {
 	pluginData := t.TempDir()
-	t.Setenv("PLUGIN_DATA", pluginData)
-	for _, k := range []string{
-		"GOOGLE_GENAI_USE_ENTERPRISE",
-		"GOOGLE_GENAI_USE_VERTEXAI",
-		"GOOGLE_CLOUD_PROJECT",
-		"GOOGLE_CLOUD_LOCATION",
-		"GOOGLE_CLOUD_REGION",
-		"GOOGLE_API_KEY",
-		"GEMINI_API_KEY",
-	} {
-		t.Setenv(k, "")
-	}
-
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	probeFail := false
 	srv, err := mcpserver.New(mcpserver.Config{
 		OKFDir:   okfDir,
 		BrainDir: brainDir,
+		DataDir:  pluginData,
 		LLM:      fakeSkillLLM{},
-		AuthProbe: func(_ context.Context, _ llm.Client) error {
-			if probeFail {
-				return errors.New("API key not valid: test-leaked-probe-secret (x-goog-api-key: test-header-secret)")
-			}
-			return nil
+		AuthProvider: auth.StaticProvider{
+			Classifier: auth.ClassifyGemini,
+			Prober: func(_ context.Context, _ auth.Snapshot) error {
+				if probeFail {
+					return errors.New("API key was rejected (HTTP 401 Unauthorized)")
+				}
+				return nil
+			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("mcpserver.New: %v", err)
 	}
+	defer srv.Close()
 	ctx := context.Background()
 	ct, st := mcp.NewInMemoryTransports()
 	if _, err := srv.MCPServer().Connect(ctx, st, nil); err != nil {
@@ -641,7 +725,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	}
 	defer func() { _ = cs.Close() }()
 
-	// 1. Before .env exists, env_exists is false and app_refresh_auth returns an error.
+	// 1. Before .env exists, env_exists is false and app_refresh_auth returns an error result.
 	initRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_settings", Arguments: map[string]any{}})
 	if err != nil || initRes.IsError {
 		t.Fatalf("app_get_settings failed: err=%v res=%+v", err, initRes)
@@ -668,15 +752,6 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	}
 
 	// 3. Configure Enterprise auth writes .env (0600) and reports env_exists:true.
-	// Provide a dummy gcloud ADC directory (via CLOUDSDK_CONFIG) so CheckAuth
-	// succeeds in isolated CI environments even after ReloadDotEnv() clears
-	// GOOGLE_APPLICATION_CREDENTIALS.
-	gcloudDir := t.TempDir()
-	adcPath := filepath.Join(gcloudDir, "application_default_credentials.json")
-	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
-		t.Fatalf("write dummy adc: %v", err)
-	}
-	t.Setenv("CLOUDSDK_CONFIG", gcloudDir)
 	entRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_configure_enterprise_auth",
 		Arguments: map[string]any{"project": "test-gcp-proj", "location": "global"},
@@ -715,7 +790,7 @@ func TestServer_AuthSetupTools(t *testing.T) {
 		t.Fatalf("expected error when refreshing API key against Enterprise .env, got res=%+v", mismatchRes)
 	}
 
-	// 5. Invalid API key fails live probe and returns a redacted error.
+	// 5. Invalid API key fails live probe and returns a clean secret-free error.
 	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-leaked-probe-secret\n"), 0o600); err != nil {
 		t.Fatalf("write api key .env: %v", err)
 	}
@@ -729,11 +804,11 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	}
 	if invalidKeyRes != nil {
 		rawErr, _ := json.Marshal(invalidKeyRes.Content)
-		if strings.Contains(string(rawErr), "test-leaked-probe-secret") || strings.Contains(string(rawErr), "test-header-secret") {
+		if strings.Contains(string(rawErr), "test-leaked-probe-secret") {
 			t.Fatalf("probeAuth leaked secret in error response: %s", string(rawErr))
 		}
-		if !strings.Contains(string(rawErr), "[REDACTED]") {
-			t.Fatalf("expected [REDACTED] in probeAuth error response: %s", string(rawErr))
+		if !strings.Contains(string(rawErr), "HTTP 401") {
+			t.Fatalf("expected classified HTTP 401 error response, got: %s", string(rawErr))
 		}
 	}
 
@@ -750,6 +825,40 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	if !strings.Contains(string(refRaw), `"configured":true`) || !strings.Contains(string(refRaw), `"backend":"gemini_api"`) {
 		t.Fatalf("expected live gemini_api auth after refresh, got: %s", string(refRaw))
 	}
+
+	// 7. External on-disk .env edit invalidates app_list_models cache and updates app_get_app_config live.
+	m1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	if err != nil || m1.IsError {
+		t.Fatalf("app_list_models #1 failed: err=%v res=%+v", err, m1)
+	}
+	m2, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	if err != nil || m2.IsError {
+		t.Fatalf("app_list_models #2 failed: err=%v res=%+v", err, m2)
+	}
+	if raw, _ := json.Marshal(m2.StructuredContent); !strings.Contains(string(raw), `"cached":true`) {
+		t.Fatalf("expected cached models on repeat call, got: %s", string(raw))
+	}
+	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=externally-rotated-key\n"), 0o600); err != nil {
+		t.Fatalf("external .env edit: %v", err)
+	}
+	m3, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	if err != nil || m3.IsError {
+		t.Fatalf("app_list_models #3 after external edit failed: err=%v res=%+v", err, m3)
+	}
+	if raw, _ := json.Marshal(m3.StructuredContent); strings.Contains(string(raw), `"cached":true`) {
+		t.Fatalf("expected external .env edit to invalidate models cache, got: %s", string(raw))
+	}
+	// Removing .env externally is picked up immediately by app_get_app_config (via setup.Check).
+	if err := os.Remove(envPath); err != nil {
+		t.Fatalf("remove .env: %v", err)
+	}
+	cfgAfterRemove, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	if err != nil || cfgAfterRemove.IsError {
+		t.Fatalf("app_get_app_config after .env removal failed: err=%v res=%+v", err, cfgAfterRemove)
+	}
+	if raw, _ := json.Marshal(cfgAfterRemove.StructuredContent); !strings.Contains(string(raw), `"ok":false`) {
+		t.Fatalf("expected app_get_app_config to reflect removed .env immediately, got: %s", string(raw))
+	}
 }
 
 func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
@@ -761,9 +870,10 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 	srv, err := mcpserver.New(mcpserver.Config{
 		OKFDir:   okfDir,
 		BrainDir: brainDir,
+		DataDir:  t.TempDir(),
 		LLM:      fakeSkillLLM{},
 		AppHTML:  "<html><body>Test</body></html>",
-		InstallSchedule: func(hour, minute int, okfDir, binPath string) (string, error) {
+		InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 			return "ok", nil
 		},
 		UninstallSchedule: func(binPath string) (string, error) {
@@ -773,6 +883,7 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mcpserver.New: %v", err)
 	}
+	defer srv.Close()
 
 	ctx := context.Background()
 	st, ct := mcp.NewInMemoryTransports()
@@ -803,6 +914,10 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 	}{
 		{"app_configure_enterprise_auth", map[string]any{"project": "p1"}},
 		{"app_refresh_auth", map[string]any{}},
+		{"app_get_app_config", map[string]any{}},
+		{"app_list_jobs", map[string]any{}},
+		{"app_job_status", map[string]any{"id": "job-1"}},
+		{"app_cancel_job", map[string]any{"id": "job-1"}},
 		{"app_delete_card", map[string]any{"rel_path": "insights/foo.md"}},
 		{"app_delete_all", map[string]any{"kind": "graveyard"}},
 		{"app_set_schedule", map[string]any{"enabled": false}},
@@ -811,8 +926,6 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		{"app_get_routine", map[string]any{}},
 		{"app_save_routine", map[string]any{"routine": engine.DefaultPipelineConfig()}},
 		{"app_run_step", map[string]any{"step": "map", "dry_run": true}},
-		{"app_get_run_status", map[string]any{}},
-		{"app_cancel_run", map[string]any{}},
 		{"app_list_memory", map[string]any{}},
 		{"app_read_card", map[string]any{"path": "insights/foo.md"}},
 		{"app_revive_card", map[string]any{"slug": "foo"}},
@@ -828,8 +941,10 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 	}
 	for _, tc := range appCalls {
 		res, callErr := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
-		if callErr == nil && (res == nil || !res.IsError) {
-			t.Errorf("expected %s to be rejected without io.modelcontextprotocol/ui capability, got res=%+v", tc.name, res)
+		if callErr != nil {
+			t.Errorf("expected %s to return tool ErrorResult (err==nil, IsError==true), got protocol error: %v", tc.name, callErr)
+		} else if res == nil || !res.IsError {
+			t.Errorf("expected %s to be rejected with IsError==true without io.modelcontextprotocol/ui capability, got res=%+v", tc.name, res)
 		}
 	}
 

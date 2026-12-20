@@ -31,8 +31,8 @@ import (
 	"time"
 
 	"github.com/danicat/dreams/internal/fsutil"
-	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/transcript"
+	"github.com/danicat/mcp-app-kit/auth"
 )
 
 const (
@@ -64,32 +64,34 @@ func (execRunner) Run(ctx context.Context, stdin string, name string, args ...st
 
 // Config configures a setup diagnostic check.
 type Config struct {
-	OKFDir   string
-	BrainDir string
-	BinPath  string
-	Runner   CmdRunner
-	GOOS     string
-	HomeDir  string
+	OKFDir    string
+	BrainDir  string
+	BinPath   string
+	DataDir   string
+	AuthStore *auth.Store
+	Runner    CmdRunner
+	GOOS      string
+	HomeDir   string
 }
 
 // CheckResult holds structured setup diagnostics shared by `dreams setup --check`
 // and MCP settings endpoints.
 type CheckResult struct {
-	OK                 bool           `json:"ok"`
-	GoVersion          string         `json:"go_version"`
-	BinPath            string         `json:"bin_path"`
-	Auth               llm.AuthStatus `json:"auth"`
-	BrainDir           string         `json:"brain_dir"`
-	BrainDirExists     bool           `json:"brain_dir_exists"`
-	RootSessionCount   int            `json:"root_session_count"`
-	OKFDir             string         `json:"okf_dir"`
-	ManifestExists     bool           `json:"manifest_exists"`
-	ScheduleConfigured bool           `json:"schedule_configured"`
-	ScheduleHour       int            `json:"schedule_hour"`
-	ScheduleMinute     int            `json:"schedule_minute"`
-	ScheduleStatus     string         `json:"schedule_status"`
-	SchedulePath       string         `json:"schedule_path,omitempty"`
-	ScheduleBackend    string         `json:"schedule_backend"`
+	OK                 bool        `json:"ok"`
+	GoVersion          string      `json:"go_version"`
+	BinPath            string      `json:"bin_path"`
+	Auth               auth.Status `json:"auth"`
+	BrainDir           string      `json:"brain_dir"`
+	BrainDirExists     bool        `json:"brain_dir_exists"`
+	RootSessionCount   int         `json:"root_session_count"`
+	OKFDir             string      `json:"okf_dir"`
+	ManifestExists     bool        `json:"manifest_exists"`
+	ScheduleConfigured bool        `json:"schedule_configured"`
+	ScheduleHour       int         `json:"schedule_hour"`
+	ScheduleMinute     int         `json:"schedule_minute"`
+	ScheduleStatus     string      `json:"schedule_status"`
+	SchedulePath       string      `json:"schedule_path,omitempty"`
+	ScheduleBackend    string      `json:"schedule_backend"`
 }
 
 // ScheduleOptions configures InstallScheduleWith / UninstallScheduleWith.
@@ -98,6 +100,7 @@ type ScheduleOptions struct {
 	Minute  int
 	OKFDir  string
 	BinPath string
+	DataDir string
 	Runner  CmdRunner
 	GOOS    string
 	HomeDir string
@@ -126,7 +129,18 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 		}
 	}
 
-	auth := llm.CheckAuth(ctx)
+	var authStatus auth.Status
+	if cfg.AuthStore != nil {
+		authStatus = cfg.AuthStore.Settings().Auth
+	} else if st, err := NewAuthStore(cfg.DataDir, nil, nil); err == nil {
+		authStatus = st.Settings().Auth
+	} else {
+		authStatus = auth.Status{
+			Configured: false,
+			Backend:    auth.BackendNone,
+			Detail:     fmt.Sprintf("Unable to read auth configuration: %v", err),
+		}
+	}
 
 	brainExists := false
 	rootSessions := 0
@@ -197,10 +211,10 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	}
 
 	return CheckResult{
-		OK:                 auth.Configured,
+		OK:                 authStatus.Configured,
 		GoVersion:          runtime.Version(),
 		BinPath:            binPath,
-		Auth:               auth,
+		Auth:               authStatus,
 		BrainDir:           cfg.BrainDir,
 		BrainDirExists:     brainExists,
 		RootSessionCount:   rootSessions,
@@ -241,7 +255,7 @@ func FormatCheckReport(res CheckResult) string {
 }
 
 // InstallSchedule installs a nightly schedule at hour:minute for okfDir and
-// binPath using launchd on macOS or user crontab on Linux.
+// binPath using launchd on macOS, Task Scheduler on Windows, or user crontab on Linux.
 func InstallSchedule(hour, minute int, okfDir, binPath string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -252,6 +266,7 @@ func InstallSchedule(hour, minute int, okfDir, binPath string) (string, error) {
 		Minute:  minute,
 		OKFDir:  okfDir,
 		BinPath: binPath,
+		DataDir: DefaultPluginDataDir(),
 		Runner:  execRunner{},
 		GOOS:    runtime.GOOS,
 		HomeDir: home,
@@ -268,7 +283,11 @@ func InstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, err
 	if strings.TrimSpace(opts.OKFDir) == "" {
 		return "", fmt.Errorf("okf directory is required")
 	}
-	if hasNewline(opts.BinPath) || hasNewline(opts.OKFDir) {
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = DefaultPluginDataDir()
+	}
+	if hasNewline(opts.BinPath) || hasNewline(opts.OKFDir) || hasNewline(dataDir) {
 		return "", fmt.Errorf("invalid newline in schedule path")
 	}
 
@@ -294,11 +313,11 @@ func InstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, err
 
 	switch goos {
 	case "darwin":
-		return installMacOSSchedule(ctx, runner, home, opts.UID, hour, minute, opts.OKFDir, opts.BinPath)
+		return installMacOSSchedule(ctx, runner, home, opts.UID, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
 	case "windows":
-		return installWindowsSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath)
+		return installWindowsSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
 	default:
-		return installCrontabSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath)
+		return installCrontabSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
 	}
 }
 
@@ -353,7 +372,7 @@ func installMacOSSchedule(
 	home string,
 	uid int,
 	hour, minute int,
-	okfDir, binPath string,
+	okfDir, binPath, dataDir string,
 ) (string, error) {
 	plistPath := discoverMacOSPlist(home, binPath)
 	if plistPath == "" {
@@ -365,7 +384,7 @@ func installMacOSSchedule(
 		return "", fmt.Errorf("create LaunchAgents directory: %w", err)
 	}
 
-	plistData, err := renderLaunchdPlist(label, binPath, okfDir, home, hour, minute)
+	plistData, err := renderLaunchdPlist(label, binPath, okfDir, dataDir, home, hour, minute)
 	if err != nil {
 		return "", err
 	}
@@ -442,12 +461,16 @@ func resolveLaunchMJS(binPath string) (launchMJS, pluginRoot string) {
 }
 
 // ResolveScheduleCommand resolves the command executed by nightly OS schedulers.
-// When Dreams is installed as a plugin with bin/launch.mjs and Node.js is on
-// PATH, it returns (nodePath, [launchMJS]) so scheduled jobs survive versioned
-// binary upgrades; otherwise it returns (binPath, nil).
+// When Dreams is installed as a plugin with bin/launch.mjs, it prefers
+// MCP_APP_KIT_NODE_BIN (when set to an existing regular file) before falling
+// back to Node.js on PATH, returning (nodePath, [launchMJS]) so scheduled jobs
+// survive versioned binary upgrades; otherwise it returns (binPath, nil).
 func ResolveScheduleCommand(binPath string) (program string, prefixArgs []string) {
 	launchMJS, _ := resolveLaunchMJS(binPath)
 	if launchMJS != "" {
+		if nodePath := cleanEnv("MCP_APP_KIT_NODE_BIN"); nodePath != "" && isRegularFile(nodePath) {
+			return nodePath, []string{launchMJS}
+		}
 		if nodePath, err := exec.LookPath("node"); err == nil && strings.TrimSpace(nodePath) != "" {
 			return nodePath, []string{launchMJS}
 		}
@@ -455,18 +478,24 @@ func ResolveScheduleCommand(binPath string) (program string, prefixArgs []string
 	return binPath, nil
 }
 
-func installCrontabSchedule(ctx context.Context, runner CmdRunner, hour, minute int, okfDir, binPath string) (string, error) {
+func installCrontabSchedule(ctx context.Context, runner CmdRunner, hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 	program, prefixArgs := ResolveScheduleCommand(binPath)
 	if hasNewline(program) {
 		return "", fmt.Errorf("invalid newline in schedule program path")
 	}
-	cmdParts := make([]string, 0, 1+len(prefixArgs))
+	cmdParts := make([]string, 0, 1+len(prefixArgs)+2)
 	cmdParts = append(cmdParts, shellQuote(program))
 	for _, arg := range prefixArgs {
 		if hasNewline(arg) {
 			return "", fmt.Errorf("invalid newline in schedule argument path")
 		}
 		cmdParts = append(cmdParts, shellQuote(arg))
+	}
+	if dataDir != "" {
+		if hasNewline(dataDir) {
+			return "", fmt.Errorf("invalid newline in schedule data-dir path")
+		}
+		cmdParts = append(cmdParts, "--data-dir", shellQuote(dataDir))
 	}
 
 	listCtx, cancelList := context.WithTimeout(ctx, scheduleTimeout)
@@ -547,7 +576,7 @@ func discoverMacOSPlist(home, binPath string) string {
 	return ""
 }
 
-func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) ([]byte, error) {
+func renderLaunchdPlist(label, binPath, okfDir, dataDir, home string, hour, minute int) ([]byte, error) {
 	program, prefixArgs := ResolveScheduleCommand(binPath)
 	if hasNewline(program) {
 		return nil, fmt.Errorf("invalid newline in schedule program path")
@@ -608,7 +637,13 @@ func renderLaunchdPlist(label, binPath, okfDir, home string, hour, minute int) (
 	sb.WriteString("\t\t<key>HOME</key>\n\t\t<string>" + xmlEscape(home) + "</string>\n")
 	sb.WriteString("\t\t<key>PATH</key>\n\t\t<string>" + xmlEscape(strings.Join(pathParts, ":")) + "</string>\n")
 	if pluginRoot != "" {
-		sb.WriteString("\t\t<key>DREAMS_PLUGIN_ROOT</key>\n\t\t<string>" + xmlEscape(pluginRoot) + "</string>\n")
+		sb.WriteString("\t\t<key>PLUGIN_ROOT</key>\n\t\t<string>" + xmlEscape(pluginRoot) + "</string>\n")
+	}
+	if dataDir == "" {
+		dataDir = DefaultPluginDataDir()
+	}
+	if dataDir != "" {
+		sb.WriteString("\t\t<key>PLUGIN_DATA</key>\n\t\t<string>" + xmlEscape(dataDir) + "</string>\n")
 	}
 	sb.WriteString("\t</dict>\n")
 	sb.WriteString("\t<key>StartCalendarInterval</key>\n\t<dict>\n")
@@ -741,19 +776,25 @@ func installWindowsSchedule(
 	ctx context.Context,
 	runner CmdRunner,
 	hour, minute int,
-	okfDir, binPath string,
+	okfDir, binPath, dataDir string,
 ) (string, error) {
 	program, prefixArgs := ResolveScheduleCommand(binPath)
 	if strings.Contains(program, `"`) || strings.Contains(okfDir, `"`) || hasNewline(program) {
 		return "", fmt.Errorf("invalid double quote or newline in schedule path")
 	}
-	cmdParts := make([]string, 0, 1+len(prefixArgs))
+	cmdParts := make([]string, 0, 1+len(prefixArgs)+1)
 	cmdParts = append(cmdParts, fmt.Sprintf(`"%s"`, program))
 	for _, arg := range prefixArgs {
 		if strings.Contains(arg, `"`) || hasNewline(arg) {
 			return "", fmt.Errorf("invalid double quote or newline in schedule path")
 		}
 		cmdParts = append(cmdParts, fmt.Sprintf(`"%s"`, arg))
+	}
+	if dataDir != "" {
+		if strings.Contains(dataDir, `"`) || hasNewline(dataDir) {
+			return "", fmt.Errorf("invalid double quote or newline in schedule path")
+		}
+		cmdParts = append(cmdParts, fmt.Sprintf(`--data-dir "%s"`, dataDir))
 	}
 	startTime := fmt.Sprintf("%02d:%02d", hour, minute)
 	taskRun := fmt.Sprintf(`%s --okf-dir "%s" run`, strings.Join(cmdParts, " "), okfDir)

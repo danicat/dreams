@@ -12,16 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import '@danicat/mcp-app-kit-ui/tokens.css';
+import '@danicat/mcp-app-kit-ui/primitives.css';
+import '@danicat/mcp-app-kit-ui/auth-setup.css';
 import './styles.css';
+import { App } from '@modelcontextprotocol/ext-apps';
 import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+  AuthSetupController,
+  connectAndBindTheme,
+  createConfigureAISupportView,
+  createSettingsDialog,
+  renderAIAuthCard,
+  type AuthBackend,
+  type AuthStatusSnapshot,
+} from '@danicat/mcp-app-kit-ui';
 import {
   dreamsLogoSVG,
   ICON_ATLAS,
-  ICON_CLOSE,
   ICON_EPISODES,
   ICON_GRAVEYARD,
   ICON_INSIGHTS,
@@ -80,6 +87,64 @@ interface RunState {
   finished_at?: string;
   error?: string;
   logs?: string[];
+}
+
+interface JobLogEntry {
+  timestamp?: string;
+  message?: string;
+}
+
+interface JobMeta {
+  current?: number;
+  total?: number;
+  message?: string;
+  result_path?: string;
+  step?: string;
+}
+
+interface JobSnapshot {
+  id: string;
+  kind?: string;
+  state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+  stage?: string;
+  progress?: number;
+  meta?: JobMeta;
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+  result?: unknown;
+  logs?: JobLogEntry[];
+  dropped_logs?: number;
+}
+
+interface RunStepResponse {
+  run_id?: string;
+  step?: string;
+  status?: string;
+  message?: string;
+  started_at?: string;
+  job?: JobSnapshot;
+}
+
+interface ToolResultLike {
+  isError?: boolean;
+  content?: Array<{ type?: string; text?: string }>;
+  structuredContent?: Record<string, unknown>;
+}
+
+interface ServerAuthStatus {
+  configured?: boolean;
+  backend?: string;
+  source?: string;
+  project?: string;
+  location?: string;
+  detail?: string;
+}
+
+interface ServerSettingsPayload {
+  env_path?: string;
+  env_exists?: boolean;
+  auth?: ServerAuthStatus;
 }
 
 interface ModelInfo {
@@ -167,10 +232,11 @@ interface RuntimeConfigInfo {
   skill_preview_prompt?: string;
 }
 
-interface SettingsInfo {
+interface AppConfigInfo {
   ok?: boolean;
   okf_dir?: string;
   brain_dir?: string;
+  brain_dir_exists?: boolean;
   root_session_count?: number;
   manifest_exists?: boolean;
   schedule_configured?: boolean;
@@ -179,17 +245,7 @@ interface SettingsInfo {
   schedule_status?: string;
   schedule_backend?: string;
   schedule_path?: string;
-  env_path?: string;
-  env_exists?: boolean;
   config?: RuntimeConfigInfo;
-  auth?: {
-    configured?: boolean;
-    backend?: string;
-    source?: string;
-    project?: string;
-    location?: string;
-    detail?: string;
-  };
   go_version?: string;
   bin_path?: string;
 }
@@ -200,6 +256,9 @@ interface SetScheduleResult {
   schedule_minute?: number;
   detail?: string;
   message?: string;
+  schedule_status?: string;
+  schedule_backend?: string;
+  schedule_path?: string;
 }
 
 type ActiveTab = 'routine' | 'memory' | 'skills';
@@ -340,6 +399,9 @@ const state = {
   liveModels: [] as ModelInfo[],
   pipeline: null as PipelineConfig | null,
   runState: null as RunState | null,
+  activeJobId: '',
+  activeJobKind: '',
+  pollInFlight: false,
   memoryViewMode: 'list' as MemoryViewMode,
   memoryGraph: null as MemoryGraphData | null,
   graphLoading: false,
@@ -349,6 +411,7 @@ const state = {
   combineRunning: false,
   memoryFilter: '',
   territoryFilter: '',
+  pendingCard: '',
   cards: [] as CardSummary[],
   selectedCard: null as CardDetail | null,
   selectedRelPath: '',
@@ -371,7 +434,9 @@ const state = {
   skillPromptEditor: '',
   skillPromptSaving: false,
   stats: null as StatsSummary | null,
-  settings: null as SettingsInfo | null,
+  appConfig: null as AppConfigInfo | null,
+  settingsHydrated: false,
+  settingsDirty: false,
   settingsForm: {
     default_model: '',
     nap_model: '',
@@ -381,17 +446,6 @@ const state = {
     projects_dir: '',
   },
   settingsSaving: false,
-  authSetupOpen: false,
-  authSetupMode: 'enterprise' as 'enterprise' | 'api_key',
-  authVerifiedBackend: '' as '' | 'gemini_enterprise' | 'gemini_api',
-  authSetupProject: '',
-  authSetupLocation: 'global',
-  authSavedProject: '',
-  authSavedLocation: 'global',
-  authModifiedInSession: false,
-  authSetupBusy: false,
-  authSetupError: '',
-  authSetupSuccess: '',
   bootError: '',
   scheduleHour: 3,
   scheduleMinute: 0,
@@ -400,26 +454,52 @@ const state = {
   toast: '',
   toastTimer: 0 as number | undefined,
   pollTimer: 0 as number | undefined,
+  lastHeaderKey: '',
   lastViewKey: '',
   lastOpenSignature: '',
   bootstrapped: false,
 };
 
-const app = new App({ name: 'Dreams', version: '0.2.1' }, {});
+const app = new App({ name: 'Dreams', version: '0.2.2' }, {}, { autoResize: false });
+const isHosted = window.parent !== null && window.parent !== window;
+let connected = false;
+let initialAuthHydrated = false;
+let suppressAuthSync = false;
+
+function requireEl<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) {
+    throw new Error(`Missing required element #${id}`);
+  }
+  return el as T;
+}
+
+const headerEl = requireEl<HTMLElement>('dr-app-header');
+const authSetupMount = requireEl<HTMLDivElement>('dr-auth-setup-mount');
+const appMainEl = requireEl<HTMLDivElement>('dr-app-main');
+const modelDatalistEl = requireEl<HTMLDataListElement>('dr-model-list');
+const toastMountEl = requireEl<HTMLDivElement>('dr-toast-mount');
 
 // ---------------------------------------------------------------------------
-// Defensive tool result helper
+// Defensive tool result & kit auth helpers
 // ---------------------------------------------------------------------------
+
+function extractToolText(result: ToolResultLike | undefined): string {
+  if (!result || !Array.isArray(result.content)) {
+    return '';
+  }
+  return result.content
+    .filter((item) => item && item.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text ?? '')
+    .join('\n')
+    .trim();
+}
 
 function extractPayload<T>(result: unknown): T | null {
   if (!result || typeof result !== 'object') return null;
-  const r = result as {
-    structuredContent?: unknown;
-    content?: Array<{ type?: string; text?: string }>;
-    isError?: boolean;
-  };
+  const r = result as ToolResultLike;
   if (r.isError) {
-    const msg = r.content?.[0]?.text || 'Tool call failed';
+    const msg = extractToolText(r) || 'Tool call failed';
     throw new Error(msg);
   }
   if (r.structuredContent && typeof r.structuredContent === 'object') {
@@ -436,37 +516,288 @@ function extractPayload<T>(result: unknown): T | null {
   return null;
 }
 
+async function callAppTool(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<ToolResultLike> {
+  if (!connected) {
+    throw new Error('Host connection is unavailable outside an MCP Apps host.');
+  }
+  return (await app.callServerTool({ name, arguments: args })) as ToolResultLike;
+}
+
 async function callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
-  const res = await app.callServerTool({ name, arguments: args });
+  const res = await callAppTool(name, args);
   return extractPayload<T>(res);
+}
+
+function isAuthBackend(value: unknown): value is AuthBackend {
+  return value === 'gemini_enterprise' || value === 'gemini_api' || value === 'none';
+}
+
+function toAuthStatusSnapshot(
+  payload: ServerSettingsPayload | undefined,
+  fallback: AuthStatusSnapshot,
+): AuthStatusSnapshot {
+  if (!payload || typeof payload !== 'object') {
+    return fallback;
+  }
+  const auth = payload.auth ?? {};
+  const backend: AuthBackend = isAuthBackend(auth.backend) ? auth.backend : fallback.backend;
+  return {
+    configured: Boolean(auth.configured),
+    backend,
+    envPath:
+      typeof payload.env_path === 'string' && payload.env_path.length > 0
+        ? payload.env_path
+        : fallback.envPath,
+    envExists: typeof payload.env_exists === 'boolean' ? payload.env_exists : fallback.envExists,
+    source: typeof auth.source === 'string' ? auth.source : undefined,
+    project: typeof auth.project === 'string' ? auth.project : fallback.project,
+    location:
+      typeof auth.location === 'string' && auth.location.length > 0
+        ? auth.location
+        : (fallback.location ?? 'global'),
+    detail:
+      typeof auth.detail === 'string' && auth.detail.length > 0
+        ? auth.detail
+        : fallback.detail,
+  };
+}
+
+function renderToast(): void {
+  toastMountEl.innerHTML = state.toast
+    ? `<div class="dr-toast" role="status">${esc(state.toast)}</div>`
+    : '';
 }
 
 function showToast(msg: string): void {
   state.toast = msg;
-  render();
+  renderToast();
   if (state.toastTimer) window.clearTimeout(state.toastTimer);
   state.toastTimer = window.setTimeout(() => {
     state.toast = '';
-    render();
+    renderToast();
   }, 3200);
 }
+
+function updateModelDatalist(): void {
+  modelDatalistEl.innerHTML = state.liveModels
+    .map((m) => `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`)
+    .join('');
+}
+
+// ---------------------------------------------------------------------------
+// Kit Auth Setup Controller & Settings Dialog
+// ---------------------------------------------------------------------------
+
+const initialAuthStatus: AuthStatusSnapshot = {
+  configured: false,
+  backend: 'none',
+  envPath: isHosted
+    ? '~/.gemini/antigravity/plugin_data/dreams/.env'
+    : 'Pending host connection...',
+  envExists: false,
+  project: '',
+  location: 'global',
+  detail: 'AI authentication is not configured.',
+};
+
+const authController: AuthSetupController = new AuthSetupController({
+  status: initialAuthStatus,
+  open: false,
+  allowDismiss: false,
+  bridge: {
+    configureEnterpriseAuth: async ({ project, location }) => {
+      const result = await callAppTool('app_configure_enterprise_auth', {
+        project,
+        location,
+      });
+      if (result.isError) {
+        throw new Error(extractToolText(result) || 'Could not save Enterprise settings.');
+      }
+      const status = toAuthStatusSnapshot(
+        extractPayload<ServerSettingsPayload>(result) ?? undefined,
+        authController.getSnapshot().status,
+      );
+      return {
+        status,
+        message: 'Saved project and location. Select Test to verify access.',
+      };
+    },
+    refreshAuth: async ({ expected_backend }) => {
+      const result = await callAppTool('app_refresh_auth', {
+        expected_backend,
+      });
+      if (result.isError) {
+        const message = extractToolText(result) || 'Authentication verification failed.';
+        let latest: AuthStatusSnapshot = authController.getSnapshot().status;
+        try {
+          const settingsRes = await callAppTool('app_get_settings');
+          if (!settingsRes.isError) {
+            const payload = extractPayload<ServerSettingsPayload>(settingsRes);
+            if (payload) {
+              latest = toAuthStatusSnapshot(payload, latest);
+            }
+          }
+        } catch {
+          // Keep last known status when follow-up settings fetch fails.
+        }
+        return {
+          ok: false,
+          status: latest,
+          message,
+        };
+      }
+      const status = toAuthStatusSnapshot(
+        extractPayload<ServerSettingsPayload>(result) ?? undefined,
+        authController.getSnapshot().status,
+      );
+      const ok = Boolean(status.configured && status.backend === expected_backend);
+      if (ok) {
+        void loadLiveModels();
+      }
+      return {
+        ok,
+        status,
+        message: ok
+          ? expected_backend === 'gemini_enterprise'
+            ? 'Connection verified. Select Continue to proceed.'
+            : 'API key verified. Select Continue to proceed.'
+          : status.detail || 'Authentication verification failed.',
+      };
+    },
+  },
+  onContinue: () => {
+    syncShell();
+    void hydrateWorkspaceData();
+  },
+  onDismiss: () => {
+    syncShell();
+  },
+});
+
+const authSetupView = createConfigureAISupportView({
+  controller: authController,
+});
+authSetupMount.appendChild(authSetupView.element);
+
+const settingsDialog = createSettingsDialog({
+  title: 'Settings',
+  mountParent: document.body,
+  onOpen: () => {
+    if (!state.settingsHydrated || authController.getSnapshot().authSetupOpen) {
+      settingsDialog.close();
+      return;
+    }
+    state.settingsDirty = false;
+    if (state.appConfig) {
+      syncAppConfigToState(state.appConfig, false);
+    }
+    renderSettingsPrefs();
+    void Promise.all([loadAppConfig(), refreshAuthSettingsSilent(), loadLiveModels()]);
+  },
+});
+
+let authCardNode: HTMLElement | null = null;
+const settingsPrefsEl = document.createElement('div');
+settingsPrefsEl.className = 'dr-settings-prefs';
+settingsDialog.body.appendChild(settingsPrefsEl);
+
+function openConfigureAISupport(): void {
+  const current = authController.getSnapshot().status;
+  authController.open({
+    allowDismiss: current.configured,
+    tab: current.backend === 'gemini_api' ? 'api_key' : 'enterprise',
+  });
+}
+
+function renderSettingsAuthCard(status: AuthStatusSnapshot): void {
+  const nextCard = renderAIAuthCard(status, () => {
+    settingsDialog.close();
+    openConfigureAISupport();
+  });
+  if (authCardNode && authCardNode.parentNode === settingsDialog.body) {
+    settingsDialog.body.replaceChild(nextCard, authCardNode);
+  } else {
+    settingsDialog.body.prepend(nextCard);
+  }
+  authCardNode = nextCard;
+}
+
+function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
+  if (!payload || typeof payload !== 'object') {
+    return;
+  }
+  const prev = authController.getSnapshot();
+  const nextStatus = toAuthStatusSnapshot(payload, prev.status);
+  suppressAuthSync = true;
+  try {
+    authController.receiveStatusUpdate(nextStatus);
+    if (!initialAuthHydrated) {
+      initialAuthHydrated = true;
+      if (!nextStatus.configured) {
+        authController.open({
+          allowDismiss: false,
+          tab: nextStatus.backend === 'gemini_api' ? 'api_key' : 'enterprise',
+        });
+      }
+    }
+  } finally {
+    suppressAuthSync = false;
+  }
+  syncShell();
+}
+
+function isAuthGreen(): boolean {
+  return Boolean(authController.getSnapshot().status.configured);
+}
+
+authController.subscribe(() => {
+  if (!suppressAuthSync) {
+    syncShell();
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Data loaders & mutations
 // ---------------------------------------------------------------------------
 
-function syncSettingsToState(s: SettingsInfo | null): void {
-  if (!s) return;
-  state.settings = s;
-  state.bootError = '';
-  if (typeof s.schedule_hour === 'number' && s.schedule_hour >= 0 && s.schedule_hour <= 23) {
-    state.scheduleHour = s.schedule_hour;
+function isSettingsFormFocused(): boolean {
+  return Boolean(document.activeElement && settingsPrefsEl.contains(document.activeElement));
+}
+
+function settingsConfigChanged(prev: AppConfigInfo | null, next: AppConfigInfo): boolean {
+  if (!prev) return true;
+  const pc = prev.config;
+  const nc = next.config;
+  return (
+    (prev.okf_dir || '') !== (next.okf_dir || '') ||
+    (prev.brain_dir || '') !== (next.brain_dir || '') ||
+    (pc?.default_model || '') !== (nc?.default_model || '') ||
+    (pc?.nap_model || '') !== (nc?.nap_model || '') ||
+    (pc?.default_thinking_level || '') !== (nc?.default_thinking_level || '') ||
+    (pc?.nap_thinking_level || '') !== (nc?.nap_thinking_level || '') ||
+    (pc?.deep_research_agent || '') !== (nc?.deep_research_agent || '') ||
+    (pc?.projects_dir || '') !== (nc?.projects_dir || '')
+  );
+}
+
+function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): void {
+  if (!cfg) return;
+  state.appConfig = cfg;
+  if (typeof cfg.schedule_hour === 'number' && cfg.schedule_hour >= 0 && cfg.schedule_hour <= 23) {
+    state.scheduleHour = cfg.schedule_hour;
   }
-  if (typeof s.schedule_minute === 'number' && s.schedule_minute >= 0 && s.schedule_minute <= 59) {
-    state.scheduleMinute = s.schedule_minute;
+  if (
+    typeof cfg.schedule_minute === 'number' &&
+    cfg.schedule_minute >= 0 &&
+    cfg.schedule_minute <= 59
+  ) {
+    state.scheduleMinute = cfg.schedule_minute;
   }
-  const c = s.config;
-  if (c) {
+  const c = cfg.config;
+  if (c && !preserveForm) {
     state.settingsForm = {
       default_model: c.default_model || '',
       nap_model: c.nap_model || '',
@@ -476,185 +807,40 @@ function syncSettingsToState(s: SettingsInfo | null): void {
       projects_dir: c.projects_dir || '',
     };
   }
-  if (!state.authSetupOpen) {
-    state.authSavedProject = s.auth?.project || '';
-    state.authSavedLocation = s.auth?.location || 'global';
-    if (!state.authSetupProject && s.auth?.project) {
-      state.authSetupProject = s.auth.project;
-    }
-    if (s.auth?.location && state.authSetupLocation === 'global') {
-      state.authSetupLocation = s.auth.location;
-    }
-  }
 }
 
-function isAuthGreen(): boolean {
-  return Boolean(state.settings && state.settings.env_exists && state.settings.auth?.configured);
-}
-
-function isAuthGateActive(): boolean {
-  if (state.authSetupOpen) return true;
-  if (!state.settings) return false;
-  return !isAuthGreen();
-}
-
-function isEnterpriseDirty(): boolean {
-  if (state.authSetupMode !== 'enterprise') return false;
-  return (
-    state.authSetupProject.trim() !== state.authSavedProject ||
-    (state.authSetupLocation.trim() || 'global') !== state.authSavedLocation
-  );
-}
-
-function syncEnterpriseAuthInputsDOM(root: HTMLElement): void {
-  state.authVerifiedBackend = '';
-  state.authSetupSuccess = '';
-  state.authSetupError = '';
-  const dirty = isEnterpriseDirty();
-  const continueBtn = root.querySelector<HTMLButtonElement>('#dr-auth-continue');
-  if (continueBtn) continueBtn.disabled = true;
-  const testBtn = root.querySelector<HTMLButtonElement>('#dr-auth-test');
-  if (testBtn) testBtn.disabled = state.authSetupBusy || dirty;
-  const hint = root.querySelector<HTMLElement>('#dr-auth-dirty-hint');
-  if (hint) hint.hidden = !dirty;
-  root.querySelector('#dr-auth-status-banner')?.remove();
-}
-
-function openAuthSetupScreen(): void {
-  const dlg = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
-  if (dlg?.open) dlg.close();
-  const s = state.settings;
-  state.authSetupMode = s?.auth?.backend === 'gemini_api' ? 'api_key' : 'enterprise';
-  state.authVerifiedBackend = '';
-  state.authSavedProject = s?.auth?.project || '';
-  state.authSavedLocation = s?.auth?.location || 'global';
-  state.authSetupProject = state.authSavedProject;
-  state.authSetupLocation = state.authSavedLocation;
-  state.authModifiedInSession = false;
-  state.authSetupError = '';
-  state.authSetupSuccess = '';
-  state.authSetupOpen = true;
-  render();
-}
-
-async function saveEnterpriseAuth(): Promise<void> {
-  const project = state.authSetupProject.trim();
-  const location = state.authSetupLocation.trim() || 'global';
-  state.authVerifiedBackend = '';
-  if (!project) {
-    state.authSetupError = 'Enter a Google Cloud Project ID.';
-    state.authSetupSuccess = '';
-    render();
-    return;
-  }
-  state.authSetupOpen = true;
-  state.authSetupBusy = true;
-  state.authSetupError = '';
-  state.authSetupSuccess = '';
-  render();
+async function refreshAuthSettingsSilent(): Promise<void> {
+  if (!connected) return;
   try {
-    const updated = await callTool<SettingsInfo>('app_configure_enterprise_auth', {
-      project,
-      location,
-    });
-    if (updated) {
-      syncSettingsToState(updated);
-    } else {
-      await loadSettings();
+    const res = await callAppTool('app_get_settings');
+    if (!res.isError) {
+      const payload = extractPayload<ServerSettingsPayload>(res);
+      if (payload) {
+        applyServerSettings(payload);
+      }
     }
-    state.authSavedProject = project;
-    state.authSavedLocation = location;
-    state.authSetupProject = project;
-    state.authSetupLocation = location;
-    state.authModifiedInSession = true;
-    state.authVerifiedBackend = '';
-    state.authSetupError = '';
-    state.authSetupSuccess = `Saved ${project} (${location}). Click Test to verify credentials.`;
-  } catch (err) {
-    state.authSetupError = errorText(err);
-  } finally {
-    state.authSetupBusy = false;
-    render();
+  } catch {
+    // Keep existing auth status if silent refresh fails.
   }
 }
 
-async function testEnterpriseAuth(): Promise<void> {
-  if (isEnterpriseDirty()) return;
-  state.authSetupOpen = true;
-  state.authSetupBusy = true;
-  state.authVerifiedBackend = '';
-  state.authSetupError = '';
-  state.authSetupSuccess = '';
-  render();
+async function loadAppConfig(): Promise<void> {
   try {
-    const updated = await callTool<SettingsInfo>('app_refresh_auth', {
-      expected_backend: 'gemini_enterprise',
-    });
-    if (updated) {
-      syncSettingsToState(updated);
-    } else {
-      await loadSettings();
-    }
-    if (isAuthGreen() && state.settings?.auth?.backend === 'gemini_enterprise') {
-      const proj = state.settings.auth.project || state.authSetupProject.trim();
-      const loc = state.settings.auth.location || state.authSetupLocation.trim() || 'global';
-      state.authSavedProject = proj;
-      state.authSavedLocation = loc;
-      state.authModifiedInSession = false;
-      state.authVerifiedBackend = 'gemini_enterprise';
-      state.authSetupError = '';
-      state.authSetupSuccess = `Connected to Gemini Enterprise (${proj} / ${loc}).`;
-      void loadLiveModels();
-    } else {
-      state.authVerifiedBackend = '';
-      state.authSetupError =
-        state.settings?.auth?.detail ||
-        'Gemini Enterprise credentials could not be verified.';
+    const prevCfg = state.appConfig;
+    const cfg = await callTool<AppConfigInfo>('app_get_app_config');
+    if (cfg) {
+      const preserveForm =
+        settingsDialog.dialog.open && (state.settingsDirty || isSettingsFormFocused());
+      const changed = settingsConfigChanged(prevCfg, cfg);
+      syncAppConfigToState(cfg, preserveForm);
+      if (!preserveForm && changed) {
+        renderSettingsPrefs();
+      }
     }
   } catch (err) {
-    state.authVerifiedBackend = '';
-    state.authSetupError = errorText(err);
-  } finally {
-    state.authSetupBusy = false;
-    render();
+    showToast(`App config check failed: ${errorText(err)}`);
   }
-}
-
-async function refreshAuthFromDisk(): Promise<void> {
-  state.authSetupOpen = true;
-  state.authSetupBusy = true;
-  state.authVerifiedBackend = '';
-  state.authSetupError = '';
-  state.authSetupSuccess = '';
   render();
-  try {
-    const updated = await callTool<SettingsInfo>('app_refresh_auth', {
-      expected_backend: 'gemini_api',
-    });
-    if (updated) {
-      syncSettingsToState(updated);
-    } else {
-      await loadSettings();
-    }
-    if (isAuthGreen() && state.settings?.auth?.backend === 'gemini_api') {
-      state.authModifiedInSession = false;
-      state.authVerifiedBackend = 'gemini_api';
-      state.authSetupError = '';
-      state.authSetupSuccess = 'Connected with Gemini Developer API key.';
-      void loadLiveModels();
-    } else {
-      state.authVerifiedBackend = '';
-      state.authSetupError =
-        state.settings?.auth?.detail ||
-        `No valid API key found in ${state.settings?.env_path || '.env'}. Save the file and click Refresh again.`;
-    }
-  } catch (err) {
-    state.authVerifiedBackend = '';
-    state.authSetupError = errorText(err);
-  } finally {
-    state.authSetupBusy = false;
-    render();
-  }
 }
 
 async function loadLiveModels(): Promise<void> {
@@ -662,6 +848,7 @@ async function loadLiveModels(): Promise<void> {
     const res = await callTool<{ models?: ModelInfo[] }>('app_list_models');
     if (res?.models) {
       state.liveModels = res.models;
+      updateModelDatalist();
     }
   } catch {
     // Offline or unauthenticated: free-text model inputs continue working cleanly.
@@ -682,6 +869,73 @@ async function loadMemoryGraph(): Promise<void> {
   }
 }
 
+function formatJobLogs(logs: JobLogEntry[] | undefined, dropped?: number): string[] {
+  const out: string[] = [];
+  if (dropped && dropped > 0) {
+    out.push(`... (${dropped} earlier log lines omitted)`);
+  }
+  if (Array.isArray(logs)) {
+    for (const entry of logs) {
+      if (typeof entry === 'string') {
+        out.push(entry);
+      } else if (entry && typeof entry === 'object') {
+        const msg = entry.message ?? '';
+        if (entry.timestamp) {
+          const d = new Date(entry.timestamp);
+          const ts = Number.isNaN(d.getTime())
+            ? entry.timestamp
+            : `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+          out.push(`[${ts}] ${msg}`);
+        } else {
+          out.push(msg);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function jobSnapshotToRunState(
+  job: JobSnapshot,
+  fallbackStep = '',
+  fallbackMessage = '',
+): RunState {
+  const meta = job.meta;
+  const step = job.stage || meta?.step || job.kind || fallbackStep || 'routine';
+  const status = job.state === 'succeeded' ? 'completed' : job.state;
+  const progressText =
+    typeof meta?.current === 'number' && typeof meta?.total === 'number' && meta.total > 0
+      ? `${meta.current}/${meta.total}`
+      : '';
+  const message =
+    meta?.message ||
+    progressText ||
+    job.error ||
+    (status === 'running' ? fallbackMessage || 'in progress...' : status);
+  return {
+    run_id: job.id,
+    step,
+    status,
+    current: meta?.current,
+    total: meta?.total,
+    message,
+    started_at: job.started_at,
+    finished_at: job.finished_at,
+    error: job.error,
+    logs: formatJobLogs(job.logs, job.dropped_logs),
+  };
+}
+
+function extractDigResultPath(job?: JobSnapshot): string {
+  if (job?.meta?.result_path) return job.meta.result_path;
+  if (job?.result && typeof job.result === 'object') {
+    const r = job.result as { target_rel_path?: string; result_path?: string };
+    if (r.target_rel_path) return r.target_rel_path;
+    if (r.result_path) return r.result_path;
+  }
+  return '';
+}
+
 async function startDigDeeper(relPath: string): Promise<void> {
   try {
     const args: Record<string, unknown> = {
@@ -690,16 +944,21 @@ async function startDigDeeper(relPath: string): Promise<void> {
     };
     if (state.digDeeperModel.trim()) args.model = state.digDeeperModel.trim();
     if (state.digDeeperFocus.trim()) args.focus = state.digDeeperFocus.trim();
-    const res = await callTool<RunState & { target_rel_path?: string }>('app_dig_deeper', args);
-    state.digDeeperResultPath = res?.target_rel_path || '';
-    state.runState = {
-      run_id: res?.run_id || '',
-      step: 'dig_deeper',
-      status: res?.status || 'running',
-      message: res?.message || 'Digging deeper...',
-      started_at: new Date().toISOString(),
-      logs: res?.logs || [],
-    };
+    const res = await callTool<RunStepResponse>('app_dig_deeper', args);
+    const fallbackMessage = res?.message || 'Digging deeper...';
+    state.activeJobId = res?.job?.id || res?.run_id || '';
+    state.activeJobKind = res?.job?.kind || 'dig_deeper';
+    state.digDeeperResultPath = extractDigResultPath(res?.job);
+    state.runState = res?.job
+      ? jobSnapshotToRunState(res.job, res.step || 'dig_deeper', fallbackMessage)
+      : {
+          run_id: res?.run_id || '',
+          step: res?.step || 'dig_deeper',
+          status: res?.status || 'running',
+          message: fallbackMessage,
+          started_at: res?.started_at || new Date().toISOString(),
+          logs: [],
+        };
     startRunPolling();
     showToast('Started deep dive');
   } catch (err) {
@@ -708,28 +967,17 @@ async function startDigDeeper(relPath: string): Promise<void> {
   render();
 }
 
-async function loadSettings(): Promise<void> {
-  try {
-    const s = await callTool<SettingsInfo>('app_get_settings');
-    syncSettingsToState(s);
-    renderSettingsBody();
-  } catch (err) {
-    showToast(`Settings check failed: ${errorText(err)}`);
-  }
-  render();
+function hasManifest(cfg: AppConfigInfo | null): boolean {
+  if (!cfg) return true;
+  return Boolean(cfg.manifest_exists);
 }
 
-function hasManifest(s: SettingsInfo | null): boolean {
-  if (!s) return true;
-  return Boolean(s.manifest_exists);
-}
-
-function isScheduleEnabled(s: SettingsInfo | null): boolean {
-  if (!s) return false;
-  if (typeof s.schedule_configured === 'boolean') {
-    return s.schedule_configured;
+function isScheduleEnabled(cfg: AppConfigInfo | null): boolean {
+  if (!cfg) return false;
+  if (typeof cfg.schedule_configured === 'boolean') {
+    return cfg.schedule_configured;
   }
-  const st = (s.schedule_status || '').toLowerCase();
+  const st = (cfg.schedule_status || '').toLowerCase();
   if (st.includes('not installed') || st.includes('not configured')) {
     return false;
   }
@@ -746,15 +994,16 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
       minute: state.scheduleMinute,
     });
     const nextConfigured =
-      typeof res?.schedule_configured === 'boolean'
-        ? res.schedule_configured
-        : enabled;
-    if (state.settings) {
-      state.settings.schedule_configured = nextConfigured;
-      state.settings.schedule_hour = state.scheduleHour;
-      state.settings.schedule_minute = state.scheduleMinute;
+      typeof res?.schedule_configured === 'boolean' ? res.schedule_configured : enabled;
+    if (state.appConfig) {
+      state.appConfig.schedule_configured = nextConfigured;
+      state.appConfig.schedule_hour = res?.schedule_hour ?? state.scheduleHour;
+      state.appConfig.schedule_minute = res?.schedule_minute ?? state.scheduleMinute;
+      if (res?.schedule_status) state.appConfig.schedule_status = res.schedule_status;
+      if (res?.schedule_backend) state.appConfig.schedule_backend = res.schedule_backend;
+      if (res?.schedule_path) state.appConfig.schedule_path = res.schedule_path;
     }
-    await loadSettings();
+    await loadAppConfig();
     showToast(
       res?.message ||
         (nextConfigured
@@ -771,11 +1020,11 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
 
 async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
   state.settingsSaving = true;
-  renderSettingsBody();
+  renderSettingsPrefs();
   try {
     const skillPrompt =
       overrideSkillPrompt !== undefined ? overrideSkillPrompt : state.skillPromptCustom;
-    const updated = await callTool<SettingsInfo>('app_save_settings', {
+    const updated = await callTool<AppConfigInfo>('app_save_settings', {
       default_model: state.settingsForm.default_model.trim(),
       nap_model: state.settingsForm.nap_model.trim(),
       default_thinking_level: state.settingsForm.default_thinking_level,
@@ -784,10 +1033,11 @@ async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
       projects_dir: state.settingsForm.projects_dir.trim(),
       skill_preview_prompt: skillPrompt,
     });
+    state.settingsDirty = false;
     if (updated) {
-      syncSettingsToState(updated);
+      syncAppConfigToState(updated, false);
     } else {
-      await loadSettings();
+      await loadAppConfig();
     }
     if (overrideSkillPrompt === undefined) {
       showToast('Settings saved and applied');
@@ -796,13 +1046,8 @@ async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
     showToast(`Save settings failed: ${errorText(err)}`);
   } finally {
     state.settingsSaving = false;
+    renderSettingsPrefs();
     render();
-    if (overrideSkillPrompt === undefined) {
-      const dlg = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
-      if (dlg && !dlg.open) {
-        dlg.showModal();
-      }
-    }
   }
 }
 
@@ -811,9 +1056,8 @@ function pad2(n: number): string {
 }
 
 async function loadRoutine(): Promise<void> {
-  let settingsErr = '';
   try {
-    const [routineData, settingsData, draftsData] = await Promise.all([
+    const [routineData, appCfgData, draftsData] = await Promise.all([
       callTool<{
         pipeline?: PipelineConfig;
         run_state?: RunState;
@@ -822,8 +1066,8 @@ async function loadRoutine(): Promise<void> {
         showToast(`Failed to load routine: ${errorText(err)}`);
         return null;
       }),
-      callTool<SettingsInfo>('app_get_settings').catch((err) => {
-        settingsErr = errorText(err);
+      callTool<AppConfigInfo>('app_get_app_config').catch((err) => {
+        showToast(`Failed to load app config: ${errorText(err)}`);
         return null;
       }),
       callTool<SkillDraftsPayload>('app_list_skill_drafts').catch(() => null),
@@ -835,31 +1079,63 @@ async function loadRoutine(): Promise<void> {
     if (routineData?.default_prompts) {
       state.defaultPrompts = routineData.default_prompts;
     }
-    if (routineData?.run_state) {
+    if (routineData?.run_state && !state.activeJobId) {
       state.runState = routineData.run_state;
-      if (routineData.run_state.status === 'running') {
-        startRunPolling();
-      }
     }
-    if (settingsData) {
-      state.bootError = '';
-      syncSettingsToState(settingsData);
-    } else if (settingsErr) {
-      state.bootError = settingsErr;
-    } else if (!state.settings) {
-      state.bootError = 'Configuration check returned an empty response.';
+    if (appCfgData && !settingsDialog.dialog.open) {
+      syncAppConfigToState(appCfgData);
+      renderSettingsPrefs();
     }
     if (draftsData) {
       applySkillDraftsPayload(draftsData);
     }
+    await pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running');
   } catch (err) {
-    const msg = errorText(err);
-    if (!state.settings) {
-      state.bootError = msg;
-    }
-    showToast(`Failed to load routine: ${msg}`);
+    showToast(`Failed to load routine: ${errorText(err)}`);
   }
   render();
+}
+
+async function hydrateWorkspaceData(): Promise<void> {
+  if (!connected || !isAuthGreen()) return;
+  await loadRoutine();
+  if (state.tab === 'memory') {
+    await loadMemoryAndStats();
+    if (state.pendingCard) {
+      const cardPath = state.pendingCard;
+      state.pendingCard = '';
+      await openCard(cardPath);
+    }
+  } else if (state.tab === 'skills') {
+    await loadSkillDrafts();
+  }
+}
+
+async function bootHydration(): Promise<void> {
+  if (!connected) return;
+  try {
+    const res = await callAppTool('app_get_settings');
+    if (res.isError) {
+      throw new Error(extractToolText(res) || 'Failed to load AI settings.');
+    }
+    const payload = extractPayload<ServerSettingsPayload>(res);
+    if (!payload) {
+      throw new Error('Configuration check returned an empty response.');
+    }
+    state.bootError = '';
+    state.settingsHydrated = true;
+    applyServerSettings(payload);
+    if (isAuthGreen()) {
+      if (!state.bootstrapped) {
+        state.bootstrapped = true;
+        state.lastOpenSignature = `${state.tab}|${state.territoryFilter}|${state.pendingCard}`;
+      }
+      await hydrateWorkspaceData();
+    }
+  } catch (err) {
+    state.bootError = errorText(err);
+    syncShell();
+  }
 }
 
 function applySkillDraftsPayload(data: SkillDraftsPayload): void {
@@ -921,6 +1197,8 @@ async function runStep(stepId: string): Promise<void> {
     }
   }
   const optimisticStart = new Date().toISOString();
+  state.activeJobId = '';
+  state.activeJobKind = stepId;
   state.runState = {
     run_id: '',
     step: stepId,
@@ -933,16 +1211,21 @@ async function runStep(stepId: string): Promise<void> {
   render();
 
   try {
-    const res = await callTool<RunState>('app_run_step', { step: stepId });
-    state.runState = {
-      run_id: res?.run_id || '',
-      step: res?.step || stepId,
-      status: res?.status || 'running',
-      message: res?.message || `Starting ${stepId}...`,
-      started_at: res?.started_at || optimisticStart,
-      error: undefined,
-      logs: res?.logs || [],
-    };
+    const res = await callTool<RunStepResponse>('app_run_step', { step: stepId });
+    const fallbackMessage = res?.message || state.runState?.message || `Starting ${stepId}...`;
+    state.activeJobId = res?.job?.id || res?.run_id || '';
+    state.activeJobKind = res?.job?.kind || stepId;
+    state.runState = res?.job
+      ? jobSnapshotToRunState(res.job, res.step || stepId, fallbackMessage)
+      : {
+          run_id: res?.run_id || '',
+          step: res?.step || stepId,
+          status: res?.status || 'running',
+          message: fallbackMessage,
+          started_at: res?.started_at || optimisticStart,
+          error: undefined,
+          logs: [],
+        };
     startRunPolling();
     showToast(
       stepId === 'all'
@@ -964,7 +1247,21 @@ async function runStep(stepId: string): Promise<void> {
 
 async function cancelRun(): Promise<void> {
   try {
-    await callTool('app_cancel_run');
+    let jobId = state.activeJobId || state.runState?.run_id || '';
+    if (!jobId) {
+      const listRes = await callTool<{ jobs?: JobSnapshot[] }>('app_list_jobs');
+      const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
+      jobId = jobs.find((j) => j.state === 'running')?.id || '';
+    }
+    if (!jobId) {
+      showToast('No active job to cancel');
+      return;
+    }
+    state.activeJobId = jobId;
+    const snap = await callTool<JobSnapshot>('app_cancel_job', { id: jobId });
+    if (snap && typeof snap.id === 'string') {
+      state.runState = jobSnapshotToRunState(snap, state.runState?.step || '');
+    }
     showToast('Cancellation requested');
     await pollRunStatusOnce();
   } catch (err) {
@@ -986,13 +1283,45 @@ function stopRunPolling(): void {
   }
 }
 
-async function pollRunStatusOnce(): Promise<void> {
+async function pollRunStatusOnce(discover = false): Promise<void> {
+  if (!connected || state.pollInFlight) return;
+  state.pollInFlight = true;
   try {
-    const st = await callTool<RunState>('app_get_run_status');
-    if (!st) return;
     const wasRunning = state.runState?.status === 'running';
     const prevStep = state.runState?.step || '';
+
+    let targetJobId = state.activeJobId;
+    if (!targetJobId || discover) {
+      const listRes = await callTool<{ jobs?: JobSnapshot[] }>('app_list_jobs');
+      const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
+      const runningJob = jobs.find((j) => j.state === 'running');
+      if (runningJob) {
+        targetJobId = runningJob.id;
+      } else if (targetJobId && jobs.some((j) => j.id === targetJobId)) {
+        // Keep tracking the known terminal job while it remains in the registry.
+      } else if (jobs.length > 0) {
+        targetJobId = jobs[0].id;
+      } else {
+        state.activeJobId = '';
+        stopRunPolling();
+        return;
+      }
+    }
+
+    state.activeJobId = targetJobId;
+    const snap = await callTool<JobSnapshot>('app_job_status', { id: targetJobId });
+    if (!snap || typeof snap.id !== 'string') return;
+
+    if (snap.kind) state.activeJobKind = snap.kind;
+    const resultPath = extractDigResultPath(snap);
+    if (resultPath) state.digDeeperResultPath = resultPath;
+
+    const nextStep = snap.stage || snap.meta?.step || snap.kind || prevStep;
+    const prevMsg =
+      wasRunning && nextStep === prevStep ? (state.runState?.message || '') : '';
+    const st = jobSnapshotToRunState(snap, prevStep, prevMsg);
     state.runState = st;
+
     if (st.status !== 'running') {
       stopRunPolling();
       if (wasRunning) {
@@ -1005,6 +1334,9 @@ async function pollRunStatusOnce(): Promise<void> {
       }
       return;
     }
+
+    startRunPolling();
+
     // Whenever the active step transitions (e.g. map -> spatial), silently
     // refresh pipeline.steps in-place so completed stages turn green right away
     // without rewriting innerHTML or disturbing scroll/focus.
@@ -1028,6 +1360,8 @@ async function pollRunStatusOnce(): Promise<void> {
     patchLiveRunDOM();
   } catch {
     stopRunPolling();
+  } finally {
+    state.pollInFlight = false;
   }
 }
 
@@ -1264,35 +1598,20 @@ async function deleteAllInCurrentLayer(): Promise<void> {
   }
 }
 
-async function openSettings(): Promise<void> {
-  const dlg = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
-  if (dlg && !dlg.open) {
-    dlg.showModal();
-  }
-  try {
-    const [s] = await Promise.all([
-      callTool<SettingsInfo>('app_get_settings'),
-      loadLiveModels(),
-    ]);
-    syncSettingsToState(s);
-    render();
-    const reopened = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
-    if (reopened && !reopened.open) {
-      reopened.showModal();
-    }
-  } catch (err) {
-    showToast(`Settings check failed: ${errorText(err)}`);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Idempotent open handler (guards ontoolinput / ontoolresult double-open race)
 // ---------------------------------------------------------------------------
 
 function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
-  const tab = typeof args?.tab === 'string' ? args.tab.toLowerCase() : '';
-  const territory = typeof args?.territory === 'string' ? args.territory : '';
-  const card = typeof args?.card === 'string' ? args.card : '';
+  const rawTab = typeof args?.tab === 'string' ? args.tab.trim().toLowerCase() : '';
+  const territory = typeof args?.territory === 'string' ? args.territory.trim() : '';
+  const card = typeof args?.card === 'string' ? args.card.trim() : '';
+  const tab: ActiveTab =
+    rawTab === 'skills'
+      ? 'skills'
+      : rawTab === 'memory' || rawTab === 'triage' || Boolean(card) || Boolean(territory)
+        ? 'memory'
+        : 'routine';
   const sig = `${tab}|${territory}|${card}`;
 
   if (state.bootstrapped && sig === state.lastOpenSignature) {
@@ -1301,55 +1620,40 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
   state.lastOpenSignature = sig;
   state.bootstrapped = true;
 
-  if (tab === 'skills') {
-    state.tab = 'skills';
-  } else if (tab === 'memory' || tab === 'triage' || card || territory) {
-    state.tab = 'memory';
-  } else if (tab === 'routine') {
-    state.tab = 'routine';
-  }
+  state.tab = tab;
   if (territory) {
     state.territoryFilter = territory;
   }
+  if (card) {
+    state.pendingCard = card;
+  }
 
-  void loadRoutine();
-  if (state.tab === 'memory') {
-    void loadMemoryAndStats().then(() => {
-      if (card) void openCard(card);
-    });
+  if (connected && state.settingsHydrated && isAuthGreen()) {
+    void hydrateWorkspaceData();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Host Theme & ext-apps v2 wiring (register handlers BEFORE connect!)
+// ext-apps v2 wiring (register handlers BEFORE connectAndBindTheme!)
 // ---------------------------------------------------------------------------
-
-function applyThemeContext(ctx: ReturnType<App['getHostContext']>): void {
-  if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.dataset.theme = ctx.theme;
-  }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
-  }
-}
 
 app.addEventListener('toolinput', ({ arguments: args }) => {
   applyInitialOpenArgs(args as Record<string, unknown> | undefined);
 });
 
 app.addEventListener('toolresult', (result) => {
-  const payload = extractPayload<{ tab?: string; territory?: string; card?: string }>(result);
-  if (payload) {
-    applyInitialOpenArgs(payload as Record<string, unknown>);
-  } else if (!state.bootstrapped) {
-    applyInitialOpenArgs({});
+  try {
+    const payload = extractPayload<{ tab?: string; territory?: string; card?: string }>(result);
+    if (payload) {
+      applyInitialOpenArgs(payload as Record<string, unknown>);
+    } else if (!state.bootstrapped) {
+      applyInitialOpenArgs({});
+    }
+  } catch {
+    if (!state.bootstrapped) {
+      applyInitialOpenArgs({});
+    }
   }
-});
-
-app.addEventListener('hostcontextchanged', (ctx) => {
-  applyThemeContext(ctx);
 });
 
 // ---------------------------------------------------------------------------
@@ -1368,112 +1672,143 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function render(): void {
-  const root = document.getElementById('app');
-  if (!root) return;
+function isAuthGateVisible(): boolean {
+  return initialAuthHydrated && state.settingsHydrated && authController.getSnapshot().authSetupOpen;
+}
 
-  const viewKey = `${state.settings ? 'ready' : state.bootError ? 'boot-err' : 'boot'}|${isAuthGateActive() ? 'auth' : state.tab}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
-  const prevCanvas = root.querySelector<HTMLElement>('.dr-canvas');
+function renderHeader(): void {
+  const showWorkspaceControls =
+    initialAuthHydrated && state.settingsHydrated && !isAuthGateVisible();
+  const skillCount = state.skillDrafts.length + state.skillCandidates.length;
+  const headerKey = `${showWorkspaceControls ? 'ws' : 'minimal'}|${state.tab}|${skillCount}`;
+  if (state.lastHeaderKey === headerKey) {
+    return;
+  }
+  state.lastHeaderKey = headerKey;
+
+  headerEl.innerHTML = `
+    <div class="dr-brand">
+      ${dreamsLogoSVG('dr-sticker-halo-top')}
+      <span class="dr-title">Dreams</span>
+    </div>
+    ${
+      showWorkspaceControls
+        ? `
+      <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
+        <button class="dr-tab" role="tab" data-action="tab-routine" aria-selected="${state.tab === 'routine'}">Routine</button>
+        <button class="dr-tab" role="tab" data-action="tab-memory" aria-selected="${state.tab === 'memory'}">Memory</button>
+        <button class="dr-tab" role="tab" data-action="tab-skills" aria-selected="${state.tab === 'skills'}">Skills${skillCount > 0 ? `<span class="dr-tab-badge">${skillCount}</span>` : ''}</button>
+      </div>
+      <div class="dr-header-actions">
+        <button class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
+          ${ICON_REFRESH}
+          <span class="dr-tooltip">Refresh</span>
+        </button>
+        <button class="dr-icon-btn" data-action="settings" aria-label="Settings">
+          ${ICON_SETTINGS}
+          <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
+        </button>
+      </div>
+    `
+        : `<div></div>`
+    }
+  `;
+
+  headerEl.querySelector('[data-action="tab-routine"]')?.addEventListener('click', () => {
+    state.tab = 'routine';
+    render();
+    void loadRoutine();
+  });
+  headerEl.querySelector('[data-action="tab-memory"]')?.addEventListener('click', () => {
+    if (state.tab !== 'memory') {
+      state.selectedRelPath = '';
+      state.selectedCard = null;
+    }
+    state.tab = 'memory';
+    render();
+    void loadMemoryAndStats();
+    void loadSkillDrafts();
+  });
+  headerEl.querySelector('[data-action="tab-skills"]')?.addEventListener('click', () => {
+    if (state.tab !== 'skills') {
+      state.selectedRelPath = '';
+      state.selectedCard = null;
+    }
+    state.tab = 'skills';
+    render();
+    void loadSkillDrafts();
+  });
+  headerEl.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
+    if (state.tab === 'routine') void loadRoutine();
+    else if (state.tab === 'memory') {
+      if (state.memoryViewMode !== 'list') void loadMemoryGraph();
+      else void loadMemoryAndStats();
+      void loadSkillDrafts();
+    } else void loadSkillDrafts();
+  });
+  headerEl.querySelector('[data-action="settings"]')?.addEventListener('click', () => {
+    settingsDialog.open();
+  });
+}
+
+function syncShell(): void {
+  const snap = authController.getSnapshot();
+  const showAuthGate = isAuthGateVisible();
+  authSetupMount.hidden = !showAuthGate;
+  appMainEl.hidden = showAuthGate;
+  renderHeader();
+  renderSettingsAuthCard(snap.status);
+  if (!showAuthGate) {
+    renderMain();
+  }
+}
+
+function render(): void {
+  renderHeader();
+  if (isAuthGateVisible()) {
+    authSetupMount.hidden = false;
+    appMainEl.hidden = true;
+    return;
+  }
+  authSetupMount.hidden = true;
+  appMainEl.hidden = false;
+  renderMain();
+}
+
+function renderMain(): void {
+  const viewKey = `${state.settingsHydrated ? 'ready' : state.bootError ? 'boot-err' : 'boot'}|${state.tab}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
+  const prevCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
   const prevScrollTop = prevCanvas ? prevCanvas.scrollTop : 0;
   const sameView = state.lastViewKey === viewKey;
   state.lastViewKey = viewKey;
 
   const isRunning = state.runState?.status === 'running';
-  const skillCount = state.skillDrafts.length + state.skillCandidates.length;
-  const authReady = isAuthGreen();
-  const authGate = isAuthGateActive();
-  const bootingSettings = state.settings === null;
+  const bootingSettings = !initialAuthHydrated || !state.settingsHydrated;
 
-  root.innerHTML = `
-    <header class="dr-header">
-      <div class="dr-brand">
-        ${dreamsLogoSVG('dr-sticker-halo-top')}
-        <span class="dr-title">Dreams</span>
-      </div>
-      ${
-        !bootingSettings && !authGate
-          ? `
-        <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
-          <button class="dr-tab" role="tab" data-action="tab-routine" aria-selected="${state.tab === 'routine'}">Routine</button>
-          <button class="dr-tab" role="tab" data-action="tab-memory" aria-selected="${state.tab === 'memory'}">Memory</button>
-          <button class="dr-tab" role="tab" data-action="tab-skills" aria-selected="${state.tab === 'skills'}">Skills${skillCount > 0 ? `<span class="dr-tab-badge">${skillCount}</span>` : ''}</button>
-        </div>
-        <div class="dr-header-actions">
-          <button class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
-            ${ICON_REFRESH}
-            <span class="dr-tooltip">Refresh</span>
-          </button>
-          <button class="dr-icon-btn" data-action="settings" aria-label="Settings">
-            ${ICON_SETTINGS}
-            <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
-          </button>
-        </div>
-      `
-          : authReady && !state.authModifiedInSession
-            ? `
-        <div class="dr-header-actions">
-          <button class="dr-btn" data-action="close-auth-setup">Back</button>
-        </div>
-      `
-            : `<div></div>`
-      }
-    </header>
+  appMainEl.innerHTML = `
+    ${bootingSettings ? '' : renderStrip(isRunning)}
 
-    ${bootingSettings || authGate ? '' : renderStrip(isRunning)}
-
-    <main class="dr-canvas ${!bootingSettings && !authGate && state.tab === 'memory' && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
+    <main class="dr-canvas ${!bootingSettings && state.tab === 'memory' && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
       ${
         bootingSettings
           ? state.bootError
             ? renderBootErrorScreen()
             : `<div class="dr-empty">Checking configuration...</div>`
-          : authGate
-            ? renderAuthSetupScreen()
-            : state.tab === 'routine'
-              ? renderRoutineTab(isRunning)
-              : state.tab === 'memory'
-                ? renderMemoryTab()
-                : renderSkillsTab()
+          : state.tab === 'routine'
+            ? renderRoutineTab(isRunning)
+            : state.tab === 'memory'
+              ? renderMemoryTab()
+              : renderSkillsTab()
       }
     </main>
 
-    ${bootingSettings || authGate ? '' : renderSelectionBar()}
-
-    <datalist id="dr-model-list">
-      ${state.liveModels
-        .map(
-          (m) =>
-            `<option value="${esc(m.id)}">${esc(m.display_name || m.id)}</option>`,
-        )
-        .join('')}
-    </datalist>
-
-    <dialog id="dr-settings-dialog" class="dr-dialog" closedby="any">
-      <div class="dr-dialog-head">
-        <div class="dr-brand">
-          ${dreamsLogoSVG('dr-sticker-halo-settings')}
-          <strong>Settings</strong>
-        </div>
-        <button class="dr-icon-btn" data-action="close-settings" aria-label="Close settings">
-          ${ICON_CLOSE}
-        </button>
-      </div>
-      <div id="dr-settings-body" class="dr-dialog-body"></div>
-      <div class="dr-dialog-foot">
-        <button class="dr-btn dr-btn-primary" data-action="save-settings" ${state.settingsSaving ? 'disabled' : ''}>
-          ${state.settingsSaving ? 'Saving...' : 'Save'}
-        </button>
-      </div>
-    </dialog>
-
-    ${state.toast ? `<div class="dr-toast" role="status">${esc(state.toast)}</div>` : ''}
+    ${bootingSettings ? '' : renderSelectionBar()}
   `;
 
-  renderSettingsBody();
-  bindEvents(root);
+  bindEvents(appMainEl);
 
   if (sameView && prevScrollTop > 0) {
-    const nextCanvas = root.querySelector<HTMLElement>('.dr-canvas');
+    const nextCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
     if (nextCanvas) {
       nextCanvas.scrollTop = prevScrollTop;
     }
@@ -1561,169 +1896,31 @@ function renderStrip(isRunning: boolean): string {
 
 function renderBootErrorScreen(): string {
   return `
-    <div class="dr-auth-wrap">
-      <section class="dr-card dr-auth-card" aria-label="Configuration error">
-        <div class="dr-auth-head">
-          ${dreamsLogoSVG('dr-sticker-halo-auth')}
-          <div>
-            <h2 class="dr-auth-title">Could not load configuration</h2>
-            <p class="dr-card-desc">Dreams could not reach the local settings service.</p>
-          </div>
-        </div>
-        <div class="dr-auth-error" role="alert">${esc(state.bootError)}</div>
-        <div class="dr-auth-actions">
-          <button type="button" class="dr-btn dr-btn-primary" data-action="retry-boot">Retry</button>
-        </div>
-      </section>
-    </div>
-  `;
-}
-
-function renderAuthSetupScreen(): string {
-  const mode = state.authSetupMode;
-  const envPath =
-    state.settings?.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
-  const busy = state.authSetupBusy;
-  const enterpriseDirty = isEnterpriseDirty();
-  const canContinueEnterprise =
-    state.authVerifiedBackend === 'gemini_enterprise' && !busy && !enterpriseDirty;
-  const canContinueApiKey = state.authVerifiedBackend === 'gemini_api' && !busy;
-
-  return `
-    <div class="dr-auth-wrap">
-      <section class="dr-card dr-auth-card" aria-label="Configure AI support">
-        <div class="dr-auth-head">
-          ${dreamsLogoSVG('dr-sticker-halo-auth')}
-          <div>
-            <h2 class="dr-auth-title">Configure AI support</h2>
-            <p class="dr-card-desc">Choose how Dreams connects to Gemini.</p>
-          </div>
-        </div>
-
-        <div class="dr-tabs dr-auth-switcher" role="tablist" aria-label="Authentication method">
-          <button
-            class="dr-tab"
-            type="button"
-            role="tab"
-            data-action="auth-mode"
-            data-mode="enterprise"
-            aria-selected="${mode === 'enterprise'}"
-            ${busy ? 'disabled' : ''}
-          >Gemini Enterprise / Vertex AI</button>
-          <button
-            class="dr-tab"
-            type="button"
-            role="tab"
-            data-action="auth-mode"
-            data-mode="api_key"
-            aria-selected="${mode === 'api_key'}"
-            ${busy ? 'disabled' : ''}
-          >API Key</button>
-        </div>
-
-        ${
-          mode === 'enterprise'
-            ? `
-          <div class="dr-auth-body">
-            <div class="dr-field">
-              <label class="dr-field-label" for="dr-auth-project">Google Cloud Project ID</label>
-              <input
-                id="dr-auth-project"
-                class="dr-input"
-                type="text"
-                placeholder="my-gcp-project"
-                value="${esc(state.authSetupProject)}"
-                ${busy ? 'disabled' : ''}
-              />
-            </div>
-            <div class="dr-field">
-              <label class="dr-field-label" for="dr-auth-location">Location</label>
-              <input
-                id="dr-auth-location"
-                class="dr-input"
-                type="text"
-                placeholder="global"
-                value="${esc(state.authSetupLocation)}"
-                ${busy ? 'disabled' : ''}
-              />
-            </div>
-            <p class="dr-card-desc">Uses Google Cloud Application Default Credentials. If not signed in, run <code>gcloud auth application-default login</code> in your terminal.</p>
-            ${
-              state.authSetupError
-                ? `<div id="dr-auth-status-banner" class="dr-auth-error" role="alert">${esc(state.authSetupError)}</div>`
-                : state.authSetupSuccess
-                  ? `<div id="dr-auth-status-banner" class="dr-auth-success" role="status">${esc(state.authSetupSuccess)}</div>`
-                  : ''
-            }
-            <p id="dr-auth-dirty-hint" class="dr-auth-hint"${enterpriseDirty ? '' : ' hidden'}>Save your changes before testing.</p>
-            <div class="dr-auth-actions">
-              <button
-                type="button"
-                class="dr-btn dr-btn-primary"
-                data-action="save-enterprise-auth"
-                ${busy ? 'disabled' : ''}
-              >Save</button>
-              <button
-                id="dr-auth-test"
-                type="button"
-                class="dr-btn"
-                data-action="test-enterprise-auth"
-                ${busy || enterpriseDirty ? 'disabled' : ''}
-              >Test</button>
-              <button
-                id="dr-auth-continue"
-                type="button"
-                class="dr-btn"
-                data-action="continue-auth-setup"
-                ${canContinueEnterprise ? '' : 'disabled'}
-              >Continue</button>
+    <section class="kit-auth-setup" aria-label="Configuration error">
+      <div class="kit-auth-card">
+        <div class="kit-auth-header">
+          <div class="dr-brand">
+            ${dreamsLogoSVG('dr-sticker-halo-boot')}
+            <div>
+              <h2 class="kit-auth-title">Could not load configuration</h2>
+              <p class="kit-auth-subtitle">Dreams could not reach the local settings service.</p>
             </div>
           </div>
-        `
-            : `
-          <div class="dr-auth-body">
-            <p class="dr-card-desc">Add your Gemini API key to this file, then click Refresh:</p>
-            <div class="dr-auth-path-row">
-              <code class="dr-auth-path">${esc(envPath)}</code>
-              <button type="button" class="dr-btn" data-action="copy-env-path">Copy path</button>
-            </div>
-            <pre class="dr-auth-snippet">GOOGLE_GENAI_USE_ENTERPRISE=false
-GEMINI_API_KEY=your-api-key</pre>
-            ${
-              state.authSetupError
-                ? `<div id="dr-auth-status-banner" class="dr-auth-error" role="alert">${esc(state.authSetupError)}</div>`
-                : state.authSetupSuccess
-                  ? `<div id="dr-auth-status-banner" class="dr-auth-success" role="status">${esc(state.authSetupSuccess)}</div>`
-                  : ''
-            }
-            <div class="dr-auth-actions">
-              <button
-                type="button"
-                class="dr-btn dr-btn-primary"
-                data-action="refresh-auth"
-                ${busy ? 'disabled' : ''}
-              >${busy ? 'Checking...' : 'Refresh'}</button>
-              <button
-                id="dr-auth-continue"
-                type="button"
-                class="dr-btn"
-                data-action="continue-auth-setup"
-                ${canContinueApiKey ? '' : 'disabled'}
-              >Continue</button>
-            </div>
-          </div>
-        `
-        }
-      </section>
-    </div>
+        </div>
+        <div class="kit-status kit-status-error" role="alert">${esc(state.bootError)}</div>
+        <div class="kit-auth-actions">
+          <button type="button" class="kit-btn kit-btn-primary" data-action="retry-boot">Retry</button>
+        </div>
+      </div>
+    </section>
   `;
 }
 
 function renderOnboardingBanner(isRunning: boolean): string {
-  const s = state.settings;
-  if (!s) return '';
+  const cfg = state.appConfig;
+  if (!cfg) return '';
   if (!isAuthGreen()) return '';
-  if (hasManifest(s)) return '';
+  if (hasManifest(cfg)) return '';
 
   return `
     <section class="dr-card dr-onboarding">
@@ -1739,8 +1936,8 @@ function renderOnboardingBanner(isRunning: boolean): string {
 }
 
 function renderNightlyScheduleBar(isRunning: boolean): string {
-  const s = state.settings;
-  const scheduled = isScheduleEnabled(s);
+  const cfg = state.appConfig;
+  const scheduled = isScheduleEnabled(cfg);
   const statusLabel = scheduled ? 'Scheduled' : 'Off';
   const timeVal = `${pad2(state.scheduleHour)}:${pad2(state.scheduleMinute)}`;
 
@@ -1967,7 +2164,7 @@ function renderStageEditorPage(isRunning: boolean): string {
 
   return `
     <div class="dr-stage-backbar">
-      <button class="dr-btn dr-split-back" data-action="back-to-routine">← Back to Routine</button>
+      <button class="dr-btn" data-action="back-to-routine">← Back to Routine</button>
       <span class="dr-days-mini">${esc(info.group)}</span>
     </div>
 
@@ -2362,7 +2559,7 @@ function renderCardDetailScreen(): string {
   const backLabel = state.tab === 'skills' ? '← Back to Skills' : '← Back to Memory';
   const backBar = `
     <div class="dr-stage-backbar">
-      <button class="dr-btn dr-split-back" data-action="close-detail">${backLabel}</button>
+      <button class="dr-btn" data-action="close-detail">${backLabel}</button>
       <span class="dr-days-mini"><code>${esc(state.selectedRelPath)}</code></span>
     </div>
   `;
@@ -2390,7 +2587,8 @@ function renderCardDetailScreen(): string {
     : `<button class="dr-btn" data-action="delete-card" data-rel="${esc(card.rel_path)}">Delete</button>`;
 
   const isRunning = state.runState?.status === 'running';
-  const digRunning = isRunning && state.runState?.step === 'dig_deeper';
+  const digRunning =
+    isRunning && (state.runState?.step === 'dig_deeper' || state.activeJobKind === 'dig_deeper');
 
   return `
     ${backBar}
@@ -2466,7 +2664,7 @@ function renderSkillDraftScreen(d: SkillDraft): string {
 
   return `
     <div class="dr-stage-backbar">
-      <button class="dr-btn dr-split-back" data-action="back-to-skills">← Back to Skills</button>
+      <button class="dr-btn" data-action="back-to-skills">← Back to Skills</button>
       <span class="dr-pill">${esc(d.schema_slug || d.slug)}</span>
     </div>
 
@@ -2657,108 +2855,118 @@ function renderSelectionBar(): string {
   `;
 }
 
-function renderSettingsBody(): void {
-  const body = document.getElementById('dr-settings-body');
-  if (!body) return;
-  const s = state.settings;
-  if (!s) {
-    body.innerHTML = `<div class="dr-empty">Checking runtime configuration...</div>`;
+function renderSettingsPrefs(): void {
+  const cfg = state.appConfig;
+  if (!cfg) {
+    settingsPrefsEl.innerHTML = `<div class="dr-empty">Checking runtime configuration...</div>`;
     return;
   }
-  const authOk = Boolean(s.auth?.configured);
   const f = state.settingsForm;
-  const backendLabel =
-    s.auth?.backend === 'gemini_enterprise'
-      ? 'Gemini Enterprise'
-      : s.auth?.backend === 'gemini_api'
-        ? 'Gemini Developer API'
-        : 'Not configured';
 
-  body.innerHTML = `
-    <div class="dr-kv">
-      <div class="dr-item-top">
-        <span class="dr-kv-label">AI Authentication</span>
-        <span class="dr-pill ${authOk ? 'dr-pill-ok' : 'dr-pill-err'}">
-          ${authOk ? esc(backendLabel) : 'Not configured'}
-        </span>
+  settingsPrefsEl.innerHTML = `
+    <section class="kit-settings-card" aria-label="Models and paths">
+      <div class="kit-settings-card-header">
+        <h3 class="kit-settings-card-title">Models &amp; Paths</h3>
       </div>
-      <span class="dr-card-desc">${
-        authOk ? esc(s.auth?.detail || backendLabel) : 'Not configured.'
-      }</span>
-      <div style="margin-top:6px;">
-        <button type="button" id="dr-open-auth-setup" class="dr-btn">Configure AI support</button>
-      </div>
-    </div>
 
-    <div class="dr-field-row">
-      <div class="dr-field">
-        <label class="dr-field-label" for="dr-cfg-default-model">Default Model</label>
-        <input id="dr-cfg-default-model" class="dr-input" type="text" list="dr-model-list" placeholder="gemini-4-neon" value="${esc(f.default_model)}" />
+      <div class="dr-field-row">
+        <div class="kit-field">
+          <label class="kit-label" for="dr-cfg-default-model">Default Model</label>
+          <input id="dr-cfg-default-model" class="kit-input" type="text" list="dr-model-list" placeholder="gemini-4-neon" value="${esc(f.default_model)}" />
+        </div>
+        <div class="kit-field">
+          <label class="kit-label" for="dr-cfg-default-thinking">Default Thinking Level</label>
+          <select id="dr-cfg-default-thinking" class="kit-input">
+            ${THINKING_LEVELS.map(
+              (tl) => `<option value="${tl.value}" ${f.default_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
+            ).join('')}
+          </select>
+        </div>
       </div>
-      <div class="dr-field">
-        <label class="dr-field-label" for="dr-cfg-default-thinking">Default Thinking Level</label>
-        <select id="dr-cfg-default-thinking" class="dr-input">
-          ${THINKING_LEVELS.map(
-            (tl) => `<option value="${tl.value}" ${f.default_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
-          ).join('')}
-        </select>
+
+      <div class="dr-field-row">
+        <div class="kit-field">
+          <label class="kit-label" for="dr-cfg-nap-model">Nap Model</label>
+          <input id="dr-cfg-nap-model" class="kit-input" type="text" list="dr-model-list" placeholder="gemini-4-hydrogen" value="${esc(f.nap_model)}" />
+        </div>
+        <div class="kit-field">
+          <label class="kit-label" for="dr-cfg-nap-thinking">Nap Thinking Level</label>
+          <select id="dr-cfg-nap-thinking" class="kit-input">
+            ${THINKING_LEVELS.map(
+              (tl) => `<option value="${tl.value}" ${f.nap_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
+            ).join('')}
+          </select>
+        </div>
       </div>
-    </div>
 
-    <div class="dr-field-row">
-      <div class="dr-field">
-        <label class="dr-field-label" for="dr-cfg-nap-model">Nap Model</label>
-        <input id="dr-cfg-nap-model" class="dr-input" type="text" list="dr-model-list" placeholder="gemini-4-hydrogen" value="${esc(f.nap_model)}" />
+      <div class="kit-field">
+        <label class="kit-label" for="dr-cfg-dr-agent">Deep Research Agent</label>
+        <input id="dr-cfg-dr-agent" class="kit-input" type="text" placeholder="deep-research-preview-04-2026" value="${esc(f.deep_research_agent)}" />
       </div>
-      <div class="dr-field">
-        <label class="dr-field-label" for="dr-cfg-nap-thinking">Nap Thinking Level</label>
-        <select id="dr-cfg-nap-thinking" class="dr-input">
-          ${THINKING_LEVELS.map(
-            (tl) => `<option value="${tl.value}" ${f.nap_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
-          ).join('')}
-        </select>
+
+      <div class="kit-field">
+        <label class="kit-label" for="dr-cfg-projects-dir">Projects folder</label>
+        <input id="dr-cfg-projects-dir" class="kit-input" type="text" placeholder="/Users/you/projects" value="${esc(f.projects_dir)}" />
+        <p class="kit-settings-card-detail">Root folder containing your local code repositories, e.g. /Users/you/projects. Shown as the trunk in Memory Tree.</p>
       </div>
-    </div>
 
-    <div class="dr-field">
-      <label class="dr-field-label" for="dr-cfg-dr-agent">Deep Research Agent</label>
-      <input id="dr-cfg-dr-agent" class="dr-input" type="text" placeholder="deep-research-preview-04-2026" value="${esc(f.deep_research_agent)}" />
-    </div>
+      <div class="dr-settings-actions">
+        <button type="button" id="dr-save-settings-btn" class="kit-btn kit-btn-primary" ${state.settingsSaving ? 'disabled' : ''}>
+          ${state.settingsSaving ? 'Saving...' : 'Save'}
+        </button>
+      </div>
+    </section>
 
-    <div class="dr-field">
-      <label class="dr-field-label" for="dr-cfg-projects-dir">Projects folder</label>
-      <input id="dr-cfg-projects-dir" class="dr-input" type="text" placeholder="/Users/you/projects" value="${esc(f.projects_dir)}" />
-      <span class="dr-card-desc">Root folder containing your local code repositories, e.g. /Users/you/projects. Shown as the trunk in Memory Tree.</span>
-    </div>
-
-    <div class="dr-kv">
-      <span class="dr-kv-label">Local storage</span>
-      <span class="dr-kv-val">${esc(s.okf_dir || '')}</span>
-      <span class="dr-card-desc">Sessions: ${esc(s.brain_dir || '')}</span>
-    </div>
+    <section class="kit-settings-card" aria-label="Local storage">
+      <div class="kit-settings-card-header">
+        <h3 class="kit-settings-card-title">Local Storage</h3>
+      </div>
+      <code class="kit-code">${esc(cfg.okf_dir || '')}</code>
+      <p class="kit-settings-card-detail">Sessions: ${esc(cfg.brain_dir || '')}</p>
+    </section>
   `;
 
-  body.querySelector<HTMLButtonElement>('#dr-open-auth-setup')?.addEventListener('click', () => {
-    openAuthSetupScreen();
-  });
-  body.querySelector<HTMLInputElement>('#dr-cfg-default-model')?.addEventListener('input', (ev) => {
-    state.settingsForm.default_model = (ev.currentTarget as HTMLInputElement).value;
-  });
-  body.querySelector<HTMLSelectElement>('#dr-cfg-default-thinking')?.addEventListener('change', (ev) => {
-    state.settingsForm.default_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
-  });
-  body.querySelector<HTMLInputElement>('#dr-cfg-nap-model')?.addEventListener('input', (ev) => {
-    state.settingsForm.nap_model = (ev.currentTarget as HTMLInputElement).value;
-  });
-  body.querySelector<HTMLSelectElement>('#dr-cfg-nap-thinking')?.addEventListener('change', (ev) => {
-    state.settingsForm.nap_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
-  });
-  body.querySelector<HTMLInputElement>('#dr-cfg-dr-agent')?.addEventListener('input', (ev) => {
-    state.settingsForm.deep_research_agent = (ev.currentTarget as HTMLInputElement).value;
-  });
-  body.querySelector<HTMLInputElement>('#dr-cfg-projects-dir')?.addEventListener('input', (ev) => {
-    state.settingsForm.projects_dir = (ev.currentTarget as HTMLInputElement).value;
-  });
+  settingsPrefsEl
+    .querySelector<HTMLInputElement>('#dr-cfg-default-model')
+    ?.addEventListener('input', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.default_model = (ev.currentTarget as HTMLInputElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLSelectElement>('#dr-cfg-default-thinking')
+    ?.addEventListener('change', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.default_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLInputElement>('#dr-cfg-nap-model')
+    ?.addEventListener('input', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.nap_model = (ev.currentTarget as HTMLInputElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLSelectElement>('#dr-cfg-nap-thinking')
+    ?.addEventListener('change', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.nap_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLInputElement>('#dr-cfg-dr-agent')
+    ?.addEventListener('input', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.deep_research_agent = (ev.currentTarget as HTMLInputElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLInputElement>('#dr-cfg-projects-dir')
+    ?.addEventListener('input', (ev) => {
+      state.settingsDirty = true;
+      state.settingsForm.projects_dir = (ev.currentTarget as HTMLInputElement).value;
+    });
+  settingsPrefsEl
+    .querySelector<HTMLButtonElement>('#dr-save-settings-btn')
+    ?.addEventListener('click', () => {
+      void saveSettings();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2768,95 +2976,8 @@ function renderSettingsBody(): void {
 function bindEvents(root: HTMLElement): void {
   root.querySelector('[data-action="retry-boot"]')?.addEventListener('click', () => {
     state.bootError = '';
-    render();
-    void loadRoutine();
-  });
-  root.querySelectorAll<HTMLButtonElement>('[data-action="auth-mode"]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const m = el.dataset.mode === 'api_key' ? 'api_key' : 'enterprise';
-      state.authSetupMode = m;
-      state.authVerifiedBackend = '';
-      state.authSetupError = '';
-      state.authSetupSuccess = '';
-      render();
-    });
-  });
-  root.querySelector<HTMLInputElement>('#dr-auth-project')?.addEventListener('input', (ev) => {
-    state.authSetupProject = (ev.currentTarget as HTMLInputElement).value;
-    syncEnterpriseAuthInputsDOM(root);
-  });
-  root.querySelector<HTMLInputElement>('#dr-auth-location')?.addEventListener('input', (ev) => {
-    state.authSetupLocation = (ev.currentTarget as HTMLInputElement).value;
-    syncEnterpriseAuthInputsDOM(root);
-  });
-  root.querySelector('[data-action="save-enterprise-auth"]')?.addEventListener('click', () => {
-    void saveEnterpriseAuth();
-  });
-  root.querySelector('[data-action="test-enterprise-auth"]')?.addEventListener('click', () => {
-    void testEnterpriseAuth();
-  });
-  root.querySelector('[data-action="refresh-auth"]')?.addEventListener('click', () => {
-    void refreshAuthFromDisk();
-  });
-  root.querySelector('[data-action="close-auth-setup"]')?.addEventListener('click', () => {
-    if (isAuthGreen() && !state.authModifiedInSession) {
-      state.authSetupOpen = false;
-      state.authVerifiedBackend = '';
-      state.authSetupError = '';
-      state.authSetupSuccess = '';
-      render();
-    }
-  });
-  root.querySelector('[data-action="continue-auth-setup"]')?.addEventListener('click', () => {
-    const activeBackend = state.authSetupMode === 'enterprise' ? 'gemini_enterprise' : 'gemini_api';
-    if (state.authVerifiedBackend === activeBackend && isAuthGreen() && !isEnterpriseDirty()) {
-      state.authSetupOpen = false;
-      state.authVerifiedBackend = '';
-      state.authModifiedInSession = false;
-      state.authSetupError = '';
-      state.authSetupSuccess = '';
-      render();
-    }
-  });
-  root.querySelector('[data-action="copy-env-path"]')?.addEventListener('click', () => {
-    const p = state.settings?.env_path || '~/.gemini/antigravity/plugin_data/dreams/.env';
-    void navigator.clipboard
-      .writeText(p)
-      .then(() => showToast('Copied path'))
-      .catch(() => showToast('Copy failed'));
-  });
-
-  root.querySelector('[data-action="tab-routine"]')?.addEventListener('click', () => {
-    state.tab = 'routine';
-    render();
-    void loadRoutine();
-  });
-  root.querySelector('[data-action="tab-memory"]')?.addEventListener('click', () => {
-    if (state.tab !== 'memory') {
-      state.selectedRelPath = '';
-      state.selectedCard = null;
-    }
-    state.tab = 'memory';
-    render();
-    void loadMemoryAndStats();
-    void loadSkillDrafts();
-  });
-  root.querySelector('[data-action="tab-skills"]')?.addEventListener('click', () => {
-    if (state.tab !== 'skills') {
-      state.selectedRelPath = '';
-      state.selectedCard = null;
-    }
-    state.tab = 'skills';
-    render();
-    void loadSkillDrafts();
-  });
-  root.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
-    if (state.tab === 'routine') void loadRoutine();
-    else if (state.tab === 'memory') {
-      if (state.memoryViewMode !== 'list') void loadMemoryGraph();
-      else void loadMemoryAndStats();
-      void loadSkillDrafts();
-    } else void loadSkillDrafts();
+    syncShell();
+    void bootHydration();
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-action="view-mode"]').forEach((el) => {
@@ -2893,30 +3014,12 @@ function bindEvents(root: HTMLElement): void {
       }
     });
   }
-  root.querySelector('[data-action="settings"]')?.addEventListener('click', () => {
-    void openSettings();
-  });
-  const settingsDialog = document.getElementById('dr-settings-dialog') as HTMLDialogElement | null;
-  if (settingsDialog && !('closedBy' in HTMLDialogElement.prototype)) {
-    settingsDialog.addEventListener('click', (ev) => {
-      if (ev.target === settingsDialog) settingsDialog.close();
-    });
-  }
-  root.querySelector('[data-action="close-settings"]')?.addEventListener('click', () => {
-    settingsDialog?.close();
-  });
-  root.querySelector('[data-action="save-settings"]')?.addEventListener('click', () => {
-    void saveSettings();
-  });
 
   root.querySelector('[data-action="run-all"]')?.addEventListener('click', () => {
     void runStep('all');
   });
   root.querySelector('[data-action="run-nap"]')?.addEventListener('click', () => {
     void runStep('nap');
-  });
-  root.querySelector('[data-action="refresh-settings"]')?.addEventListener('click', () => {
-    void loadSettings();
   });
   root.querySelector<HTMLInputElement>('[data-action="toggle-schedule"]')?.addEventListener('change', (ev) => {
     const checked = (ev.currentTarget as HTMLInputElement).checked;
@@ -3299,32 +3402,39 @@ function bindEvents(root: HTMLElement): void {
   });
 }
 
-// Global keyboard shortcut: Cmd+, / Ctrl+, opens Settings
-window.addEventListener('keydown', (ev) => {
-  if ((ev.metaKey || ev.ctrlKey) && ev.key === ',') {
-    if (!isAuthGreen()) return;
-    ev.preventDefault();
-    void openSettings();
-  }
-});
-
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
+app.onteardown = async () => {
+  stopRunPolling();
+  return {};
+};
+
+window.addEventListener('beforeunload', () => {
+  stopRunPolling();
+});
+
 async function boot(): Promise<void> {
-  render();
+  if (!isHosted) {
+    state.settingsHydrated = true;
+    initialAuthHydrated = true;
+    authController.open({ allowDismiss: false, tab: 'enterprise' });
+  } else {
+    syncShell();
+  }
   try {
-    await app.connect();
-    applyThemeContext(app.getHostContext());
-    if (!state.bootstrapped) {
-      applyInitialOpenArgs({});
+    await connectAndBindTheme(app, { skipConnect: !isHosted });
+    if (!isHosted) {
+      return;
     }
+    connected = true;
+    await bootHydration();
   } catch (err) {
     state.bootError = `Host connection unavailable: ${errorText(err)}`;
+    syncShell();
     showToast(state.bootError);
   }
-  render();
 }
 
 void boot();

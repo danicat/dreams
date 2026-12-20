@@ -22,11 +22,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/term"
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/stdio"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/hook"
@@ -36,6 +39,14 @@ import (
 	"github.com/danicat/dreams/internal/store"
 	"github.com/danicat/dreams/internal/telemetry"
 )
+
+var version = "0.2.2"
+
+type nopWriteCloser struct {
+	io.Writer
+}
+
+func (nopWriteCloser) Close() error { return nil }
 
 type stringSliceFlag []string
 
@@ -53,7 +64,9 @@ func (s *stringSliceFlag) Set(val string) error {
 }
 
 func main() {
-	os.Exit(runCLI(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	ctx, stop := stdio.SignalContext(context.Background())
+	defer stop()
+	os.Exit(runCLI(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func defaultOKFDir() string {
@@ -87,6 +100,29 @@ func expandHome(p string) string {
 }
 
 func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if args == nil {
+		args = []string{}
+	}
+	rt, err := stdio.Parse(stdio.Config{
+		Name:    "dreams",
+		Version: version,
+		Args:    args,
+		Stdout:  stdout,
+		Stderr:  stderr,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "dreams: %v\n", err)
+		return 2
+	}
+	if rt.VersionOnly {
+		return 0
+	}
+
+	dataDir := rt.DataDir
+	if dataDir == "" {
+		dataDir = setup.DefaultPluginDataDir()
+	}
+
 	rootFS := flag.NewFlagSet("dreams", flag.ContinueOnError)
 	rootFS.SetOutput(stderr)
 
@@ -94,9 +130,9 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	brainDir := rootFS.String("brain-dir", defaultBrainDir(), "Path to Antigravity brain directory")
 
 	rootFS.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: dreams [--okf-dir PATH] [--brain-dir PATH] <command> [args]")
+		fmt.Fprintln(stderr, "Usage: dreams [--data-dir PATH] [--okf-dir PATH] [--brain-dir PATH] [command] [args]")
 		fmt.Fprintln(stderr, "")
-		fmt.Fprintln(stderr, "Commands:")
+		fmt.Fprintln(stderr, "Commands (defaults to MCP stdio server when omitted):")
 		fmt.Fprintln(stderr, "  hook session-start   Run low-latency SessionStart hook")
 		fmt.Fprintln(stderr, "  run                  Run Dream consolidation pipeline")
 		fmt.Fprintln(stderr, "  recall               Search or browse consolidated memory cards")
@@ -104,40 +140,33 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		fmt.Fprintln(stderr, "  revive               Revive an archived card from graveyard/")
 		fmt.Fprintln(stderr, "  stats                Show telemetry and pull-rate report")
 		fmt.Fprintln(stderr, "  status               Show bundle health and validation checks")
-		fmt.Fprintln(stderr, "  setup                Check prerequisites or manage nightly schedule")
+		fmt.Fprintln(stderr, "  setup                Check prerequisites, configure auth, or manage nightly schedule")
 		fmt.Fprintln(stderr, "  mcp                  Start Dreams MCP server over stdio")
 	}
 
-	if err := rootFS.Parse(args); err != nil {
+	if err := rootFS.Parse(rt.RemainingArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
 
-	rest := rootFS.Args()
-	if len(rest) == 0 {
-		rootFS.Usage()
-		return 2
-	}
-
 	resolvedOKF := expandHome(*okfDir)
 	resolvedBrain := expandHome(*brainDir)
 
+	rest := rootFS.Args()
+	if len(rest) == 0 {
+		return cmdMCP(ctx, resolvedOKF, resolvedBrain, dataDir, rt.Logger, stdin, stdout, stderr)
+	}
+
 	cmd := rest[0]
 	cmdArgs := rest[1:]
-
-	// Load ${PLUGIN_DATA}/.env (mode 0600) for all non-hook commands so GUI-launched
-	// MCP servers, CLI runs, and nightly jobs share one update-safe credential file.
-	if cmd != "hook" {
-		_, _, _ = setup.LoadDotEnv()
-	}
 
 	switch cmd {
 	case "hook":
 		return cmdHook(cmdArgs, resolvedOKF, stdin, stdout, stderr)
 	case "run":
-		return cmdRun(ctx, cmdArgs, resolvedOKF, resolvedBrain, stdout, stderr)
+		return cmdRun(ctx, cmdArgs, resolvedOKF, resolvedBrain, dataDir, stdout, stderr)
 	case "recall":
 		return cmdRecall(cmdArgs, resolvedOKF, resolvedBrain, stdout, stderr)
 	case "trace":
@@ -149,9 +178,9 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	case "status":
 		return cmdStatus(cmdArgs, resolvedOKF, resolvedBrain, stdout, stderr)
 	case "setup":
-		return cmdSetup(ctx, cmdArgs, resolvedOKF, resolvedBrain, stdout, stderr)
+		return cmdSetup(ctx, cmdArgs, resolvedOKF, resolvedBrain, dataDir, stdout, stderr)
 	case "mcp":
-		return cmdMCP(ctx, resolvedOKF, resolvedBrain, stderr)
+		return cmdMCP(ctx, resolvedOKF, resolvedBrain, dataDir, rt.Logger, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", cmd)
 		rootFS.Usage()
@@ -171,7 +200,7 @@ func cmdHook(args []string, okfDir string, stdin io.Reader, stdout, stderr io.Wr
 	return 0
 }
 
-func cmdRun(ctx context.Context, args []string, okfDir, brainDir string, stdout, stderr io.Writer) int {
+func cmdRun(ctx context.Context, args []string, okfDir, brainDir, dataDir string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -239,7 +268,12 @@ func cmdRun(ctx context.Context, args []string, okfDir, brainDir string, stdout,
 		fmt.Fprintf(stderr, "load runtime config error: %v\n", err)
 		return 1
 	}
-	client, err := llm.NewClient(ctx)
+	authStore, err := setup.NewAuthStore(dataDir, nil, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "init auth store error: %v\n", err)
+		return 1
+	}
+	client, err := llm.NewClient(ctx, llm.WithAuthStore(authStore))
 	if err != nil {
 		fmt.Fprintf(stderr, "init llm client error: %v\n", err)
 		return 1
@@ -565,9 +599,26 @@ func cmdStatus(args []string, okfDir, brainDir string, stdout, stderr io.Writer)
 	return 0
 }
 
-func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdout, stderr io.Writer) int {
+func cmdSetup(ctx context.Context, args []string, okfDir, brainDir, dataDir string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "auth" {
-		return cmdSetupAuth(ctx, args[1:], okfDir, brainDir, stdout, stderr)
+		authStore, err := setup.NewAuthStore(dataDir, nil, nil)
+		if err != nil {
+			fmt.Fprintf(stderr, "init auth store error: %v\n", err)
+			return 1
+		}
+		if err := auth.RunSetupCLI(ctx, args[1:], auth.SetupCLIConfig{
+			PluginName: "dreams",
+			Store:      authStore,
+			Stdout:     stdout,
+			Stderr:     stderr,
+		}); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			fmt.Fprintf(stderr, "setup auth error: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
@@ -606,7 +657,14 @@ func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdou
 			fmt.Fprintf(stderr, "ensure bundle error: %v\n", err)
 			return 1
 		}
-		msg, err := setup.InstallSchedule(*hour, *minute, okfDir, binPath)
+		msg, err := setup.InstallScheduleWith(ctx, setup.ScheduleOptions{
+			Hour:    *hour,
+			Minute:  *minute,
+			OKFDir:  okfDir,
+			BinPath: binPath,
+			DataDir: dataDir,
+			UID:     os.Getuid(),
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "install schedule error: %v\n", err)
 			return 1
@@ -616,10 +674,17 @@ func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdou
 	}
 
 	_ = *check // default action
+	authStore, err := setup.NewAuthStore(dataDir, nil, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "init auth store error: %v\n", err)
+		return 1
+	}
 	res := setup.Check(ctx, setup.Config{
-		OKFDir:   okfDir,
-		BrainDir: brainDir,
-		BinPath:  binPath,
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		BinPath:   binPath,
+		DataDir:   dataDir,
+		AuthStore: authStore,
 	})
 	fmt.Fprintln(stdout, setup.FormatCheckReport(res))
 	if !res.OK {
@@ -628,116 +693,40 @@ func cmdSetup(ctx context.Context, args []string, okfDir, brainDir string, stdou
 	return 0
 }
 
-func cmdSetupAuth(ctx context.Context, args []string, okfDir, brainDir string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("setup auth", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
-	showPath := fs.Bool("path", false, "Print resolved ${PLUGIN_DATA}/.env path")
-	initTpl := fs.Bool("init", false, "Create a commented 0600 .env template if absent")
-	enterprise := fs.String("enterprise", "", "Configure Gemini Enterprise (Google Cloud ADC) with Project ID")
-	location := fs.String("location", "global", "Google Cloud location for Gemini Enterprise (default: global)")
-	setSecret := fs.String("set-secret", "", "Prompt interactively (hidden input) for a secret variable and save to .env")
-	check := fs.Bool("check", false, "Verify active credentials")
-
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-
-	switch {
-	case *showPath:
-		fmt.Fprintln(stdout, setup.DotEnvPath())
-		return 0
-	case *initTpl:
-		p, _, err := setup.EnsureDotEnvTemplate()
-		if err != nil {
-			fmt.Fprintf(stderr, "init .env error: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "Initialized %s\n", p)
-		return 0
-	case strings.TrimSpace(*enterprise) != "":
-		loc := strings.TrimSpace(*location)
-		if fs.NArg() > 0 && strings.TrimSpace(fs.Arg(0)) != "" {
-			loc = strings.TrimSpace(fs.Arg(0))
-		}
-		p, err := setup.WriteEnterpriseDotEnv(*enterprise, loc)
-		if err != nil {
-			fmt.Fprintf(stderr, "enterprise setup error: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "Saved Gemini Enterprise configuration to %s (project=%s, location=%s)\n", p, strings.TrimSpace(*enterprise), loc)
-		home, _ := os.UserHomeDir()
-		adcPath := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
-		if _, err := os.Stat(adcPath); err != nil && strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")) == "" {
-			fmt.Fprintln(stdout, "Note: Application Default Credentials not found yet. Run: gcloud auth application-default login")
-		}
-		return 0
-	case strings.TrimSpace(*setSecret) != "":
-		varName := strings.TrimSpace(*setSecret)
-		fd := int(os.Stdin.Fd())
-		if !term.IsTerminal(fd) {
-			fmt.Fprintln(stderr, "Error: --set-secret must be run interactively in your own terminal so secrets never pass through chat or command arguments.")
-			return 2
-		}
-		fmt.Fprintf(stdout, "Enter value for %s (input hidden): ", varName)
-		raw, err := term.ReadPassword(fd)
-		fmt.Fprintln(stdout)
-		if err != nil {
-			fmt.Fprintf(stderr, "read secret error: %v\n", err)
-			return 1
-		}
-		val := strings.TrimSpace(string(raw))
-		for i := range raw {
-			raw[i] = 0
-		}
-		if val == "" {
-			fmt.Fprintln(stderr, "Error: empty value rejected; .env unchanged.")
-			return 2
-		}
-		if varName == "GEMINI_API_KEY" || varName == "GOOGLE_API_KEY" {
-			if _, err := setup.UpsertDotEnvVar("GOOGLE_GENAI_USE_ENTERPRISE", "false"); err != nil {
-				fmt.Fprintf(stderr, "update .env error: %v\n", err)
-				return 1
-			}
-			if _, err := setup.UpsertDotEnvVar("GOOGLE_GENAI_USE_VERTEXAI", "false"); err != nil {
-				fmt.Fprintf(stderr, "update .env error: %v\n", err)
-				return 1
-			}
-		}
-		p, err := setup.UpsertDotEnvVar(varName, val)
-		if err != nil {
-			fmt.Fprintf(stderr, "save secret error: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "Saved %s to %s\n", varName, p)
-		return 0
-	case *check:
-		return cmdSetup(ctx, []string{"--check"}, okfDir, brainDir, stdout, stderr)
-	default:
-		fs.Usage()
-		return 2
-	}
-}
-
-func cmdMCP(ctx context.Context, okfDir, brainDir string, stderr io.Writer) int {
+func cmdMCP(ctx context.Context, okfDir, brainDir, dataDir string, logger *slog.Logger, stdin io.Reader, stdout, stderr io.Writer) int {
 	binPath, _ := os.Executable()
 	if binPath == "" && len(os.Args) > 0 {
 		binPath = os.Args[0]
 	}
 	srv, err := mcpserver.New(mcpserver.Config{
-		OKFDir:   okfDir,
-		BrainDir: brainDir,
-		BinPath:  binPath,
+		OKFDir:      okfDir,
+		BrainDir:    brainDir,
+		BinPath:     binPath,
+		DataDir:     dataDir,
+		BaseContext: ctx,
+		Logger:      logger,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp init error: %v\n", err)
 		return 1
 	}
-	if err := srv.RunStdio(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(stderr, "mcp server error: %v\n", err)
+	defer srv.Close()
+
+	if logger != nil {
+		logger.Info("starting Dreams MCP stdio server", "version", version, "data_dir", dataDir, "okf_dir", okfDir)
+	}
+
+	var runErr error
+	if stdin == os.Stdin && stdout == os.Stdout {
+		runErr = srv.RunStdio(ctx)
+	} else {
+		runErr = srv.MCPServer().Run(ctx, &mcp.IOTransport{
+			Reader: io.NopCloser(stdin),
+			Writer: nopWriteCloser{Writer: stdout},
+		})
+	}
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		fmt.Fprintf(stderr, "mcp server error: %v\n", runErr)
 		return 1
 	}
 	return 0

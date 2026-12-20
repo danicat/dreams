@@ -6,9 +6,6 @@
         "${PLUGIN_ROOT}/bin/launch.mjs",
         "mcp"
       ],
-      "env": {
-        "DREAMS_PLUGIN_ROOT": "${PLUGIN_ROOT}"
-      },
       "tools": {
         "open_dreams": {
           "eager": true

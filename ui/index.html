@@ -21,7 +21,13 @@
     <title>Dreams</title>
   </head>
   <body>
-    <div id="app" class="dr-shell"></div>
+    <div id="app" class="dr-shell kit-app">
+      <header id="dr-app-header" class="dr-header"></header>
+      <div id="dr-auth-setup-mount" class="dr-auth-setup-mount" hidden></div>
+      <div id="dr-app-main" class="dr-app-main"></div>
+      <datalist id="dr-model-list"></datalist>
+      <div id="dr-toast-mount"></div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

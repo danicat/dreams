@@ -17,6 +17,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,9 +28,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"google.golang.org/genai"
-
-	"github.com/danicat/dreams/internal/fsutil"
 )
 
 // Compile-time check that GenAIClient implements Client.
@@ -283,12 +284,9 @@ func TestGenerateJSONStripsMarkdownFenceAndFailsOnInvalidJSON(t *testing.T) {
 	if strings.Contains(err.Error(), "test-secret-value-invalid-json") {
 		t.Fatalf("secret leaked in error message: %v", err)
 	}
-	if !strings.Contains(err.Error(), "[REDACTED]") {
-		t.Fatalf("expected [REDACTED] in error message: %v", err)
-	}
 }
 
-func TestGenerateJSONErrorRedactsSecrets(t *testing.T) {
+func TestGenerateJSONErrorClassifiesWithoutLeakingSecrets(t *testing.T) {
 	secret := "test-super-secret-leak-value"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -314,8 +312,8 @@ func TestGenerateJSONErrorRedactsSecrets(t *testing.T) {
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("secret leaked in HTTP error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "[REDACTED]") {
-		t.Fatalf("expected [REDACTED] in HTTP error: %v", err)
+	if !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected classified HTTP 401 error, got: %v", err)
 	}
 }
 
@@ -514,97 +512,223 @@ func TestDeepResearchTerminalFailuresAndTimeout(t *testing.T) {
 	})
 }
 
-func TestRedactSecrets(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "test-configured-env-secret")
-	cases := []struct {
-		name   string
-		input  string
-		secret string
-	}{
-		{"exact_env_secret", "failed with test-configured-env-secret", "test-configured-env-secret"},
-		{"url_query_key", "GET https://example.com/v1/models?key=test-query-secret-value", "test-query-secret-value"},
-		{"x_goog_header", "x-goog-api-key: test-header-secret-value", "test-header-secret-value"},
-		{"bearer", "Authorization: Bearer test-bearer-token-value.sig", "test-bearer-token-value.sig"},
-		{"env_assignment", "GEMINI_API_KEY=test-secret-value-123", "test-secret-value-123"},
-		{"token_assignment", "token: test-token-secret-456", "test-token-secret-456"},
+func TestClassifyRateLimitAndRetryable(t *testing.T) {
+	if !isRetryableError(gemini.ErrRateLimited) {
+		t.Fatal("expected gemini.ErrRateLimited to be retryable")
 	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"quota exhausted for secret-key-429","status":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer srv.Close()
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := fsutil.RedactSecrets(tc.input)
-			if strings.Contains(got, tc.secret) {
-				t.Fatalf("RedactSecrets(%q) leaked %q -> %q", tc.input, tc.secret, got)
-			}
-			if !strings.Contains(got, "[REDACTED]") {
-				t.Fatalf("RedactSecrets(%q) = %q, expected [REDACTED]", tc.input, got)
-			}
-		})
-	}
-}
-
-func TestCheckAuthNeverLeaksSecrets(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
-	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
-	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
-	t.Setenv("GOOGLE_CLOUD_LOCATION", "")
-	t.Setenv("GOOGLE_CLOUD_REGION", "")
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
-
-	st := CheckAuth(context.Background())
-	if st.Configured || st.Backend != "none" {
-		t.Fatalf("unconfigured CheckAuth() = %+v", st)
-	}
-
-	secret := "test-secret-do-not-return-value"
-	t.Setenv("GEMINI_API_KEY", secret)
-	st = CheckAuth(context.Background())
-	if !st.Configured || st.Backend != "gemini_api" || st.Source != "GEMINI_API_KEY" {
-		t.Fatalf("GEMINI_API_KEY CheckAuth() = %+v", st)
-	}
-	rawJSON, _ := json.Marshal(st)
-	if strings.Contains(string(rawJSON), secret) {
-		t.Fatalf("AuthStatus leaked raw API key: %s", string(rawJSON))
-	}
-
-	// GOOGLE_API_KEY takes precedence over GEMINI_API_KEY in genai.NewClient.
-	t.Setenv("GOOGLE_API_KEY", "test-google-key-value")
-	st = CheckAuth(context.Background())
-	if !st.Configured || st.Source != "GOOGLE_API_KEY" {
-		t.Fatalf("GOOGLE_API_KEY CheckAuth() = %+v", st)
-	}
-
-	// Gemini Enterprise with temp credentials file.
-	credFile := filepath.Join(t.TempDir(), "adc.json")
-	if err := os.WriteFile(credFile, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
-		t.Fatalf("write temp adc: %v", err)
-	}
-	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
-	t.Setenv("GOOGLE_CLOUD_PROJECT", "my-gcp-project")
-	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
-
-	st = CheckAuth(context.Background())
-	if !st.Configured || st.Backend != "gemini_enterprise" || st.Source != "GOOGLE_APPLICATION_CREDENTIALS" || st.Project != "my-gcp-project" || st.Location != "us-central1" {
-		t.Fatalf("Gemini Enterprise CheckAuth() = %+v", st)
-	}
-
-	// Explicit client option API key overrides env when backend is Gemini API.
 	cli, err := NewClient(context.Background(),
-		WithBackend(genai.BackendGeminiAPI),
-		WithAPIKey(secret),
+		WithAPIKey("secret-key-429"),
+		WithBaseURL(srv.URL),
+		WithAPIVersion("v1beta"),
+		WithHTTPClient(srv.Client()),
+		WithRetryDelays(nil),
 	)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
+	_, err = cli.GenerateJSON(context.Background(), JSONRequest{Prompt: "rate limit"})
+	if err == nil {
+		t.Fatal("expected 429 error")
+	}
+	if !errors.Is(err, gemini.ErrRateLimited) {
+		t.Fatalf("expected errors.Is(err, gemini.ErrRateLimited), got: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-key-429") {
+		t.Fatalf("secret leaked in 429 error: %v", err)
+	}
+}
+
+func TestWithAuthStoreHotReloadAndNoEnvLeak(t *testing.T) {
+	// Even when process env has credentials, auth.Store must ignore os.Environ().
+	t.Setenv("GEMINI_API_KEY", "ambient-env-key-ignored")
+
+	var seenKeys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("x-goog-api-key")
+		if key == "" {
+			key = r.URL.Query().Get("key")
+		}
+		seenKeys = append(seenKeys, key)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"ok\":true}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	prov := gemini.NewProvider(
+		gemini.WithBaseURL(srv.URL),
+		gemini.WithAPIVersion("v1beta"),
+		gemini.WithHTTPClient(srv.Client()),
+	)
+	store, err := auth.NewStore(auth.StoreOptions{
+		DataDir:  dataDir,
+		Provider: prov,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewStore: %v", err)
+	}
+
+	cli, err := NewClient(context.Background(),
+		WithAuthStore(store),
+		WithProvider(prov),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Unconfigured store must report unconfigured despite ambient env var.
+	st := cli.CheckAuth(context.Background())
+	if st.Configured || st.Backend != auth.BackendNone {
+		t.Fatalf("unconfigured CheckAuth() = %+v", st)
+	}
+
+	// Write first API key to .env and reload.
+	envPath := filepath.Join(dataDir, ".env")
+	if err := os.WriteFile(envPath, []byte("GEMINI_API_KEY=key-revision-1\n"), 0o600); err != nil {
+		t.Fatalf("write .env v1: %v", err)
+	}
+	if _, err := store.Reload(); err != nil {
+		t.Fatalf("store.Reload v1: %v", err)
+	}
 	st = cli.CheckAuth(context.Background())
-	if !st.Configured || st.Backend != "gemini_api" || st.Source != "explicit_api_key" {
-		t.Fatalf("explicit CheckAuth() = %+v", st)
+	if !st.Configured || st.Backend != auth.BackendAPIKey || st.Source != auth.EnvGeminiAPIKey {
+		t.Fatalf("v1 CheckAuth() = %+v", st)
+	}
+	rawJSON, _ := json.Marshal(st)
+	if strings.Contains(string(rawJSON), "key-revision-1") {
+		t.Fatalf("AuthStatus leaked raw API key: %s", string(rawJSON))
+	}
+
+	if _, err := cli.GenerateJSON(context.Background(), JSONRequest{Prompt: "call 1"}); err != nil {
+		t.Fatalf("GenerateJSON call 1: %v", err)
+	}
+
+	// Rotate API key in .env and reload -> client must rebuild on new snapshot revision.
+	if err := os.WriteFile(envPath, []byte("GEMINI_API_KEY=key-revision-2\n"), 0o600); err != nil {
+		t.Fatalf("write .env v2: %v", err)
+	}
+	if _, err := store.Reload(); err != nil {
+		t.Fatalf("store.Reload v2: %v", err)
+	}
+	if _, err := cli.GenerateJSON(context.Background(), JSONRequest{Prompt: "call 2"}); err != nil {
+		t.Fatalf("GenerateJSON call 2: %v", err)
+	}
+
+	if len(seenKeys) != 2 || seenKeys[0] != "key-revision-1" || seenKeys[1] != "key-revision-2" {
+		t.Fatalf("expected live client hot-reload across key revisions, got keys=%v", seenKeys)
+	}
+
+	// Switch to Gemini Enterprise config -> CheckAuth reflects Enterprise cleanly without secrets.
+	if _, err := store.ConfigureEnterprise("my-gcp-project", "us-central1"); err != nil {
+		t.Fatalf("ConfigureEnterprise: %v", err)
+	}
+	st = cli.CheckAuth(context.Background())
+	if !st.Configured || st.Backend != auth.BackendEnterprise || st.Project != "my-gcp-project" || st.Location != "us-central1" {
+		t.Fatalf("enterprise CheckAuth() = %+v", st)
+	}
+
+	// Inline client options (without authStore) also never leak secrets or read os.Environ.
+	inlineCli, err := NewClient(context.Background(),
+		WithBackend(genai.BackendGeminiAPI),
+		WithAPIKey("inline-secret-key"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient inline: %v", err)
+	}
+	st = inlineCli.CheckAuth(context.Background())
+	if !st.Configured || st.Backend != auth.BackendAPIKey {
+		t.Fatalf("inline CheckAuth() = %+v", st)
 	}
 	rawJSON, _ = json.Marshal(st)
-	if strings.Contains(string(rawJSON), secret) {
-		t.Fatalf("explicit AuthStatus leaked raw API key: %s", string(rawJSON))
+	if strings.Contains(string(rawJSON), "inline-secret-key") {
+		t.Fatalf("inline AuthStatus leaked raw API key: %s", string(rawJSON))
+	}
+
+	// WithSnapshot binds a fixed offline auth.Snapshot cleanly.
+	snapCli, err := NewClient(context.Background(),
+		WithSnapshot(auth.NewSnapshot(map[string]string{
+			auth.EnvUseEnterprise: "true",
+			auth.EnvCloudProject:  "snap-proj",
+			auth.EnvCloudLocation: "global",
+		}, prov)),
+		WithProvider(prov),
+	)
+	if err != nil {
+		t.Fatalf("NewClient WithSnapshot: %v", err)
+	}
+	st = snapCli.CheckAuth(context.Background())
+	if !st.Configured || st.Backend != auth.BackendEnterprise || st.Project != "snap-proj" {
+		t.Fatalf("WithSnapshot CheckAuth() = %+v", st)
+	}
+}
+
+func TestWithAuthStoreAutoReloadsExternalEnvEdits(t *testing.T) {
+	var seenKeys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("x-goog-api-key")
+		if key == "" {
+			key = r.URL.Query().Get("key")
+		}
+		seenKeys = append(seenKeys, key)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"ok\":true}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	prov := gemini.NewProvider(
+		gemini.WithBaseURL(srv.URL),
+		gemini.WithAPIVersion("v1beta"),
+		gemini.WithHTTPClient(srv.Client()),
+	)
+	store, err := auth.NewStore(auth.StoreOptions{
+		DataDir:  dataDir,
+		Provider: prov,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewStore: %v", err)
+	}
+	cli, err := NewClient(context.Background(),
+		WithAuthStore(store),
+		WithProvider(prov),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if st := cli.CheckAuth(context.Background()); st.Configured {
+		t.Fatalf("expected initially unconfigured auth, got %+v", st)
+	}
+
+	// External on-disk edit #1 WITHOUT calling store.Reload().
+	envPath := filepath.Join(dataDir, ".env")
+	if err := os.WriteFile(envPath, []byte("GEMINI_API_KEY=external-key-v1\n"), 0o600); err != nil {
+		t.Fatalf("write .env v1: %v", err)
+	}
+	if st := cli.CheckAuth(context.Background()); !st.Configured || st.Backend != auth.BackendAPIKey {
+		t.Fatalf("CheckAuth did not pick up external .env creation: %+v", st)
+	}
+	if _, err := cli.GenerateJSON(context.Background(), JSONRequest{Prompt: "ext 1"}); err != nil {
+		t.Fatalf("GenerateJSON ext 1: %v", err)
+	}
+
+	// External on-disk edit #2 WITHOUT calling store.Reload() — sdkClient must reload automatically.
+	if err := os.WriteFile(envPath, []byte("GEMINI_API_KEY=external-key-v2\n"), 0o600); err != nil {
+		t.Fatalf("write .env v2: %v", err)
+	}
+	if _, err := cli.GenerateJSON(context.Background(), JSONRequest{Prompt: "ext 2"}); err != nil {
+		t.Fatalf("GenerateJSON ext 2: %v", err)
+	}
+
+	if len(seenKeys) != 2 || seenKeys[0] != "external-key-v1" || seenKeys[1] != "external-key-v2" {
+		t.Fatalf("expected external .env edit to auto-reload sdkClient, got keys=%v", seenKeys)
 	}
 }
 

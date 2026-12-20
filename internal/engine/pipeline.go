@@ -332,20 +332,12 @@ func LoadPipelineConfig(okfDir string) (PipelineConfig, error) {
 	return NormalizePipelineConfig(cfg)
 }
 
-// SavePipelineConfig validates, redacts secrets from last-run errors, and
-// atomically writes pipeline.json with mode 0600 inside okfDir.
+// SavePipelineConfig validates and atomically writes pipeline.json with mode
+// 0600 inside okfDir.
 func SavePipelineConfig(okfDir string, cfg PipelineConfig) error {
 	norm, err := NormalizePipelineConfig(cfg)
 	if err != nil {
 		return err
-	}
-	for i := range norm.Steps {
-		if norm.Steps[i].LastRun != nil {
-			cp := *norm.Steps[i].LastRun
-			cp.Error = fsutil.RedactSecrets(cp.Error)
-			cp.Summary = fsutil.RedactSecrets(cp.Summary)
-			norm.Steps[i].LastRun = &cp
-		}
 	}
 	data, err := json.MarshalIndent(norm, "", "  ")
 	if err != nil {
@@ -428,10 +420,10 @@ type RunState struct {
 	Logs       []string `json:"logs,omitempty"`
 }
 
-// AppendRunLog appends a secret-redacted [HH:MM:SS]-prefixed line to logs and
-// keeps the most recent MaxRunLogs lines.
+// AppendRunLog appends a [HH:MM:SS]-prefixed line to logs and keeps the most
+// recent MaxRunLogs lines.
 func AppendRunLog(logs []string, msg string) []string {
-	m := fsutil.RedactSecrets(strings.TrimSpace(msg))
+	m := strings.TrimSpace(msg)
 	if m == "" {
 		return logs
 	}
@@ -483,17 +475,8 @@ func LoadRunState(okfDir string) (RunState, error) {
 	return st, nil
 }
 
-// SaveRunState redacts secrets and atomically persists .run_state.json with mode 0600.
+// SaveRunState atomically persists .run_state.json with mode 0600.
 func SaveRunState(okfDir string, st RunState) error {
-	st.Error = fsutil.RedactSecrets(st.Error)
-	st.Message = fsutil.RedactSecrets(st.Message)
-	if len(st.Logs) > 0 {
-		redactedLogs := make([]string, len(st.Logs))
-		for i, line := range st.Logs {
-			redactedLogs[i] = fsutil.RedactSecrets(line)
-		}
-		st.Logs = redactedLogs
-	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal run state: %w", err)

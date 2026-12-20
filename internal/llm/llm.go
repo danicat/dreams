@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // Package llm provides the Gemini API client interface, structured JSON
-// generation, grounded search, Deep Research polling, secret redaction, and
-// strict JSON schemas for the Dream tri-memory engine.
+// generation, grounded search, Deep Research polling, secret-free error
+// classification, and strict JSON schemas for the Dream tri-memory engine.
 package llm
 
 import (
@@ -25,7 +25,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -33,12 +32,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
 	"google.golang.org/genai/interactions/retry"
-
-	"github.com/danicat/dreams/internal/fsutil"
 )
 
 const (
@@ -144,14 +143,7 @@ type DeepResearchResponse struct {
 
 // AuthStatus describes whether Gemini API or Vertex AI credentials are
 // configured without exposing any raw secret values.
-type AuthStatus struct {
-	Configured bool   `json:"configured"`
-	Backend    string `json:"backend"`
-	Source     string `json:"source"`
-	Project    string `json:"project,omitempty"`
-	Location   string `json:"location,omitempty"`
-	Detail     string `json:"detail"`
-}
+type AuthStatus = auth.Status
 
 // ModelInfo describes a Gemini model returned by the live Models API.
 type ModelInfo struct {
@@ -173,16 +165,35 @@ type Client interface {
 type Option func(*clientOptions)
 
 type clientOptions struct {
-	apiKey       string
-	backend      genai.Backend
-	project      string
-	location     string
-	baseURL      string
-	apiVersion   string
-	httpClient   *http.Client
-	clientConfig *genai.ClientConfig
-	retryDelays  []time.Duration
-	retrySet     bool
+	authStore   *auth.Store
+	snapshot    *auth.Snapshot
+	provider    *gemini.Provider
+	apiKey      string
+	backend     genai.Backend
+	baseURL     string
+	apiVersion  string
+	httpClient  *http.Client
+	retryDelays []time.Duration
+	retrySet    bool
+}
+
+// WithAuthStore binds the client to an isolated file-backed auth.Store so live
+// credential updates take effect automatically on the next SDK call.
+func WithAuthStore(store *auth.Store) Option {
+	return func(o *clientOptions) { o.authStore = store }
+}
+
+// WithSnapshot binds the client to a fixed auth.Snapshot (primarily for offline unit tests).
+func WithSnapshot(snap auth.Snapshot) Option {
+	return func(o *clientOptions) {
+		cp := snap
+		o.snapshot = &cp
+	}
+}
+
+// WithProvider injects a custom Gemini auth provider (for HTTP overrides or tests).
+func WithProvider(provider *gemini.Provider) Option {
+	return func(o *clientOptions) { o.provider = provider }
 }
 
 // WithAPIKey sets an explicit Gemini API key.
@@ -193,16 +204,6 @@ func WithAPIKey(key string) Option {
 // WithBackend selects the GenAI backend (BackendGeminiAPI or BackendVertexAI).
 func WithBackend(backend genai.Backend) Option {
 	return func(o *clientOptions) { o.backend = backend }
-}
-
-// WithProject sets the GCP project ID for Vertex AI.
-func WithProject(project string) Option {
-	return func(o *clientOptions) { o.project = project }
-}
-
-// WithLocation sets the GCP location/region for Vertex AI.
-func WithLocation(location string) Option {
-	return func(o *clientOptions) { o.location = location }
 }
 
 // WithBaseURL overrides the API base URL (primarily for testing).
@@ -218,11 +219,6 @@ func WithAPIVersion(version string) Option {
 // WithHTTPClient sets a custom HTTP client.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(o *clientOptions) { o.httpClient = hc }
-}
-
-// WithClientConfig supplies a full genai.ClientConfig directly.
-func WithClientConfig(cfg *genai.ClientConfig) Option {
-	return func(o *clientOptions) { o.clientConfig = cfg }
 }
 
 // WithRetryDelays overrides the transient retry backoff schedule (primarily for testing).
@@ -243,10 +239,12 @@ func (c *GenAIClient) retrySchedule() []time.Duration {
 
 // GenAIClient implements Client backed by google.golang.org/genai.
 type GenAIClient struct {
-	opts clientOptions
+	opts     clientOptions
+	provider *gemini.Provider
 
-	mu     sync.Mutex
-	client *genai.Client
+	mu        sync.Mutex
+	client    *genai.Client
+	clientRev uint64
 }
 
 // NewClient creates a new GenAIClient. The underlying SDK client is initialized
@@ -259,233 +257,82 @@ func NewClient(_ context.Context, opts ...Option) (*GenAIClient, error) {
 			fn(&o)
 		}
 	}
-	return &GenAIClient{opts: o}, nil
+	prov := o.provider
+	if prov == nil {
+		var pOpts []gemini.Option
+		if o.httpClient != nil {
+			pOpts = append(pOpts, gemini.WithHTTPClient(o.httpClient))
+		}
+		if o.baseURL != "" {
+			pOpts = append(pOpts, gemini.WithBaseURL(o.baseURL))
+		}
+		if o.apiVersion != "" {
+			pOpts = append(pOpts, gemini.WithAPIVersion(o.apiVersion))
+		}
+		prov = gemini.NewProvider(pOpts...)
+	}
+	return &GenAIClient{
+		opts:     o,
+		provider: prov,
+	}, nil
+}
+
+func (c *GenAIClient) inlineSnapshot() auth.Snapshot {
+	if c.opts.snapshot != nil {
+		return *c.opts.snapshot
+	}
+	vals := make(map[string]string)
+	if c.opts.backend == genai.BackendEnterprise || c.opts.backend == genai.BackendVertexAI {
+		vals[auth.EnvUseEnterprise] = "true"
+	} else if k := strings.TrimSpace(c.opts.apiKey); k != "" {
+		vals[auth.EnvGeminiAPIKey] = k
+	}
+	return auth.NewSnapshot(vals, c.provider)
+}
+
+func (c *GenAIClient) activeBackend() auth.Backend {
+	return c.CheckAuth(context.Background()).Backend
 }
 
 func (c *GenAIClient) sdkClient(ctx context.Context) (*genai.Client, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.opts.authStore != nil {
+		snap, err := c.opts.authStore.Reload()
+		if err != nil {
+			return nil, gemini.ClassifyError("reload auth configuration", c.opts.authStore.Status().Backend, err)
+		}
+		if c.client != nil && c.clientRev == snap.Revision() {
+			return c.client, nil
+		}
+		cli, err := c.provider.NewClient(ctx, snap)
+		if err != nil {
+			return nil, err
+		}
+		c.client = cli
+		c.clientRev = snap.Revision()
+		return cli, nil
+	}
+
 	if c.client != nil {
 		return c.client, nil
 	}
 
-	var cfg genai.ClientConfig
-	if c.opts.clientConfig != nil {
-		cfg = *c.opts.clientConfig
-	}
-	if c.opts.apiKey != "" {
-		cfg.APIKey = c.opts.apiKey
-	}
-	if c.opts.backend != genai.BackendUnspecified {
-		cfg.Backend = c.opts.backend
-	}
-	if c.opts.project != "" {
-		cfg.Project = c.opts.project
-	}
-	if c.opts.location != "" {
-		cfg.Location = c.opts.location
-	}
-	// Resolve standard Google GenAI / ADK env vars cleanly (ignoring empty or
-	// unexpanded "${VAR}" placeholders from host templates).
-	if cfg.Backend == genai.BackendUnspecified {
-		if envTruthy("GOOGLE_GENAI_USE_ENTERPRISE") || envTruthy("GOOGLE_GENAI_USE_VERTEXAI") {
-			cfg.Backend = genai.BackendEnterprise
-		}
-	}
-	if cfg.Backend == genai.BackendEnterprise || cfg.Backend == genai.BackendVertexAI {
-		if cfg.Project == "" {
-			cfg.Project = cleanEnv("GOOGLE_CLOUD_PROJECT")
-		}
-		if cfg.Location == "" {
-			cfg.Location = firstNonEmpty(cleanEnv("GOOGLE_CLOUD_LOCATION"), cleanEnv("GOOGLE_CLOUD_REGION"), "global")
-		}
-	} else if cfg.APIKey == "" {
-		cfg.APIKey = firstNonEmpty(cleanEnv("GOOGLE_API_KEY"), cleanEnv("GEMINI_API_KEY"))
-	}
-	if c.opts.httpClient != nil {
-		cfg.HTTPClient = c.opts.httpClient
-	}
-	if c.opts.baseURL != "" {
-		cfg.HTTPOptions.BaseURL = c.opts.baseURL
-	}
-	if c.opts.apiVersion != "" {
-		cfg.HTTPOptions.APIVersion = c.opts.apiVersion
-	}
-
-	cli, err := genai.NewClient(ctx, &cfg)
+	cli, err := c.provider.NewClient(ctx, c.inlineSnapshot())
 	if err != nil {
-		return nil, c.redactError(fmt.Errorf("initialize genai client: %w", err))
+		return nil, err
 	}
 	c.client = cli
 	return cli, nil
 }
 
 // CheckAuth inspects configured credentials without returning raw secret values.
-func (c *GenAIClient) CheckAuth(ctx context.Context) AuthStatus {
-	return checkAuthWithOptions(ctx, c.opts)
-}
-
-// CheckAuth inspects environment credentials without returning raw secret values.
-func CheckAuth(ctx context.Context) AuthStatus {
-	return checkAuthWithOptions(ctx, clientOptions{})
-}
-
-func checkAuthWithOptions(_ context.Context, opts clientOptions) AuthStatus {
-	useEnterprise := opts.backend == genai.BackendEnterprise || opts.backend == genai.BackendVertexAI
-	if !useEnterprise && opts.clientConfig != nil && (opts.clientConfig.Backend == genai.BackendEnterprise || opts.clientConfig.Backend == genai.BackendVertexAI) {
-		useEnterprise = true
+func (c *GenAIClient) CheckAuth(_ context.Context) AuthStatus {
+	if c.opts.authStore != nil {
+		return c.opts.authStore.Settings().Auth
 	}
-	if !useEnterprise && opts.backend == genai.BackendUnspecified {
-		useEnterprise = envTruthy("GOOGLE_GENAI_USE_ENTERPRISE") || envTruthy("GOOGLE_GENAI_USE_VERTEXAI")
-	}
-
-	if useEnterprise {
-		project := firstNonEmpty(
-			opts.project,
-			configProject(opts.clientConfig),
-			cleanEnv("GOOGLE_CLOUD_PROJECT"),
-		)
-		location := firstNonEmpty(
-			opts.location,
-			configLocation(opts.clientConfig),
-			cleanEnv("GOOGLE_CLOUD_LOCATION"),
-			cleanEnv("GOOGLE_CLOUD_REGION"),
-		)
-		if project == "" {
-			return AuthStatus{
-				Configured: false,
-				Backend:    "gemini_enterprise",
-				Source:     "google_cloud_adc",
-				Project:    project,
-				Location:   location,
-				Detail:     "Gemini Enterprise backend selected, but GOOGLE_CLOUD_PROJECT is required.",
-			}
-		}
-		if location == "" {
-			location = "global"
-		}
-		source := "google_cloud_adc"
-		if creds := strings.TrimSpace(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); creds != "" {
-			if _, err := os.Stat(creds); err != nil {
-				return AuthStatus{
-					Configured: false,
-					Backend:    "gemini_enterprise",
-					Source:     "GOOGLE_APPLICATION_CREDENTIALS",
-					Project:    project,
-					Location:   location,
-					Detail:     "GOOGLE_APPLICATION_CREDENTIALS points to a missing or unreadable file.",
-				}
-			}
-			source = "GOOGLE_APPLICATION_CREDENTIALS"
-		} else if opts.clientConfig != nil && opts.clientConfig.Credentials != nil {
-			source = "explicit_credentials"
-		} else if !hasDefaultADCFile() {
-			return AuthStatus{
-				Configured: false,
-				Backend:    "gemini_enterprise",
-				Source:     "google_cloud_adc",
-				Project:    project,
-				Location:   location,
-				Detail:     "Google Cloud project and location are set, but Application Default Credentials were not found. Run `gcloud auth application-default login`.",
-			}
-		}
-		return AuthStatus{
-			Configured: true,
-			Backend:    "gemini_enterprise",
-			Source:     source,
-			Project:    project,
-			Location:   location,
-			Detail:     fmt.Sprintf("Gemini Enterprise configured for project %s in %s via %s.", project, location, source),
-		}
-	}
-
-	if strings.TrimSpace(opts.apiKey) != "" || (opts.clientConfig != nil && strings.TrimSpace(opts.clientConfig.APIKey) != "") {
-		return AuthStatus{
-			Configured: true,
-			Backend:    "gemini_api",
-			Source:     "explicit_api_key",
-			Detail:     "Gemini API key configured via client options.",
-		}
-	}
-	if cleanEnv("GOOGLE_API_KEY") != "" {
-		return AuthStatus{
-			Configured: true,
-			Backend:    "gemini_api",
-			Source:     "GOOGLE_API_KEY",
-			Detail:     "Gemini API key configured via GOOGLE_API_KEY.",
-		}
-	}
-	if cleanEnv("GEMINI_API_KEY") != "" {
-		return AuthStatus{
-			Configured: true,
-			Backend:    "gemini_api",
-			Source:     "GEMINI_API_KEY",
-			Detail:     "Gemini API key configured via GEMINI_API_KEY.",
-		}
-	}
-	return AuthStatus{
-		Configured: false,
-		Backend:    "none",
-		Source:     "none",
-		Detail:     "No Gemini Developer API key or Gemini Enterprise credentials configured. Set GEMINI_API_KEY (or GOOGLE_API_KEY), or set GOOGLE_GENAI_USE_ENTERPRISE=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION.",
-	}
-}
-
-func configProject(cfg *genai.ClientConfig) string {
-	if cfg == nil {
-		return ""
-	}
-	return cfg.Project
-}
-
-func configLocation(cfg *genai.ClientConfig) string {
-	if cfg == nil {
-		return ""
-	}
-	return cfg.Location
-}
-
-func hasDefaultADCFile() bool {
-	const adcFilename = "application_default_credentials.json"
-	if cfgDir := cleanEnv("CLOUDSDK_CONFIG"); cfgDir != "" {
-		info, err := os.Stat(filepath.Join(cfgDir, adcFilename))
-		return err == nil && !info.IsDir()
-	}
-	var candidates []string
-	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-		candidates = append(candidates, filepath.Join(appData, "gcloud", adcFilename))
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, ".config", "gcloud", adcFilename))
-	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
-func cleanEnv(name string) string {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" || (strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")) {
-		return ""
-	}
-	return v
-}
-
-func envTruthy(name string) bool {
-	v := strings.ToLower(cleanEnv(name))
-	return v == "1" || v == "true" || v == "yes"
+	return c.inlineSnapshot().Status()
 }
 
 // ListModels queries the live Gemini Models API and returns models matching
@@ -497,8 +344,9 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 	}
 	client, err := c.sdkClient(ctx)
 	if err != nil {
-		return nil, c.redactError(fmt.Errorf("init sdk client for list models: %w", err))
+		return nil, err
 	}
+	backend := c.activeBackend()
 
 	delays := c.retrySchedule()
 	maxRetries := len(delays)
@@ -547,14 +395,14 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 		}
 		lastErr = iterErr
 		if ctx.Err() != nil || !isRetryableError(iterErr) || attempt == maxRetries {
-			return nil, c.redactError(fmt.Errorf("list models: %w", iterErr))
+			return nil, gemini.ClassifyError("list models", backend, iterErr)
 		}
 		wait := computeRetryWait(delays[attempt], iterErr)
 		if err := sleepWithContext(ctx, wait); err != nil {
-			return nil, fmt.Errorf("list models cancelled during retry backoff: %w", err)
+			return nil, gemini.ClassifyError("list models", backend, err)
 		}
 	}
-	return nil, c.redactError(fmt.Errorf("list models: %w", lastErr))
+	return nil, gemini.ClassifyError("list models", backend, lastErr)
 }
 
 // GenerateJSON executes a stateless structured JSON generation call.
@@ -614,6 +462,8 @@ func (c *GenAIClient) GenerateJSON(ctx context.Context, req JSONRequest) (JSONRe
 	if err != nil {
 		return JSONResponse{}, err
 	}
+	backend := c.activeBackend()
+	op := fmt.Sprintf("generate content (model=%q)", model)
 
 	delays := c.retrySchedule()
 	maxRetries := len(delays)
@@ -632,18 +482,18 @@ func (c *GenAIClient) GenerateJSON(ctx context.Context, req JSONRequest) (JSONRe
 		}
 		lastErr = callErr
 		if ctx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-			return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q): %w", model, callErr))
+			return JSONResponse{}, gemini.ClassifyError(op, backend, callErr)
 		}
 		wait := computeRetryWait(delays[attempt], callErr)
 		if req.OnRetry != nil {
-			req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
+			req.OnRetry(attempt+1, maxRetries, wait, gemini.ClassifyError(op, backend, callErr))
 		}
 		if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
-			return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q) cancelled during retry backoff: %w", model, sleepErr))
+			return JSONResponse{}, gemini.ClassifyError(op, backend, sleepErr)
 		}
 	}
 	if lastErr != nil {
-		return JSONResponse{}, c.redactError(fmt.Errorf("generate content (model=%q): %w", model, lastErr))
+		return JSONResponse{}, gemini.ClassifyError(op, backend, lastErr)
 	}
 	if resp == nil {
 		return JSONResponse{}, fmt.Errorf("generate content (model=%q): empty response", model)
@@ -657,7 +507,7 @@ func (c *GenAIClient) GenerateJSON(ctx context.Context, req JSONRequest) (JSONRe
 
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(rawText), &parsed); err != nil {
-		return JSONResponse{}, c.redactError(fmt.Errorf("model %q returned invalid JSON object: %w (raw: %s)", model, err, clipString(rawText, 500)))
+		return JSONResponse{}, fmt.Errorf("model %q returned invalid JSON object: %w", model, err)
 	}
 	if parsed == nil {
 		return JSONResponse{}, fmt.Errorf("model %q returned null JSON payload; expected object", model)
@@ -701,6 +551,8 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 	if err != nil {
 		return DeepResearchResponse{}, err
 	}
+	backend := c.activeBackend()
+	startOp := fmt.Sprintf("start deep research (agent=%q)", agent)
 
 	apiVersion := c.opts.apiVersion
 	if apiVersion == "" {
@@ -730,14 +582,14 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 			break
 		}
 		if runCtx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-			return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q): %w", agent, callErr))
+			return DeepResearchResponse{}, gemini.ClassifyError(startOp, backend, callErr)
 		}
 		wait := computeRetryWait(delays[attempt], callErr)
 		if req.OnRetry != nil {
-			req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
+			req.OnRetry(attempt+1, maxRetries, wait, gemini.ClassifyError(startOp, backend, callErr))
 		}
 		if sleepErr := sleepWithContext(runCtx, wait); sleepErr != nil {
-			return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q) cancelled during retry backoff: %w", agent, sleepErr))
+			return DeepResearchResponse{}, gemini.ClassifyError(startOp, backend, sleepErr)
 		}
 	}
 	if startResp == nil || startResp.Interaction == nil {
@@ -746,25 +598,26 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 
 	runID := strings.TrimSpace(derefString(startResp.Interaction.ID))
 	if !isValidRunID(runID) {
-		return DeepResearchResponse{}, c.redactError(fmt.Errorf("start deep research (agent=%q): invalid interaction id %q", agent, runID))
+		return DeepResearchResponse{}, fmt.Errorf("start deep research (agent=%q): invalid interaction id", agent)
 	}
 
 	// Handle immediate completion or terminal failure if returned synchronously.
 	if resp, done, err := evaluateInteraction(runID, startResp.Interaction); done || err != nil {
-		return resp, c.redactError(err)
+		return resp, err
 	}
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	pollOp := fmt.Sprintf("poll deep research run %q", runID)
 	lastStatus := string(startResp.Interaction.Status)
 	for {
 		select {
 		case <-runCtx.Done():
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
+				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q): %w", runID, timeout, lastStatus, context.DeadlineExceeded)
 			}
-			return DeepResearchResponse{}, c.redactError(fmt.Errorf("deep research run %q cancelled: %w", runID, runCtx.Err()))
+			return DeepResearchResponse{}, gemini.ClassifyError(pollOp, backend, runCtx.Err())
 		case <-ticker.C:
 		}
 
@@ -779,20 +632,20 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 				break
 			}
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
+				return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q): %w", runID, timeout, lastStatus, context.DeadlineExceeded)
 			}
 			if runCtx.Err() != nil || !isRetryableError(callErr) || attempt == maxRetries {
-				return DeepResearchResponse{}, c.redactError(fmt.Errorf("poll deep research run %q: %w", runID, callErr))
+				return DeepResearchResponse{}, gemini.ClassifyError(pollOp, backend, callErr)
 			}
 			wait := computeRetryWait(delays[attempt], callErr)
 			if req.OnRetry != nil {
-				req.OnRetry(attempt+1, maxRetries, wait, c.redactError(callErr))
+				req.OnRetry(attempt+1, maxRetries, wait, gemini.ClassifyError(pollOp, backend, callErr))
 			}
 			if sleepErr := sleepWithContext(runCtx, wait); sleepErr != nil {
 				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-					return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q)", runID, timeout, lastStatus)
+					return DeepResearchResponse{}, fmt.Errorf("deep research run %q timed out after %s (last status=%q): %w", runID, timeout, lastStatus, context.DeadlineExceeded)
 				}
-				return DeepResearchResponse{}, c.redactError(fmt.Errorf("poll deep research run %q cancelled during retry backoff: %w", runID, sleepErr))
+				return DeepResearchResponse{}, gemini.ClassifyError(pollOp, backend, sleepErr)
 			}
 		}
 		if getResp == nil || getResp.Interaction == nil {
@@ -801,7 +654,7 @@ func (c *GenAIClient) DeepResearch(ctx context.Context, req DeepResearchRequest)
 
 		lastStatus = string(getResp.Interaction.Status)
 		if resp, done, err := evaluateInteraction(runID, getResp.Interaction); done || err != nil {
-			return resp, c.redactError(err)
+			return resp, err
 		}
 	}
 }
@@ -823,10 +676,6 @@ func evaluateInteraction(runID string, inter *interactions.Interaction) (DeepRes
 		interactions.InteractionStatusCancelled,
 		interactions.InteractionStatusIncomplete,
 		interactions.InteractionStatusBudgetExceeded:
-		detail := formatInteractionErrors(inter.Errors)
-		if detail != "" {
-			return DeepResearchResponse{}, true, redactError(fmt.Errorf("deep research run %q ended with status=%q: %s", runID, inter.Status, detail))
-		}
 		return DeepResearchResponse{}, true, fmt.Errorf("deep research run %q ended with status=%q", runID, inter.Status)
 	default:
 		return DeepResearchResponse{}, false, nil
@@ -905,26 +754,6 @@ func extractInteractionUsage(u *interactions.Usage) Usage {
 		CachedTokens:     derefInt(u.TotalCachedTokens),
 		TotalTokens:      derefInt(u.TotalTokens),
 	}
-}
-
-func formatInteractionErrors(errs []interactions.Error) string {
-	if len(errs) == 0 {
-		return ""
-	}
-	var msgs []string
-	for _, e := range errs {
-		msg := strings.TrimSpace(derefString(e.Message))
-		code := strings.TrimSpace(derefString(e.Code))
-		switch {
-		case code != "" && msg != "":
-			msgs = append(msgs, fmt.Sprintf("%s: %s", code, msg))
-		case msg != "":
-			msgs = append(msgs, msg)
-		case code != "":
-			msgs = append(msgs, code)
-		}
-	}
-	return strings.Join(msgs, "; ")
 }
 
 func extractGenerateContentCitations(resp *genai.GenerateContentResponse) []Citation {
@@ -1039,6 +868,9 @@ func isRetryableError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, gemini.ErrRateLimited) {
+		return true
+	}
 	var apiErr genai.APIError
 	if errors.As(err, &apiErr) {
 		return isRetryableAPIError(apiErr)
@@ -1152,27 +984,6 @@ var runIDRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 func isValidRunID(id string) bool {
 	return id != "" && !strings.HasPrefix(id, "-") && runIDRe.MatchString(id)
-}
-
-func (c *GenAIClient) redactError(err error) error {
-	if err == nil {
-		return nil
-	}
-	return errors.New(fsutil.RedactSecretsWithValues(err.Error(), c.opts.apiKey))
-}
-
-func redactError(err error) error {
-	if err == nil {
-		return nil
-	}
-	return errors.New(fsutil.RedactSecrets(err.Error()))
-}
-
-func clipString(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
 }
 
 func derefString(p *string) string {

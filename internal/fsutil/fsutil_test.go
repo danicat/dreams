@@ -17,7 +17,6 @@ package fsutil_test
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -198,51 +197,6 @@ func TestOpenRootResolvesSymlinks(t *testing.T) {
 	}
 }
 
-func TestRedactSecrets(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "test-configured-gemini-secret")
-	t.Setenv("GOOGLE_API_KEY", "")
-
-	cases := []struct {
-		name   string
-		input  string
-		secret string
-	}{
-		{"exact_env_secret", "upstream rejected test-configured-gemini-secret on retry", "test-configured-gemini-secret"},
-		{"bearer", "Authorization: Bearer test-bearer-token-value.sig", "test-bearer-token-value.sig"},
-		{"env_key_val", "export GEMINI_API_KEY=test-env-secret-value", "test-env-secret-value"},
-		{"google_key_kv", "GOOGLE_API_KEY=test-short-key", "test-short-key"},
-		{"anthropic_key_kv", "ANTHROPIC_API_KEY=test-anthropic-secret", "test-anthropic-secret"},
-		{"aws_secret_kv", "AWS_SECRET_ACCESS_KEY=test-aws-secret-value", "test-aws-secret-value"},
-		{"x_goog_api_key", "X-GOOG-API-KEY: test-goog-secret-header", "test-goog-secret-header"},
-		{"access_token_kv", "ACCESS_TOKEN=test-custom-token-value", "test-custom-token-value"},
-		{"url_query_key", "GET https://generativelanguage.googleapis.com/v1beta/models?key=test-query-secret&pageSize=10", "test-query-secret"},
-		{"url_amp_key", "GET https://example.com/api?foo=1&key=test-amp-secret", "test-amp-secret"},
-		{"password_kv", "PASSWORD: test-secret-pass-99", "test-secret-pass-99"},
-		{"token_kv", "token: test-token-secret-123", "test-token-secret-123"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := fsutil.RedactSecrets(tc.input)
-			if strings.Contains(out, tc.secret) {
-				t.Errorf("secret %q leaked in output: %q", tc.secret, out)
-			}
-			if !strings.Contains(out, "[REDACTED]") {
-				t.Errorf("expected [REDACTED] marker in output: %q", out)
-			}
-		})
-	}
-
-	if got := fsutil.RedactSecretsWithValues("failed using test-extra-secret", "test-extra-secret"); got != "failed using [REDACTED]" {
-		t.Errorf("RedactSecretsWithValues got %q, want %q", got, "failed using [REDACTED]")
-	}
-
-	safe := "normal log line with no secrets"
-	if got := fsutil.RedactSecrets(safe); got != safe {
-		t.Errorf("safe input modified: got %q, want %q", got, safe)
-	}
-}
-
 func TestAtomicWriteInRootAndVerifyFileInRoot(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "bundle")
@@ -386,5 +340,35 @@ func TestAtomicWriteInRootAndVerifyFileInRoot(t *testing.T) {
 				t.Errorf("expected VerifyFileInRoot(%q, %q) to fail", tc.root, tc.target)
 			}
 		})
+	}
+}
+
+func TestAtomicWriteInRootRejectsPluginRoot(t *testing.T) {
+	base := t.TempDir()
+	pluginRoot := filepath.Join(base, "plugin")
+	if err := os.MkdirAll(pluginRoot, 0o700); err != nil {
+		t.Fatalf("mkdir pluginRoot: %v", err)
+	}
+	t.Setenv("PLUGIN_ROOT", pluginRoot)
+
+	if err := fsutil.AtomicWriteInRoot(pluginRoot, "tamper.md", []byte("nope"), 0o600); err == nil {
+		t.Fatal("expected AtomicWriteInRoot directly inside PLUGIN_ROOT to fail")
+	}
+	if _, err := os.Stat(filepath.Join(pluginRoot, "tamper.md")); !os.IsNotExist(err) {
+		t.Fatal("file should not have been created inside PLUGIN_ROOT")
+	}
+
+	nestedInPlugin := filepath.Join(pluginRoot, "nested", "bundle")
+	if err := fsutil.AtomicWriteInRoot(nestedInPlugin, "insights/tamper.md", []byte("nope"), 0o600); err == nil {
+		t.Fatal("expected AtomicWriteInRoot in subdirectory of PLUGIN_ROOT to fail")
+	}
+	if _, err := os.Stat(nestedInPlugin); !os.IsNotExist(err) {
+		t.Fatal("subdirectory should not have been created inside PLUGIN_ROOT")
+	}
+
+	// Sibling directory outside PLUGIN_ROOT remains writable.
+	otherRoot := filepath.Join(base, "data")
+	if err := fsutil.AtomicWriteInRoot(otherRoot, "insights/ok.md", []byte("ok\n"), 0o600); err != nil {
+		t.Fatalf("expected AtomicWriteInRoot outside PLUGIN_ROOT to succeed, got: %v", err)
 	}
 }

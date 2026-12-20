@@ -3,10 +3,11 @@ module github.com/danicat/dreams
 go 1.27.0
 
 require (
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/danicat/mcp-app-kit v0.1.1
+	github.com/danicat/mcp-app-kit/auth/gemini v0.1.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/sys v0.51.0
-	golang.org/x/term v0.49.0
-	google.golang.org/genai v1.80.0
+	google.golang.org/genai v1.85.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

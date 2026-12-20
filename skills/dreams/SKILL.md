@@ -79,7 +79,7 @@ node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), use the **Configure AI support** screen in Dreams (shown on first launch and reachable anytime via **Settings (`⌘,`)**) or run `setup auth`:
 
 - **Gemini Enterprise (Google Cloud ADC):** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --enterprise <project-id> --location global` (after `gcloud auth application-default login`).
-- **Gemini Developer API Key:** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --set-secret GEMINI_API_KEY` (interactive hidden prompt in the user's own terminal; never ask for API keys in chat).
+- **Gemini Developer API Key:** Run `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --init` and `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --path`, then add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-api-key>` directly to that `.env` file (never ask for API keys in chat).
 
 ### Step 3: Verify
 

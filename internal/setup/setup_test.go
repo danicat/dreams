@@ -77,10 +77,10 @@ func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...s
 
 func TestCheckDiagnostics(t *testing.T) {
 	secretKey := "test-secret-value-do-not-leak"
-	t.Setenv("GEMINI_API_KEY", secretKey)
-	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
-	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("GEMINI_API_KEY="+secretKey+"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
 
 	home := t.TempDir()
 	okfDir := filepath.Join(home, ".agents", "dreams")
@@ -113,6 +113,7 @@ func TestCheckDiagnostics(t *testing.T) {
 		OKFDir:   okfDir,
 		BrainDir: brainDir,
 		BinPath:  "/usr/local/bin/dreams",
+		DataDir:  dataDir,
 		Runner:   runner,
 		GOOS:     "linux",
 		HomeDir:  home,
@@ -327,6 +328,7 @@ func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
 }
 
 func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
+	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
 	fakeBin := t.TempDir()
 	fakeNode := filepath.Join(fakeBin, "node")
 	if err := os.WriteFile(fakeNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -362,8 +364,10 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	// 3. Explicit DREAMS_PLUGIN_ROOT resolves launch.mjs even for unrelated binPath.
 	t.Setenv("DREAMS_PLUGIN_ROOT", pluginRoot)
 	t.Setenv("PLUGIN_ROOT", "${PLUGIN_ROOT}")
+	pluginData := t.TempDir()
+	t.Setenv("PLUGIN_DATA", pluginData)
 
-	// 3a. macOS launchd plist emits [node, launch.mjs, --okf-dir, okfDir, run], WorkingDirectory, and DREAMS_PLUGIN_ROOT.
+	// 3a. macOS launchd plist emits [node, launch.mjs, --okf-dir, okfDir, run], WorkingDirectory, PLUGIN_ROOT, and PLUGIN_DATA (without legacy DREAMS_PLUGIN_ROOT).
 	home := t.TempDir()
 	okfDir := filepath.Join(home, ".agents", "dreams")
 	macRunner := &fakeRunner{}
@@ -396,11 +400,15 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 		"<string>" + okfDir + "</string>",
 		"<string>run</string>",
 		"<key>WorkingDirectory</key>\n\t<string>" + filepath.Dir(launchMJS) + "</string>",
-		"<key>DREAMS_PLUGIN_ROOT</key>\n\t\t<string>" + pluginRoot + "</string>",
+		"<key>PLUGIN_ROOT</key>\n\t\t<string>" + pluginRoot + "</string>",
+		"<key>PLUGIN_DATA</key>\n\t\t<string>" + pluginData + "</string>",
 	} {
 		if !strings.Contains(plistStr, want) {
 			t.Errorf("macOS plist missing %q:\n%s", want, plistStr)
 		}
+	}
+	if strings.Contains(plistStr, "DREAMS_PLUGIN_ROOT") {
+		t.Errorf("macOS plist should not emit legacy DREAMS_PLUGIN_ROOT:\n%s", plistStr)
 	}
 	if strings.Contains(plistStr, versionedBin) {
 		t.Errorf("macOS plist should reference launch.mjs instead of versioned binary %q:\n%s", versionedBin, plistStr)
@@ -418,7 +426,7 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 		t.Errorf("discoverMacOSPlist = %q, want %q", got, customPlist)
 	}
 
-	// 3b. Linux crontab quotes node and launch.mjs before --okf-dir <okfDir> run.
+	// 3b. Linux crontab quotes node, launch.mjs, and --data-dir before --okf-dir <okfDir> run.
 	linuxRunner := &fakeRunner{}
 	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
 		Hour:    3,
@@ -431,12 +439,12 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InstallScheduleWith(linux launch.mjs): %v", err)
 	}
-	wantCronPrefix := fmt.Sprintf("20 3 * * * %s %s --okf-dir %s run >>", shellQuote(fakeNode), shellQuote(launchMJS), shellQuote(okfDir))
+	wantCronPrefix := fmt.Sprintf("20 3 * * * %s %s --data-dir %s --okf-dir %s run >>", shellQuote(fakeNode), shellQuote(launchMJS), shellQuote(pluginData), shellQuote(okfDir))
 	if !strings.Contains(linuxRunner.crontab, wantCronPrefix) {
 		t.Errorf("crontab = %q, want prefix %q", linuxRunner.crontab, wantCronPrefix)
 	}
 
-	// 3c. Windows schtasks quotes node and launch.mjs in /TR.
+	// 3c. Windows schtasks quotes node, launch.mjs, and --data-dir before --okf-dir in /TR.
 	winRunner := &fakeRunner{}
 	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
 		Hour:    4,
@@ -449,7 +457,7 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InstallScheduleWith(windows launch.mjs): %v", err)
 	}
-	wantTR := fmt.Sprintf(`"%s" "%s" --okf-dir "%s" run`, fakeNode, launchMJS, okfDir)
+	wantTR := fmt.Sprintf(`"%s" "%s" --data-dir "%s" --okf-dir "%s" run`, fakeNode, launchMJS, pluginData, okfDir)
 	foundTR := false
 	for _, call := range winRunner.calls {
 		for i := 0; i < len(call.args)-1; i++ {
@@ -460,5 +468,156 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	}
 	if !foundTR {
 		t.Errorf("windows schtasks /TR not %q; calls = %+v", wantTR, winRunner.calls)
+	}
+}
+
+func TestResolveScheduleCommandPrefersMCPAppKitNodeBin(t *testing.T) {
+	fakePathBin := t.TempDir()
+	pathNode := filepath.Join(fakePathBin, "node")
+	if err := os.WriteFile(pathNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write path node: %v", err)
+	}
+	t.Setenv("PATH", fakePathBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	preferredDir := t.TempDir()
+	preferredNode := filepath.Join(preferredDir, "custom-node")
+	if err := os.WriteFile(preferredNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write preferred node: %v", err)
+	}
+
+	pluginRoot := t.TempDir()
+	launchMJS := filepath.Join(pluginRoot, "bin", "launch.mjs")
+	if err := os.MkdirAll(filepath.Dir(launchMJS), 0o755); err != nil {
+		t.Fatalf("mkdir plugin bin: %v", err)
+	}
+	if err := os.WriteFile(launchMJS, []byte("// launcher\n"), 0o755); err != nil {
+		t.Fatalf("write launch.mjs: %v", err)
+	}
+	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.2.1-darwin-arm64")
+
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", pluginRoot)
+	t.Setenv("MCP_APP_KIT_NODE_BIN", preferredNode)
+
+	prog, prefix := ResolveScheduleCommand(versionedBin)
+	if prog != preferredNode || len(prefix) != 1 || prefix[0] != launchMJS {
+		t.Fatalf("ResolveScheduleCommand with MCP_APP_KIT_NODE_BIN = (%q, %v), want (%q, [%q])", prog, prefix, preferredNode, launchMJS)
+	}
+
+	// Unexpanded placeholder or missing file falls back to PATH node.
+	t.Setenv("MCP_APP_KIT_NODE_BIN", "${MCP_APP_KIT_NODE_BIN}")
+	prog, prefix = ResolveScheduleCommand(versionedBin)
+	if prog != pathNode || len(prefix) != 1 || prefix[0] != launchMJS {
+		t.Fatalf("ResolveScheduleCommand with placeholder MCP_APP_KIT_NODE_BIN = (%q, %v), want (%q, [%q])", prog, prefix, pathNode, launchMJS)
+	}
+
+	t.Setenv("MCP_APP_KIT_NODE_BIN", filepath.Join(preferredDir, "missing-node"))
+	prog, prefix = ResolveScheduleCommand(versionedBin)
+	if prog != pathNode || len(prefix) != 1 || prefix[0] != launchMJS {
+		t.Fatalf("ResolveScheduleCommand with missing MCP_APP_KIT_NODE_BIN = (%q, %v), want (%q, [%q])", prog, prefix, pathNode, launchMJS)
+	}
+}
+
+func TestScheduleExplicitDataDirPropagation(t *testing.T) {
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_DATA", "/env/fallback/should-not-win")
+
+	explicitDataDir := "/custom/data's dir"
+	home := t.TempDir()
+	okfDir := filepath.Join(home, ".agents", "dreams")
+	binPath := "/usr/local/bin/dreams"
+
+	// 1. macOS launchd plist sets PLUGIN_DATA to explicit DataDir and omits DREAMS_PLUGIN_ROOT.
+	macRunner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    5,
+		Minute:  10,
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		DataDir: explicitDataDir,
+		Runner:  macRunner,
+		GOOS:    "darwin",
+		HomeDir: home,
+		UID:     501,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(darwin explicit DataDir): %v", err)
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
+	plistRaw, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	plistStr := string(plistRaw)
+	wantDataXML := "<key>PLUGIN_DATA</key>\n\t\t<string>" + xmlEscape(explicitDataDir) + "</string>"
+	if !strings.Contains(plistStr, wantDataXML) {
+		t.Errorf("macOS plist missing explicit PLUGIN_DATA %q:\n%s", wantDataXML, plistStr)
+	}
+	if strings.Contains(plistStr, "DREAMS_PLUGIN_ROOT") {
+		t.Errorf("macOS plist must not emit legacy DREAMS_PLUGIN_ROOT:\n%s", plistStr)
+	}
+	if strings.Contains(plistStr, "should-not-win") {
+		t.Errorf("macOS plist should prefer explicit DataDir over env PLUGIN_DATA:\n%s", plistStr)
+	}
+
+	// 2. Linux crontab passes --data-dir <shellQuote(DataDir)> before --okf-dir.
+	linuxRunner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    5,
+		Minute:  10,
+		OKFDir:  okfDir,
+		BinPath: binPath,
+		DataDir: explicitDataDir,
+		Runner:  linuxRunner,
+		GOOS:    "linux",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(linux explicit DataDir): %v", err)
+	}
+	wantCron := fmt.Sprintf("10 5 * * * %s --data-dir %s --okf-dir %s run >>", shellQuote(binPath), shellQuote(explicitDataDir), shellQuote(okfDir))
+	if !strings.Contains(linuxRunner.crontab, wantCron) {
+		t.Errorf("linux crontab = %q, want %q", linuxRunner.crontab, wantCron)
+	}
+
+	// 3. Windows schtasks passes --data-dir "<DataDir>" before --okf-dir and rejects quotes.
+	winRunner := &fakeRunner{}
+	winDataDir := `C:\Users\dev\AppData\Local\dreams`
+	winOKFDir := `C:\Users\dev\.agents\dreams`
+	winBin := `C:\Users\dev\bin\dreams.exe`
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    5,
+		Minute:  10,
+		OKFDir:  winOKFDir,
+		BinPath: winBin,
+		DataDir: winDataDir,
+		Runner:  winRunner,
+		GOOS:    "windows",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith(windows explicit DataDir): %v", err)
+	}
+	wantTR := fmt.Sprintf(`"%s" --data-dir "%s" --okf-dir "%s" run`, winBin, winDataDir, winOKFDir)
+	foundTR := false
+	for _, call := range winRunner.calls {
+		for i := 0; i < len(call.args)-1; i++ {
+			if call.args[i] == "/TR" && call.args[i+1] == wantTR {
+				foundTR = true
+			}
+		}
+	}
+	if !foundTR {
+		t.Errorf("windows schtasks /TR not %q; calls = %+v", wantTR, winRunner.calls)
+	}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    5,
+		Minute:  10,
+		OKFDir:  winOKFDir,
+		BinPath: winBin,
+		DataDir: `C:\bad"dir`,
+		Runner:  winRunner,
+		GOOS:    "windows",
+		HomeDir: home,
+	}); err == nil {
+		t.Errorf("expected error for double quote in Windows DataDir")
 	}
 }

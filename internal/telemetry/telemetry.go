@@ -87,8 +87,8 @@ func Append(root string, ev Event) error {
 	if strings.TrimSpace(ev.TS) == "" {
 		ev.TS = time.Now().UTC().Format(time.RFC3339)
 	}
-	ev.Query = fsutil.RedactSecrets(ev.Query)
-	ev.Target = fsutil.RedactSecrets(ev.Target)
+	ev.Query = strings.TrimSpace(ev.Query)
+	ev.Target = strings.TrimSpace(ev.Target)
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return fmt.Errorf("marshal telemetry event: %w", err)
