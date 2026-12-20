@@ -40,7 +40,7 @@ import (
 	"github.com/danicat/dreams/internal/telemetry"
 )
 
-var version = "0.2.2"
+var version = "0.2.3"
 
 type nopWriteCloser struct {
 	io.Writer

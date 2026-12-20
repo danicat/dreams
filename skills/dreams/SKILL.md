@@ -12,6 +12,7 @@ license: Apache-2.0
 metadata:
   category: agents
   tags: "dreams, dream, memory, okf, map-reduce, provenance, telemetry, mcp, plugin"
+  version: "0.2.3"
 ---
 
 # Dreams Memory System: Zero-Context Agent Guide

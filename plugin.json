@@ -1,7 +1,7 @@
 {
   "name": "dreams",
   "displayName": "Dreams",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "Apache-2.0",
   "description": "Double-Diamond memory and open-box discovery engine for Antigravity: distills coding sessions into project architecture guides, cross-project playbooks, external discoveries, and raw-provenance episodes with an interactive Routine & Memory MCP App.",
   "logo": "assets/logo.svg",

@@ -460,7 +460,7 @@ const state = {
   bootstrapped: false,
 };
 
-const app = new App({ name: 'Dreams', version: '0.2.2' }, {}, { autoResize: false });
+const app = new App({ name: 'Dreams', version: '0.2.3' }, {}, { autoResize: false });
 const isHosted = window.parent !== null && window.parent !== window;
 let connected = false;
 let initialAuthHydrated = false;
