@@ -17,6 +17,7 @@ package setup
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -73,19 +74,24 @@ func TestValidateProjectsDir(t *testing.T) {
 		}
 	}
 
-	// Symlink inside temp dir pointing to /etc (and any non-existent child beneath it) must be rejected.
-	link := filepath.Join(t.TempDir(), "etc-link")
-	if err := os.Symlink("/etc", link); err == nil {
+	// Symlink inside temp dir pointing to a restricted OS system directory
+	// (and any non-existent child beneath it) must be rejected.
+	sysTarget := "/etc"
+	if runtime.GOOS == "windows" {
+		sysTarget = `C:\Windows`
+	}
+	link := filepath.Join(t.TempDir(), "sys-link")
+	if err := os.Symlink(sysTarget, link); err == nil {
 		if err := ValidateProjectsDir(link); err == nil {
-			t.Errorf("ValidateProjectsDir(%q -> /etc) expected error, got nil", link)
+			t.Errorf("ValidateProjectsDir(%q -> %s) expected error, got nil", link, sysTarget)
 		}
 		nonExistentChild := filepath.Join(link, "nonexistent-child")
 		if err := ValidateProjectsDir(nonExistentChild); err == nil {
-			t.Errorf("ValidateProjectsDir(%q -> /etc/nonexistent-child) expected error, got nil", nonExistentChild)
+			t.Errorf("ValidateProjectsDir(%q -> %s/nonexistent-child) expected error, got nil", nonExistentChild, sysTarget)
 		}
 		deepChild := filepath.Join(link, "nonexistent", "deep", "child")
 		if err := ValidateProjectsDir(deepChild); err == nil {
-			t.Errorf("ValidateProjectsDir(%q -> /etc/nonexistent/deep/child) expected error, got nil", deepChild)
+			t.Errorf("ValidateProjectsDir(%q -> %s/nonexistent/deep/child) expected error, got nil", deepChild, sysTarget)
 		}
 	}
 }

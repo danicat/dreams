@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -197,8 +198,10 @@ func TestBuildSessionStartMatchesWorkspaceInsightsAndLogsTelemetry(t *testing.T)
 	if err != nil {
 		t.Fatalf("stat telemetry.jsonl: %v", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("telemetry.jsonl perm = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("telemetry.jsonl perm = %o, want 0600", perm)
+		}
 	}
 	rawTel, err := os.ReadFile(telPath)
 	if err != nil {

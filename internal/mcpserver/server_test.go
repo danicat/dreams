@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -530,8 +531,10 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat persisted skill draft: %v", err)
 	}
-	if perm := draftInfo.Mode().Perm(); perm != 0o600 {
-		t.Errorf("skill draft perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := draftInfo.Mode().Perm(); perm != 0o600 {
+			t.Errorf("skill draft perm = %04o, want 0600", perm)
+		}
 	}
 
 	revPrevRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -650,8 +653,10 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat config.json: %v", err)
 	}
-	if perm := cfgInfo.Mode().Perm(); perm != 0o600 {
-		t.Errorf("config.json perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := cfgInfo.Mode().Perm(); perm != 0o600 {
+			t.Errorf("config.json perm = %04o, want 0600", perm)
+		}
 	}
 	// Saving non-secret settings must keep the existing LLM client and models cache warm.
 	modelsAfterSave, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -768,8 +773,10 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat .env: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf(".env perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf(".env perm = %04o, want 0600", perm)
+		}
 	}
 
 	// 3b. Testing Enterprise auth via app_refresh_auth verifies live connectivity.

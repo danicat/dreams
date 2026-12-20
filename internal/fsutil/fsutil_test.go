@@ -17,6 +17,7 @@ package fsutil_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,8 +39,10 @@ func TestEnsureBundleDirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat root: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		t.Errorf("root perm = %04o, want 0700", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Errorf("root perm = %04o, want 0700", perm)
+		}
 	}
 
 	for _, layer := range layers {
@@ -51,8 +54,10 @@ func TestEnsureBundleDirs(t *testing.T) {
 		if !st.IsDir() {
 			t.Errorf("layer %q is not a directory", layer)
 		}
-		if perm := st.Mode().Perm(); perm != 0o700 {
-			t.Errorf("layer %q perm = %04o, want 0700", layer, perm)
+		if runtime.GOOS != "windows" {
+			if perm := st.Mode().Perm(); perm != 0o700 {
+				t.Errorf("layer %q perm = %04o, want 0700", layer, perm)
+			}
 		}
 	}
 }
@@ -68,8 +73,10 @@ func TestAtomicWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat target: %v", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Errorf("perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Errorf("perm = %04o, want 0600", perm)
+		}
 	}
 
 	if err := fsutil.AtomicWrite(target, []byte("hello v2\n"), 0o600); err != nil {
@@ -107,8 +114,10 @@ func TestAppendJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Errorf("perm = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Errorf("perm = %04o, want 0600", perm)
+		}
 	}
 
 	data, err := os.ReadFile(p)
@@ -214,8 +223,12 @@ func TestAtomicWriteInRootAndVerifyFileInRoot(t *testing.T) {
 	if err != nil || string(got) != "ok\n" {
 		t.Fatalf("read written file: data=%q err=%v", string(got), err)
 	}
-	if st, err := os.Stat(validFile); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("stat written file: err=%v perm=%v", err, st.Mode().Perm())
+	st, err := os.Stat(validFile)
+	if err != nil {
+		t.Fatalf("stat written file: %v", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("stat written file: perm=%v, want 0600", st.Mode().Perm())
 	}
 
 	// Overwrite existing file atomically with no leftover temp files.

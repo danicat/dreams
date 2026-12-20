@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -330,7 +331,11 @@ func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
 func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
 	fakeBin := t.TempDir()
-	fakeNode := filepath.Join(fakeBin, "node")
+	nodeName := "node"
+	if runtime.GOOS == "windows" {
+		nodeName = "node.exe"
+	}
+	fakeNode := filepath.Join(fakeBin, nodeName)
 	if err := os.WriteFile(fakeNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write fake node: %v", err)
 	}
@@ -473,7 +478,11 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 
 func TestResolveScheduleCommandPrefersMCPAppKitNodeBin(t *testing.T) {
 	fakePathBin := t.TempDir()
-	pathNode := filepath.Join(fakePathBin, "node")
+	nodeName := "node"
+	if runtime.GOOS == "windows" {
+		nodeName = "node.exe"
+	}
+	pathNode := filepath.Join(fakePathBin, nodeName)
 	if err := os.WriteFile(pathNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write path node: %v", err)
 	}

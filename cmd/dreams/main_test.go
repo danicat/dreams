@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -255,8 +256,10 @@ func TestCLIStdioBootstrapAndSetupAuth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat initialized .env: %v", err)
 		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Errorf(".env perm = %04o, want 0600", perm)
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf(".env perm = %04o, want 0600", perm)
+			}
 		}
 	}
 
