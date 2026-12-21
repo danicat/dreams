@@ -1008,3 +1008,223 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
+	base := t.TempDir()
+	okfDir := filepath.Join(base, "dreams")
+	brainDir := filepath.Join(base, "brain")
+	dataDir := filepath.Join(base, "plugin_data")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatalf("mkdir brain: %v", err)
+	}
+
+	// Seed an episode and an insight referencing it.
+	if err := okf.WriteDoc(okfDir, "episodes/20261210_ep1.md", okf.CardMeta{
+		Type: "episode", Title: "Episode One", Description: "Grounded episode.", Status: "active", Territories: []string{"dreams"},
+	}, "# Episode One\n\nBody."); err != nil {
+		t.Fatalf("write episode: %v", err)
+	}
+	if err := okf.WriteDoc(okfDir, "insights/grounded-card.md", okf.CardMeta{
+		Type: "insight", Origin: "internal", Title: "Grounded Card", Description: "Has supporting episode.", Status: "active", Score: 85, Territories: []string{"dreams"},
+		Generated: &okf.GeneratedInfo{At: "2026-12-10T04:00:00Z", By: "dream/associative"},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261210_ep1", Date: "2026-12-10", Evidence: "direct", Territory: "dreams", Takeaway: "Confirmed behavior"},
+		},
+	}, "# Grounded Card\n\nBody."); err != nil {
+		t.Fatalf("write insight: %v", err)
+	}
+
+	// Seed .run_state.json and pipeline.json (with pipeline step newer than run_state).
+	if err := engine.SaveRunState(okfDir, engine.RunState{
+		RunID:      "run-older",
+		Step:       "map",
+		Status:     "completed",
+		Message:    "Mapped 2 episodes",
+		StartedAt:  "2026-12-18T03:00:00Z",
+		FinishedAt: "2026-12-18T03:01:00Z",
+	}); err != nil {
+		t.Fatalf("SaveRunState: %v", err)
+	}
+	if err := engine.UpdateStepLastRun(okfDir, engine.StepAssociative, engine.StepLastRun{
+		At:      "2026-12-19T03:05:00Z",
+		Status:  "completed",
+		Summary: "Updated 4 insights",
+	}); err != nil {
+		t.Fatalf("UpdateStepLastRun: %v", err)
+	}
+
+	ctx := context.Background()
+	startClient := func() (*mcpserver.Server, *mcp.ClientSession, func()) {
+		srv, err := mcpserver.New(mcpserver.Config{
+			OKFDir:   okfDir,
+			BrainDir: brainDir,
+			DataDir:  dataDir,
+			LLM:      fakeSkillLLM{},
+			AppHTML:  "<html><body>Test</body></html>",
+			InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
+				return "ok", nil
+			},
+			UninstallSchedule: func(binPath string) (string, error) {
+				return "ok", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+		t1, t2 := mcp.NewInMemoryTransports()
+		srvSess, err := srv.MCPServer().Connect(ctx, t1, nil)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("server connect: %v", err)
+		}
+		client := newUITestClient("test-v024-client")
+		cs, err := client.Connect(ctx, t2, nil)
+		if err != nil {
+			_ = srvSess.Close()
+			srv.Close()
+			t.Fatalf("client connect: %v", err)
+		}
+		return srv, cs, func() {
+			_ = cs.Close()
+			_ = srvSess.Close()
+			srv.Close()
+		}
+	}
+
+	_, cs, cleanup := startClient()
+
+	// 1. open_dreams tab routing & defaults.
+	openCases := []struct {
+		name    string
+		args    map[string]any
+		wantTab string
+	}{
+		{"empty defaults to insights", map[string]any{}, "insights"},
+		{"legacy memory maps to insights", map[string]any{"tab": "memory"}, "insights"},
+		{"explicit routine", map[string]any{"tab": "routine"}, "routine"},
+		{"explicit episodes", map[string]any{"tab": "episodes"}, "episodes"},
+		{"explicit atlas", map[string]any{"tab": "atlas"}, "atlas"},
+		{"explicit skills", map[string]any{"tab": "skills"}, "skills"},
+		{"card episodes routes to episodes", map[string]any{"card": "episodes/20261210_ep1.md"}, "episodes"},
+		{"card atlas routes to atlas", map[string]any{"card": "atlas/dreams.md"}, "atlas"},
+		{"card insights routes to insights", map[string]any{"card": "insights/grounded-card.md"}, "insights"},
+	}
+	for _, tc := range openCases {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "open_dreams", Arguments: tc.args})
+		if err != nil || res.IsError {
+			t.Fatalf("open_dreams (%s) failed: err=%v res=%+v", tc.name, err, res)
+		}
+		var out mcpserver.OpenDreamsOutput
+		raw, _ := json.Marshal(res.StructuredContent)
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal open_dreams (%s): %v", tc.name, err)
+		}
+		if out.Tab != tc.wantTab {
+			t.Errorf("open_dreams (%s) tab = %q, want %q", tc.name, out.Tab, tc.wantTab)
+		}
+	}
+
+	// 2. app_list_memory and app_read_card expose timestamps and supporting_episodes.
+	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_memory", Arguments: map[string]any{"kind": "insights"}})
+	if err != nil || listRes.IsError {
+		t.Fatalf("app_list_memory failed: err=%v res=%+v", err, listRes)
+	}
+	var listOut mcpserver.ListMemoryOutput
+	lRaw, _ := json.Marshal(listRes.StructuredContent)
+	if err := json.Unmarshal(lRaw, &listOut); err != nil {
+		t.Fatalf("unmarshal app_list_memory: %v", err)
+	}
+	if len(listOut.Cards) != 1 || listOut.Cards[0].GeneratedAt != "2026-12-10T04:00:00Z" || listOut.Cards[0].UpdatedAt == "" || listOut.Cards[0].EpisodeCount != 1 || len(listOut.Cards[0].SupportingEpisodes) != 1 || listOut.Cards[0].SupportingEpisodes[0].Title != "Episode One" {
+		t.Fatalf("unexpected app_list_memory freshness/episodes: %+v", listOut.Cards)
+	}
+
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_read_card", Arguments: map[string]any{"path": "insights/grounded-card.md"}})
+	if err != nil || readRes.IsError {
+		t.Fatalf("app_read_card failed: err=%v res=%+v", err, readRes)
+	}
+	var readOut mcpserver.ReadCardOutput
+	rRaw, _ := json.Marshal(readRes.StructuredContent)
+	if err := json.Unmarshal(rRaw, &readOut); err != nil {
+		t.Fatalf("unmarshal app_read_card: %v", err)
+	}
+	if readOut.GeneratedAt != "2026-12-10T04:00:00Z" || readOut.UpdatedAt == "" || len(readOut.SupportingEpisodes) != 1 || !readOut.SupportingEpisodes[0].Exists {
+		t.Fatalf("unexpected app_read_card freshness/episodes: %+v", readOut)
+	}
+
+	// 3. AppConfigOutput last_run_* freshness picks freshest timestamp across .run_state.json and pipeline.json.
+	cfgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	if err != nil || cfgRes.IsError {
+		t.Fatalf("app_get_app_config failed: err=%v res=%+v", err, cfgRes)
+	}
+	var cfgOut mcpserver.AppConfigOutput
+	cRaw, _ := json.Marshal(cfgRes.StructuredContent)
+	if err := json.Unmarshal(cRaw, &cfgOut); err != nil {
+		t.Fatalf("unmarshal app_get_app_config: %v", err)
+	}
+	if cfgOut.LastRunAt != "2026-12-19T03:05:00Z" || cfgOut.LastRunStatus != "completed" || cfgOut.LastRunStep != engine.StepAssociative || cfgOut.LastRunSummary != "Updated 4 insights" {
+		t.Errorf("unexpected last_run_* fields: at=%q status=%q step=%q summary=%q", cfgOut.LastRunAt, cfgOut.LastRunStatus, cfgOut.LastRunStep, cfgOut.LastRunSummary)
+	}
+	wantSettingsPath := filepath.Join(dataDir, "settings.json")
+	if cfgOut.SettingsPath != wantSettingsPath {
+		t.Errorf("SettingsPath = %q, want %q", cfgOut.SettingsPath, wantSettingsPath)
+	}
+
+	// 4. mcp-app-kit/settings Global store round-trip + invalid theme_preference rejection.
+	badThemeRes, badThemeErr := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_save_settings",
+		Arguments: map[string]any{"theme_preference": "ultraviolet"},
+	})
+	if badThemeErr == nil && (badThemeRes == nil || !badThemeRes.IsError) {
+		t.Fatalf("expected invalid theme_preference to be rejected, got res=%+v", badThemeRes)
+	}
+
+	saveRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "app_save_settings",
+		Arguments: map[string]any{
+			"theme_preference": "dark",
+			"default_model":    "gemini-4-neon",
+			"projects_dir":     "~/projects",
+		},
+	})
+	if err != nil || saveRes.IsError {
+		t.Fatalf("app_save_settings failed: err=%v res=%+v", err, saveRes)
+	}
+	var savedOut mcpserver.AppConfigOutput
+	sRaw, _ := json.Marshal(saveRes.StructuredContent)
+	if err := json.Unmarshal(sRaw, &savedOut); err != nil {
+		t.Fatalf("unmarshal app_save_settings: %v", err)
+	}
+	if savedOut.ThemePreference != "dark" || savedOut.Config.ThemePreference != "dark" || savedOut.Config.DefaultModel != "gemini-4-neon" || savedOut.SettingsPath != wantSettingsPath {
+		t.Errorf("unexpected saved AppConfigOutput: %+v", savedOut)
+	}
+
+	settingsInfo, err := os.Stat(wantSettingsPath)
+	if err != nil {
+		t.Fatalf("stat settings.json: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := settingsInfo.Mode().Perm(); perm != 0o600 {
+			t.Errorf("settings.json perm = %04o, want 0600", perm)
+		}
+	}
+	cleanup()
+
+	// 5. Cold-booting a new server instance loads theme_preference and model prefs from ${PLUGIN_DATA}/settings.json.
+	_, cs2, cleanup2 := startClient()
+	defer cleanup2()
+	cfgRes2, err := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	if err != nil || cfgRes2.IsError {
+		t.Fatalf("app_get_app_config after restart failed: err=%v res=%+v", err, cfgRes2)
+	}
+	var cfgOut2 mcpserver.AppConfigOutput
+	c2Raw, _ := json.Marshal(cfgRes2.StructuredContent)
+	if err := json.Unmarshal(c2Raw, &cfgOut2); err != nil {
+		t.Fatalf("unmarshal app_get_app_config after restart: %v", err)
+	}
+	if cfgOut2.ThemePreference != "dark" || cfgOut2.Config.DefaultModel != "gemini-4-neon" {
+		t.Errorf("cold-boot AppConfigOutput lost settings: %+v", cfgOut2)
+	}
+}

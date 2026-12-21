@@ -12,7 +12,7 @@ license: Apache-2.0
 metadata:
   category: agents
   tags: "dreams, dream, memory, okf, map-reduce, provenance, telemetry, mcp, plugin"
-  version: "0.2.3"
+  version: "0.2.4"
 ---
 
 # Dreams Memory System: Zero-Context Agent Guide
@@ -37,7 +37,7 @@ Dreams bundles a full-page **Global MCP App** exposed through a single eager too
 - Browse and filter `atlas/`, `episodes/`, `insights/`, and `graveyard/` cards in List, Tree, or Cosmos views, run **Dig deeper**, combine related insights, revive graveyard entries, or draft and track skills.
 - Inspect pull-rate telemetry and read-only auth diagnostics.
 
-> **AI credentials boundary**: Raw API keys are never accepted in the webview iframe or chat. Opening Dreams without a valid `${PLUGIN_DATA}/.env` shows the **Configure AI support** screen, where you can save and test Gemini Enterprise (Project ID + Location using Google Cloud ADC) or view the exact `.env` path and click **Refresh** to validate an API key.
+> **App AI credentials boundary**: Raw API keys are never accepted in the webview iframe or chat. Dreams opens directly onto **Insights** for read-only browsing without requiring credentials. When you invoke an App AI action without a valid `${PLUGIN_DATA}/.env` (or open **Settings (`⌘,`)** -> **Configure App AI**), the **Configure App AI** dialog lets you save and test Gemini Enterprise (Project ID + Location using Google Cloud ADC) or view the exact `.env` path and click **Refresh** to validate an API key.
 
 ---
 
@@ -77,7 +77,7 @@ node "<PLUGIN_DIR>/bin/launch.mjs" setup --check
 
 ### Step 2: Configure AI authentication (required for consolidation and in-app AI)
 
-For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), use the **Configure AI support** screen in Dreams (shown on first launch and reachable anytime via **Settings (`⌘,`)**) or run `setup auth`:
+For intentional, secret-free setup of `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugin_data/dreams/.env`, mode `0600`), open **Configure App AI** in Dreams (triggered on demand by App AI actions and reachable anytime via **Settings (`⌘,`)**) or run `setup auth`:
 
 - **Gemini Enterprise (Google Cloud ADC):** `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --enterprise <project-id> --location global` (after `gcloud auth application-default login`).
 - **Gemini Developer API Key:** Run `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --init` and `node "<PLUGIN_DIR>/bin/launch.mjs" setup auth --path`, then add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-api-key>` directly to that `.env` file (never ask for API keys in chat).

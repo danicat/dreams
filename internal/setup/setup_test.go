@@ -32,17 +32,23 @@ type recordedCall struct {
 }
 
 type fakeRunner struct {
-	calls        []recordedCall
-	crontab      string
-	schtasksOut  string
-	schtasksErr  error
-	failOn       string
+	calls           []recordedCall
+	crontab         string
+	schtasksOut     string
+	schtasksErr     error
+	launchctlOut    string
+	launchctlStderr string
+	launchctlErr    error
+	failOn          string
 }
 
 func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...string) (string, string, error) {
 	f.calls = append(f.calls, recordedCall{name: name, args: append([]string(nil), args...), stdin: stdin})
 	if f.failOn != "" && name == f.failOn {
 		return "", "forced error", fmt.Errorf("command failed: %s", name)
+	}
+	if name == "launchctl" && len(args) >= 1 && args[0] == "print" {
+		return f.launchctlOut, f.launchctlStderr, f.launchctlErr
 	}
 	if name == "crontab" && len(args) == 1 && args[0] == "-l" {
 		return f.crontab, "", nil
@@ -180,7 +186,10 @@ func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
 	if !strings.Contains(string(data), "<integer>3</integer>") || !strings.Contains(string(data), "<integer>15</integer>") {
 		t.Fatalf("plist missing expected schedule time:\n%s", string(data))
 	}
-	if len(runner.calls) != 2 || runner.calls[0].args[0] != "bootout" || runner.calls[1].args[0] != "bootstrap" {
+	if len(runner.calls) != 3 ||
+		runner.calls[0].args[0] != "bootout" || runner.calls[0].args[1] != "gui/501/com.antigravity.dreams" ||
+		runner.calls[1].args[0] != "bootout" || runner.calls[1].args[1] != "gui/501" ||
+		runner.calls[2].args[0] != "bootstrap" {
 		t.Fatalf("unexpected launchctl calls: %+v", runner.calls)
 	}
 
@@ -628,5 +637,153 @@ func TestScheduleExplicitDataDirPropagation(t *testing.T) {
 		HomeDir: home,
 	}); err == nil {
 		t.Errorf("expected error for double quote in Windows DataDir")
+	}
+}
+
+func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("PLUGIN_ROOT", "")
+	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
+
+	pluginRoot := t.TempDir()
+	launchMJS := filepath.Join(pluginRoot, "bin", "launch.mjs")
+	if err := os.MkdirAll(filepath.Dir(launchMJS), 0o755); err != nil {
+		t.Fatalf("mkdir plugin bin: %v", err)
+	}
+	if err := os.WriteFile(launchMJS, []byte("// launcher\n"), 0o755); err != nil {
+		t.Fatalf("write launch.mjs: %v", err)
+	}
+	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.2.3-darwin-arm64")
+
+	writePlist := func(home, name string, progArgs []string) string {
+		t.Helper()
+		dir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir LaunchAgents: %v", err)
+		}
+		var sb strings.Builder
+		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n<plist version=\"1.0\"><dict>\n")
+		sb.WriteString("<key>Label</key><string>" + strings.TrimSuffix(name, ".plist") + "</string>\n")
+		sb.WriteString("<key>ProgramArguments</key><array>\n")
+		for _, arg := range progArgs {
+			sb.WriteString("<string>" + xmlEscape(arg) + "</string>\n")
+		}
+		sb.WriteString("</array>\n<key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>\n</dict></plist>\n")
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(sb.String()), 0o600); err != nil {
+			t.Fatalf("write plist: %v", err)
+		}
+		return p
+	}
+
+	// 1. Healthy launchd job using bin/launch.mjs.
+	{
+		home := t.TempDir()
+		writePlist(home, defaultLaunchLabel+".plist", []string{"/opt/homebrew/bin/node", launchMJS, "--okf-dir", filepath.Join(home, ".agents", "dreams"), "run"})
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tstate = not running\n\tlast exit code = 0\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if !res.ScheduleConfigured || !res.ScheduleHealthy || res.ScheduleNeedsRepair || res.ScheduleExitCode != 0 || res.ScheduleHealthDetail != "Healthy" {
+			t.Errorf("healthy case got %+v", res)
+		}
+		if res.LegacyScheduleWarning != "" {
+			t.Errorf("unexpected legacy warning: %q", res.LegacyScheduleWarning)
+		}
+	}
+
+	// 2. Spawn failed + exit code 78 (EX_CONFIG).
+	{
+		home := t.TempDir()
+		writePlist(home, defaultLaunchLabel+".plist", []string{"/opt/homebrew/bin/node", launchMJS, "run"})
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tjob state = spawn failed\n\tlast exit code = 78: EX_CONFIG\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || res.ScheduleExitCode != 78 {
+			t.Errorf("spawn failed 78 case got %+v", res)
+		}
+		if !strings.Contains(res.ScheduleHealthDetail, "78") || !strings.Contains(res.ScheduleHealthDetail, "EX_CONFIG") {
+			t.Errorf("expected exit 78 + EX_CONFIG hint in detail, got: %q", res.ScheduleHealthDetail)
+		}
+	}
+
+	// 3. Unloaded plist (launchctl print fails).
+	{
+		home := t.TempDir()
+		writePlist(home, defaultLaunchLabel+".plist", []string{"/opt/homebrew/bin/node", launchMJS, "run"})
+		runner := &fakeRunner{
+			launchctlStderr: "Could not find service \"com.antigravity.dreams\" in domain for user gui: 501",
+			launchctlErr:    fmt.Errorf("exit status 113"),
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || !strings.Contains(res.ScheduleHealthDetail, "not loaded") {
+			t.Errorf("unloaded plist case got %+v", res)
+		}
+	}
+
+	// 4. Stale direct-binary plist (launch.mjs exists, but plist invokes binary directly).
+	{
+		home := t.TempDir()
+		writePlist(home, defaultLaunchLabel+".plist", []string{versionedBin, "run"})
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tstate = not running\n\tlast exit code = (never exited)\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || !strings.Contains(res.ScheduleHealthDetail, "bin/launch.mjs") {
+			t.Errorf("stale direct-binary plist case got %+v", res)
+		}
+	}
+
+	// 5. Legacy dev.danicat.dream.plist warning alongside active managed plist.
+	{
+		home := t.TempDir()
+		writePlist(home, defaultLaunchLabel+".plist", []string{"/opt/homebrew/bin/node", launchMJS, "run"})
+		writePlist(home, "dev.danicat.dream.plist", []string{"/old/bin/dream", "run"})
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tlast exit code = 0\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if !res.ScheduleHealthy {
+			t.Errorf("expected primary schedule healthy, got %+v", res)
+		}
+		if !strings.Contains(res.LegacyScheduleWarning, "dev.danicat.dream.plist") {
+			t.Errorf("expected LegacyScheduleWarning for dev.danicat.dream.plist, got %q", res.LegacyScheduleWarning)
+		}
 	}
 }

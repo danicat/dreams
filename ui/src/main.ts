@@ -14,22 +14,20 @@
 
 import '@danicat/mcp-app-kit-ui/tokens.css';
 import '@danicat/mcp-app-kit-ui/primitives.css';
-import '@danicat/mcp-app-kit-ui/auth-setup.css';
 import './styles.css';
 import { App } from '@modelcontextprotocol/ext-apps';
 import {
   AuthSetupController,
+  applyTheme,
   connectAndBindTheme,
-  createConfigureAISupportView,
+  createConfigureAISupportDialog,
   createSettingsDialog,
-  renderAIAuthCard,
   type AuthBackend,
   type AuthStatusSnapshot,
+  type ThemeMode,
 } from '@danicat/mcp-app-kit-ui';
 import {
   dreamsLogoSVG,
-  ICON_ATLAS,
-  ICON_EPISODES,
   ICON_GRAVEYARD,
   ICON_INSIGHTS,
   ICON_REFRESH,
@@ -161,6 +159,16 @@ interface PromotionNote {
   proposed_change?: string;
 }
 
+interface SupportingEpisode {
+  slug: string;
+  rel_path: string;
+  title: string;
+  date?: string;
+  evidence?: string;
+  takeaway?: string;
+  exists?: boolean;
+}
+
 interface CardSummary {
   slug: string;
   kind: string;
@@ -175,6 +183,10 @@ interface CardSummary {
   tags?: string[];
   promotion_eligible?: boolean;
   promotion_note?: PromotionNote;
+  generated_at?: string;
+  updated_at?: string;
+  episode_count?: number;
+  supporting_episodes?: SupportingEpisode[];
 }
 
 interface CardDetail {
@@ -187,6 +199,9 @@ interface CardDetail {
   body?: string;
   raw?: string;
   meta?: Record<string, unknown>;
+  generated_at?: string;
+  updated_at?: string;
+  supporting_episodes?: SupportingEpisode[];
 }
 
 interface StatsSummary {
@@ -245,6 +260,17 @@ interface AppConfigInfo {
   schedule_status?: string;
   schedule_backend?: string;
   schedule_path?: string;
+  schedule_healthy?: boolean;
+  schedule_exit_code?: number;
+  schedule_needs_repair?: boolean;
+  schedule_health_detail?: string;
+  legacy_schedule_warning?: string;
+  last_run_at?: string;
+  last_run_status?: string;
+  last_run_step?: string;
+  last_run_summary?: string;
+  theme_preference?: 'host' | 'light' | 'dark' | '';
+  settings_path?: string;
   config?: RuntimeConfigInfo;
   go_version?: string;
   bin_path?: string;
@@ -259,11 +285,29 @@ interface SetScheduleResult {
   schedule_status?: string;
   schedule_backend?: string;
   schedule_path?: string;
+  schedule_healthy?: boolean;
+  schedule_exit_code?: number;
+  schedule_needs_repair?: boolean;
+  schedule_health_detail?: string;
+  legacy_schedule_warning?: string;
+  last_run_at?: string;
+  last_run_status?: string;
+  last_run_step?: string;
+  last_run_summary?: string;
+  theme_preference?: 'host' | 'light' | 'dark' | '';
+  settings_path?: string;
 }
 
-type ActiveTab = 'routine' | 'memory' | 'skills';
-type MemoryKind = 'atlas' | 'insights' | 'graveyard' | 'episodes';
+type ActiveTab = 'insights' | 'episodes' | 'atlas' | 'skills' | 'routine';
+type MemoryKind = 'insights' | 'episodes' | 'atlas' | 'graveyard';
 type MemoryViewMode = 'list' | 'garden' | 'cosmos';
+type ThemePreference = 'host' | 'light' | 'dark';
+
+interface DetailReturnEntry {
+  relPath: string;
+  title: string;
+  tab: ActiveTab;
+}
 
 const THINKING_LEVELS: Array<{ value: string; label: string }> = [
   { value: '', label: 'Default' },
@@ -303,7 +347,7 @@ interface StepMetaDef {
 
 const STEP_META: Record<string, StepMetaDef> = {
   map: {
-    group: 'Diamond 1 · Local Memory',
+    group: 'Diamond 1 · Memory',
     title: 'Map Episodes',
     shortTitle: 'Map',
     layer: 'episodes/',
@@ -314,7 +358,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   spatial: {
-    group: 'Diamond 1 · Local Memory',
+    group: 'Diamond 1 · Memory',
     title: 'Spatial Atlas',
     shortTitle: 'Spatial',
     layer: 'atlas/',
@@ -325,7 +369,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   associative: {
-    group: 'Diamond 1 · Local Memory',
+    group: 'Diamond 1 · Memory',
     title: 'Associative Insights',
     shortTitle: 'Associative',
     layer: 'insights/',
@@ -335,7 +379,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   research_gate: {
-    group: 'Diamond 1 · Local Memory',
+    group: 'Diamond 1 · Memory',
     title: 'Research Gate',
     shortTitle: 'Research Gate',
     layer: '0–3 leads',
@@ -350,7 +394,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   research_search: {
-    group: 'Diamond 2 · Open-Box Research',
+    group: 'Diamond 2 · Research',
     title: 'Google Search',
     shortTitle: 'Google Search',
     layer: 'search + url',
@@ -361,7 +405,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   research_deep: {
-    group: 'Diamond 2 · Open-Box Research',
+    group: 'Diamond 2 · Research',
     title: 'Deep Research',
     shortTitle: 'Deep Research',
     layer: 'agent',
@@ -376,7 +420,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     hasPrompt: true,
   },
   consolidate: {
-    group: 'Diamond 2 · Open-Box Research',
+    group: 'Diamond 2 · Research',
     title: 'Final Consolidation',
     shortTitle: 'Consolidation',
     layer: 'insights/',
@@ -392,7 +436,8 @@ const STEP_META: Record<string, StepMetaDef> = {
 // ---------------------------------------------------------------------------
 
 const state = {
-  tab: 'routine' as ActiveTab,
+  tab: 'insights' as ActiveTab,
+  graveyardMode: false,
   editingStepId: '',
   stagePromptDraft: '',
   defaultPrompts: {} as Record<string, string>,
@@ -405,7 +450,6 @@ const state = {
   memoryViewMode: 'list' as MemoryViewMode,
   memoryGraph: null as MemoryGraphData | null,
   graphLoading: false,
-  memoryKind: 'atlas' as MemoryKind,
   selectedCardPaths: [] as string[],
   combineGuidance: '',
   combineRunning: false,
@@ -415,6 +459,7 @@ const state = {
   cards: [] as CardSummary[],
   selectedCard: null as CardDetail | null,
   selectedRelPath: '',
+  detailReturnStack: [] as DetailReturnEntry[],
   cardLoading: false,
   digDeeperOpen: false,
   digDeeperFocus: '',
@@ -435,7 +480,8 @@ const state = {
   skillPromptSaving: false,
   stats: null as StatsSummary | null,
   appConfig: null as AppConfigInfo | null,
-  settingsHydrated: false,
+  themePreference: 'host' as ThemePreference,
+  hostTheme: undefined as ThemeMode | undefined,
   settingsDirty: false,
   settingsForm: {
     default_model: '',
@@ -446,7 +492,6 @@ const state = {
     projects_dir: '',
   },
   settingsSaving: false,
-  bootError: '',
   scheduleHour: 3,
   scheduleMinute: 0,
   scheduleBusy: false,
@@ -454,16 +499,25 @@ const state = {
   toast: '',
   toastTimer: 0 as number | undefined,
   pollTimer: 0 as number | undefined,
-  lastHeaderKey: '',
   lastViewKey: '',
   lastOpenSignature: '',
   bootstrapped: false,
 };
 
-const app = new App({ name: 'Dreams', version: '0.2.3' }, {}, { autoResize: false });
+function isMemoryTab(tab: ActiveTab): boolean {
+  return tab === 'insights' || tab === 'episodes' || tab === 'atlas';
+}
+
+function activeMemoryKind(): MemoryKind {
+  if (state.graveyardMode) return 'graveyard';
+  if (state.tab === 'episodes') return 'episodes';
+  if (state.tab === 'atlas') return 'atlas';
+  return 'insights';
+}
+
+const app = new App({ name: 'Dreams', version: '0.2.4' }, {}, { autoResize: false });
 const isHosted = window.parent !== null && window.parent !== window;
 let connected = false;
-let initialAuthHydrated = false;
 let suppressAuthSync = false;
 
 function requireEl<T extends HTMLElement>(id: string): T {
@@ -475,7 +529,6 @@ function requireEl<T extends HTMLElement>(id: string): T {
 }
 
 const headerEl = requireEl<HTMLElement>('dr-app-header');
-const authSetupMount = requireEl<HTMLDivElement>('dr-auth-setup-mount');
 const appMainEl = requireEl<HTMLDivElement>('dr-app-main');
 const modelDatalistEl = requireEl<HTMLDataListElement>('dr-model-list');
 const toastMountEl = requireEl<HTMLDivElement>('dr-toast-mount');
@@ -596,17 +649,17 @@ const initialAuthStatus: AuthStatusSnapshot = {
   backend: 'none',
   envPath: isHosted
     ? '~/.gemini/antigravity/plugin_data/dreams/.env'
-    : 'Pending host connection...',
+    : '~/.gemini/antigravity/plugin_data/dreams/.env',
   envExists: false,
   project: '',
   location: 'global',
-  detail: 'AI authentication is not configured.',
+  detail: 'App AI authentication is not configured.',
 };
 
 const authController: AuthSetupController = new AuthSetupController({
   status: initialAuthStatus,
   open: false,
-  allowDismiss: false,
+  allowDismiss: true,
   bridge: {
     configureEnterpriseAuth: async ({ project, location }) => {
       const result = await callAppTool('app_configure_enterprise_auth', {
@@ -654,7 +707,7 @@ const authController: AuthSetupController = new AuthSetupController({
         authController.getSnapshot().status,
       );
       const ok = Boolean(status.configured && status.backend === expected_backend);
-      if (ok) {
+      if (ok && connected) {
         void loadLiveModels();
       }
       return {
@@ -670,60 +723,59 @@ const authController: AuthSetupController = new AuthSetupController({
   },
   onContinue: () => {
     syncShell();
-    void hydrateWorkspaceData();
+    if (connected) {
+      void loadLiveModels();
+      void hydrateWorkspaceData();
+    }
   },
   onDismiss: () => {
     syncShell();
   },
 });
 
-const authSetupView = createConfigureAISupportView({
+const authDialog = createConfigureAISupportDialog({
   controller: authController,
+  mountParent: document.body,
 });
-authSetupMount.appendChild(authSetupView.element);
+
+function openConfigureAppAI(reason?: string): Promise<AuthStatusSnapshot | null> {
+  const current = authController.getSnapshot().status;
+  return authDialog.openConfigureAISupport({
+    tab: current.backend === 'gemini_api' ? 'api_key' : 'enterprise',
+    reason,
+  });
+}
+
+async function requireAppAIAuth(reason: string): Promise<boolean> {
+  const status = await authDialog.ensureAIAuth({ reason });
+  return Boolean(status?.configured);
+}
 
 const settingsDialog = createSettingsDialog({
   title: 'Settings',
   mountParent: document.body,
+  onConfigureAuth: () => {
+    void openConfigureAppAI();
+  },
   onOpen: () => {
-    if (!state.settingsHydrated || authController.getSnapshot().authSetupOpen) {
-      settingsDialog.close();
-      return;
-    }
     state.settingsDirty = false;
     if (state.appConfig) {
       syncAppConfigToState(state.appConfig, false);
     }
     renderSettingsPrefs();
-    void Promise.all([loadAppConfig(), refreshAuthSettingsSilent(), loadLiveModels()]);
+    if (connected) {
+      void Promise.all([
+        loadAppConfig(),
+        refreshAuthSettingsSilent(),
+        isAuthGreen() ? loadLiveModels() : Promise.resolve(),
+      ]);
+    }
   },
 });
 
-let authCardNode: HTMLElement | null = null;
 const settingsPrefsEl = document.createElement('div');
 settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
-
-function openConfigureAISupport(): void {
-  const current = authController.getSnapshot().status;
-  authController.open({
-    allowDismiss: current.configured,
-    tab: current.backend === 'gemini_api' ? 'api_key' : 'enterprise',
-  });
-}
-
-function renderSettingsAuthCard(status: AuthStatusSnapshot): void {
-  const nextCard = renderAIAuthCard(status, () => {
-    settingsDialog.close();
-    openConfigureAISupport();
-  });
-  if (authCardNode && authCardNode.parentNode === settingsDialog.body) {
-    settingsDialog.body.replaceChild(nextCard, authCardNode);
-  } else {
-    settingsDialog.body.prepend(nextCard);
-  }
-  authCardNode = nextCard;
-}
 
 function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
   if (!payload || typeof payload !== 'object') {
@@ -734,15 +786,6 @@ function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
   suppressAuthSync = true;
   try {
     authController.receiveStatusUpdate(nextStatus);
-    if (!initialAuthHydrated) {
-      initialAuthHydrated = true;
-      if (!nextStatus.configured) {
-        authController.open({
-          allowDismiss: false,
-          tab: nextStatus.backend === 'gemini_api' ? 'api_key' : 'enterprise',
-        });
-      }
-    }
   } finally {
     suppressAuthSync = false;
   }
@@ -759,6 +802,36 @@ authController.subscribe(() => {
   }
 });
 
+function applyThemePreference(pref: ThemePreference): void {
+  state.themePreference = pref;
+  if (pref === 'light' || pref === 'dark') {
+    applyTheme(pref);
+    return;
+  }
+  if (state.hostTheme) {
+    applyTheme(state.hostTheme);
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.style.colorScheme = '';
+  }
+}
+
+async function setThemePreference(pref: ThemePreference): Promise<void> {
+  applyThemePreference(pref);
+  renderSettingsPrefs();
+  if (!connected) return;
+  try {
+    const updated = await callTool<AppConfigInfo>('app_save_settings', {
+      theme_preference: pref,
+    });
+    if (updated) {
+      syncAppConfigToState(updated, true);
+    }
+  } catch (err) {
+    showToast(`Could not save theme preference: ${errorText(err)}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Data loaders & mutations
 // ---------------------------------------------------------------------------
@@ -774,6 +847,8 @@ function settingsConfigChanged(prev: AppConfigInfo | null, next: AppConfigInfo):
   return (
     (prev.okf_dir || '') !== (next.okf_dir || '') ||
     (prev.brain_dir || '') !== (next.brain_dir || '') ||
+    (prev.settings_path || '') !== (next.settings_path || '') ||
+    (prev.theme_preference || '') !== (next.theme_preference || '') ||
     (pc?.default_model || '') !== (nc?.default_model || '') ||
     (pc?.nap_model || '') !== (nc?.nap_model || '') ||
     (pc?.default_thinking_level || '') !== (nc?.default_thinking_level || '') ||
@@ -795,6 +870,15 @@ function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): 
     cfg.schedule_minute <= 59
   ) {
     state.scheduleMinute = cfg.schedule_minute;
+  }
+  if (
+    cfg.theme_preference === 'light' ||
+    cfg.theme_preference === 'dark' ||
+    cfg.theme_preference === 'host'
+  ) {
+    if (cfg.theme_preference !== state.themePreference) {
+      applyThemePreference(cfg.theme_preference);
+    }
   }
   const c = cfg.config;
   if (c && !preserveForm) {
@@ -937,6 +1021,9 @@ function extractDigResultPath(job?: JobSnapshot): string {
 }
 
 async function startDigDeeper(relPath: string): Promise<void> {
+  if (!(await requireAppAIAuth('Configure App AI to run a grounded deep dive.'))) {
+    return;
+  }
   try {
     const args: Record<string, unknown> = {
       rel_path: relPath,
@@ -985,6 +1072,13 @@ function isScheduleEnabled(cfg: AppConfigInfo | null): boolean {
 }
 
 async function setNightlySchedule(enabled: boolean): Promise<void> {
+  if (
+    enabled &&
+    !(await requireAppAIAuth('Configure App AI before enabling the nightly consolidation schedule.'))
+  ) {
+    render();
+    return;
+  }
   state.scheduleBusy = true;
   render();
   try {
@@ -999,9 +1093,14 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
       state.appConfig.schedule_configured = nextConfigured;
       state.appConfig.schedule_hour = res?.schedule_hour ?? state.scheduleHour;
       state.appConfig.schedule_minute = res?.schedule_minute ?? state.scheduleMinute;
-      if (res?.schedule_status) state.appConfig.schedule_status = res.schedule_status;
-      if (res?.schedule_backend) state.appConfig.schedule_backend = res.schedule_backend;
-      if (res?.schedule_path) state.appConfig.schedule_path = res.schedule_path;
+      if (res?.schedule_status !== undefined) state.appConfig.schedule_status = res.schedule_status;
+      if (res?.schedule_backend !== undefined) state.appConfig.schedule_backend = res.schedule_backend;
+      if (res?.schedule_path !== undefined) state.appConfig.schedule_path = res.schedule_path;
+      if (res?.schedule_healthy !== undefined) state.appConfig.schedule_healthy = res.schedule_healthy;
+      if (res?.schedule_exit_code !== undefined) state.appConfig.schedule_exit_code = res.schedule_exit_code;
+      if (res?.schedule_needs_repair !== undefined) state.appConfig.schedule_needs_repair = res.schedule_needs_repair;
+      if (res?.schedule_health_detail !== undefined) state.appConfig.schedule_health_detail = res.schedule_health_detail;
+      if (res?.legacy_schedule_warning !== undefined) state.appConfig.legacy_schedule_warning = res.legacy_schedule_warning;
     }
     await loadAppConfig();
     showToast(
@@ -1056,6 +1155,7 @@ function pad2(n: number): string {
 }
 
 async function loadRoutine(): Promise<void> {
+  if (!connected) return;
   try {
     const [routineData, appCfgData, draftsData] = await Promise.all([
       callTool<{
@@ -1071,7 +1171,7 @@ async function loadRoutine(): Promise<void> {
         return null;
       }),
       callTool<SkillDraftsPayload>('app_list_skill_drafts').catch(() => null),
-      loadLiveModels(),
+      isAuthGreen() ? loadLiveModels() : Promise.resolve(),
     ]);
     if (routineData?.pipeline) {
       state.pipeline = routineData.pipeline;
@@ -1097,9 +1197,9 @@ async function loadRoutine(): Promise<void> {
 }
 
 async function hydrateWorkspaceData(): Promise<void> {
-  if (!connected || !isAuthGreen()) return;
+  if (!connected) return;
   await loadRoutine();
-  if (state.tab === 'memory') {
+  if (isMemoryTab(state.tab)) {
     await loadMemoryAndStats();
     if (state.pendingCard) {
       const cardPath = state.pendingCard;
@@ -1115,27 +1215,20 @@ async function bootHydration(): Promise<void> {
   if (!connected) return;
   try {
     const res = await callAppTool('app_get_settings');
-    if (res.isError) {
-      throw new Error(extractToolText(res) || 'Failed to load AI settings.');
-    }
-    const payload = extractPayload<ServerSettingsPayload>(res);
-    if (!payload) {
-      throw new Error('Configuration check returned an empty response.');
-    }
-    state.bootError = '';
-    state.settingsHydrated = true;
-    applyServerSettings(payload);
-    if (isAuthGreen()) {
-      if (!state.bootstrapped) {
-        state.bootstrapped = true;
-        state.lastOpenSignature = `${state.tab}|${state.territoryFilter}|${state.pendingCard}`;
+    if (!res.isError) {
+      const payload = extractPayload<ServerSettingsPayload>(res);
+      if (payload) {
+        applyServerSettings(payload);
       }
-      await hydrateWorkspaceData();
     }
-  } catch (err) {
-    state.bootError = errorText(err);
-    syncShell();
+  } catch {
+    // Non-blocking: read-only workspace data still hydrates cleanly.
   }
+  if (!state.bootstrapped) {
+    state.bootstrapped = true;
+    state.lastOpenSignature = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.territoryFilter}|${state.pendingCard}`;
+  }
+  await hydrateWorkspaceData();
 }
 
 function applySkillDraftsPayload(data: SkillDraftsPayload): void {
@@ -1174,6 +1267,9 @@ async function saveRoutineEager(): Promise<void> {
 }
 
 async function runStep(stepId: string): Promise<void> {
+  if (!(await requireAppAIAuth('Configure App AI to run Dreams consolidation.'))) {
+    return;
+  }
   // Optimistically clear stale errors and last_run immediately on click
   // so old red error banners vanish before the async RPC returns.
   if (state.pipeline) {
@@ -1326,7 +1422,7 @@ async function pollRunStatusOnce(discover = false): Promise<void> {
       stopRunPolling();
       if (wasRunning) {
         await loadRoutine();
-        if (state.tab === 'memory') {
+        if (isMemoryTab(state.tab)) {
           await loadMemoryAndStats();
         }
       } else {
@@ -1414,18 +1510,22 @@ function patchLiveRunDOM(): void {
 }
 
 async function loadMemoryAndStats(): Promise<void> {
+  if (!connected) return;
+  const kind = activeMemoryKind();
   state.loading = true;
   render();
   try {
     const [memRes, statsRes] = await Promise.all([
       callTool<{ cards?: CardSummary[] }>('app_list_memory', {
-        kind: state.memoryKind,
+        kind,
         territory: state.territoryFilter,
         limit: 100,
       }),
       callTool<StatsSummary>('app_get_stats', { days: 30, harvest: false }),
     ]);
-    state.cards = memRes?.cards || [];
+    if (activeMemoryKind() === kind) {
+      state.cards = memRes?.cards || [];
+    }
     state.stats = statsRes || null;
   } catch (err) {
     showToast(`Failed to load memory: ${errorText(err)}`);
@@ -1456,6 +1556,9 @@ async function openCard(relPath: string): Promise<void> {
 async function combineSelectedInsights(): Promise<void> {
   const insightPaths = state.selectedCardPaths.filter((p) => p.startsWith('insights/'));
   if (state.combineRunning || insightPaths.length < 2) return;
+  if (!(await requireAppAIAuth('Configure App AI to combine insights.'))) {
+    return;
+  }
   state.combineRunning = true;
   render();
   try {
@@ -1492,6 +1595,9 @@ async function generateOrReviseSkill(
   previousDraft = '',
   switchToSkills = false,
 ): Promise<void> {
+  if (!(await requireAppAIAuth('Configure App AI to draft or revise an Agent Skill.'))) {
+    return;
+  }
   state.skillDraftLoadingSlug = slug;
   render();
   try {
@@ -1569,12 +1675,13 @@ async function reviveCard(slug: string): Promise<void> {
 }
 
 async function deleteCard(relPath: string): Promise<void> {
-  const isGraveyard = state.memoryKind === 'graveyard' || relPath.startsWith('graveyard/');
+  const isGraveyard = state.graveyardMode || relPath.startsWith('graveyard/');
   try {
     await callTool('app_delete_card', { rel_path: relPath });
     if (state.selectedRelPath === relPath) {
       state.selectedRelPath = '';
       state.selectedCard = null;
+      state.detailReturnStack = [];
     }
     state.confirmDeleteRel = '';
     showToast(isGraveyard ? 'Deleted forever' : 'Moved to graveyard');
@@ -1585,11 +1692,12 @@ async function deleteCard(relPath: string): Promise<void> {
 }
 
 async function deleteAllInCurrentLayer(): Promise<void> {
-  const kind = state.memoryKind;
+  const kind = activeMemoryKind();
   try {
     await callTool('app_delete_all', { kind });
     state.selectedRelPath = '';
     state.selectedCard = null;
+    state.detailReturnStack = [];
     state.confirmDeleteAllKind = '';
     showToast(kind === 'graveyard' ? 'Graveyard emptied' : `Moved all ${kind} to graveyard`);
     await loadMemoryAndStats();
@@ -1606,13 +1714,34 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
   const rawTab = typeof args?.tab === 'string' ? args.tab.trim().toLowerCase() : '';
   const territory = typeof args?.territory === 'string' ? args.territory.trim() : '';
   const card = typeof args?.card === 'string' ? args.card.trim() : '';
-  const tab: ActiveTab =
-    rawTab === 'skills'
-      ? 'skills'
-      : rawTab === 'memory' || rawTab === 'triage' || Boolean(card) || Boolean(territory)
-        ? 'memory'
-        : 'routine';
-  const sig = `${tab}|${territory}|${card}`;
+
+  let tab: ActiveTab = 'insights';
+  let graveyard = false;
+
+  if (card) {
+    if (card.startsWith('episodes/')) {
+      tab = 'episodes';
+    } else if (card.startsWith('atlas/')) {
+      tab = 'atlas';
+    } else if (card.startsWith('graveyard/')) {
+      tab = 'insights';
+      graveyard = true;
+    } else {
+      tab = 'insights';
+    }
+  } else if (
+    rawTab === 'insights' ||
+    rawTab === 'episodes' ||
+    rawTab === 'atlas' ||
+    rawTab === 'skills' ||
+    rawTab === 'routine'
+  ) {
+    tab = rawTab;
+  } else if (rawTab === 'memory' || rawTab === 'triage' || Boolean(territory)) {
+    tab = 'insights';
+  }
+
+  const sig = `${tab}|${graveyard ? 'gy' : ''}|${territory}|${card}`;
 
   if (state.bootstrapped && sig === state.lastOpenSignature) {
     return;
@@ -1621,6 +1750,8 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
   state.bootstrapped = true;
 
   state.tab = tab;
+  state.graveyardMode = graveyard;
+  state.detailReturnStack = [];
   if (territory) {
     state.territoryFilter = territory;
   }
@@ -1628,7 +1759,8 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
     state.pendingCard = card;
   }
 
-  if (connected && state.settingsHydrated && isAuthGreen()) {
+  render();
+  if (connected) {
     void hydrateWorkspaceData();
   }
 }
@@ -1672,137 +1804,288 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function isAuthGateVisible(): boolean {
-  return initialAuthHydrated && state.settingsHydrated && authController.getSnapshot().authSetupOpen;
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatFreshness(iso?: string): { relative: string; shortDate: string; exact: string } | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return null;
+
+  const mon = SHORT_MONTHS[d.getMonth()];
+  const day = d.getDate();
+  const year = d.getFullYear();
+  const shortDate = `${mon} ${day}, ${year}`;
+  const exact = `${shortDate}, ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  let relative: string;
+  if (diffSec < 60) {
+    relative = 'just now';
+  } else if (diffSec < 3600) {
+    relative = `${Math.floor(diffSec / 60)}m ago`;
+  } else if (diffSec < 86400) {
+    relative = `${Math.floor(diffSec / 3600)}h ago`;
+  } else if (diffSec < 30 * 86400) {
+    relative = `${Math.floor(diffSec / 86400)}d ago`;
+  } else {
+    relative = shortDate;
+  }
+  return { relative, shortDate, exact };
 }
 
-function renderHeader(): void {
-  const showWorkspaceControls =
-    initialAuthHydrated && state.settingsHydrated && !isAuthGateVisible();
-  const skillCount = state.skillDrafts.length + state.skillCandidates.length;
-  const headerKey = `${showWorkspaceControls ? 'ws' : 'minimal'}|${state.tab}|${skillCount}`;
-  if (state.lastHeaderKey === headerKey) {
-    return;
+function renderFreshnessBadge(iso?: string, prefix = 'Updated'): string {
+  const f = formatFreshness(iso);
+  if (!f) return '';
+  const text =
+    f.relative === f.shortDate
+      ? `${prefix} ${f.shortDate}`
+      : `${prefix} ${f.relative} · ${f.shortDate}`;
+  return `<span class="dr-freshness" title="${esc(prefix)} ${esc(f.exact)}">${esc(text)}</span>`;
+}
+
+function cardTimestamp(card: {
+  updated_at?: string;
+  generated_at?: string;
+  meta?: Record<string, unknown>;
+}): string | undefined {
+  if (card.updated_at) return card.updated_at;
+  if (card.generated_at) return card.generated_at;
+  const m = card.meta;
+  if (m && typeof m === 'object') {
+    if (typeof m.updated_at === 'string' && m.updated_at) return m.updated_at;
+    if (typeof m.generated_at === 'string' && m.generated_at) return m.generated_at;
+    if (typeof m.date === 'string' && m.date) return m.date;
   }
-  state.lastHeaderKey = headerKey;
+  return undefined;
+}
+
+function resolveSupportingEpisodes(card: CardDetail, summary?: CardSummary): SupportingEpisode[] {
+  if (Array.isArray(card.supporting_episodes) && card.supporting_episodes.length > 0) {
+    return card.supporting_episodes;
+  }
+  if (Array.isArray(summary?.supporting_episodes) && summary.supporting_episodes.length > 0) {
+    return summary.supporting_episodes;
+  }
+  const meta = card.meta;
+  if (!meta || typeof meta !== 'object') return [];
+  const out: SupportingEpisode[] = [];
+  const seen = new Set<string>();
+  const addRef = (raw: unknown) => {
+    if (typeof raw === 'string') {
+      const clean = raw.trim();
+      if (!clean.includes('episodes/')) return;
+      const rel = clean.slice(clean.indexOf('episodes/')).replace(/[^a-zA-Z0-9._/-]+$/, '');
+      const normalizedRel = rel.endsWith('.md') ? rel : `${rel}.md`;
+      if (seen.has(normalizedRel)) return;
+      seen.add(normalizedRel);
+      const slug = normalizedRel.replace(/^episodes\//, '').replace(/\.md$/, '');
+      out.push({ slug, rel_path: normalizedRel, title: slug, exists: true });
+    } else if (raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      const epRef = String(obj.rel_path || obj.episode || obj.source || obj.path || obj.slug || '').trim();
+      if (!epRef) return;
+      if (!epRef.includes('episodes/') && !obj.episode && !obj.slug) return;
+      const normalizedRel = epRef.startsWith('episodes/')
+        ? epRef.endsWith('.md')
+          ? epRef
+          : `${epRef}.md`
+        : `episodes/${epRef.replace(/\.md$/, '')}.md`;
+      if (seen.has(normalizedRel)) return;
+      seen.add(normalizedRel);
+      const slug = normalizedRel.replace(/^episodes\//, '').replace(/\.md$/, '');
+      out.push({
+        slug,
+        rel_path: normalizedRel,
+        title: typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : slug,
+        date: typeof obj.date === 'string' ? obj.date : undefined,
+        evidence:
+          typeof obj.evidence === 'string'
+            ? obj.evidence
+            : typeof obj.type === 'string'
+              ? obj.type
+              : undefined,
+        takeaway:
+          typeof obj.takeaway === 'string'
+            ? obj.takeaway
+            : typeof obj.summary === 'string'
+              ? obj.summary
+              : undefined,
+        exists: obj.exists !== false,
+      });
+    }
+  };
+  if (Array.isArray(meta.evidence_events)) {
+    for (const item of meta.evidence_events) addRef(item);
+  }
+  if (Array.isArray(meta.sources)) {
+    for (const item of meta.sources) addRef(item);
+  }
+  return out;
+}
+
+const TAB_DEFS: Array<{ id: ActiveTab; label: string; action: string }> = [
+  { id: 'insights', label: 'Insights', action: 'tab-insights' },
+  { id: 'episodes', label: 'Episodes', action: 'tab-episodes' },
+  { id: 'atlas', label: 'Atlas', action: 'tab-atlas' },
+  { id: 'skills', label: 'Skills', action: 'tab-skills' },
+  { id: 'routine', label: 'Routine', action: 'tab-routine' },
+];
+
+let headerInitialized = false;
+const tabButtonMap = new Map<ActiveTab, HTMLButtonElement>();
+let skillsBadgeEl: HTMLSpanElement | null = null;
+
+function switchTab(nextTab: ActiveTab): void {
+  const wasSame = state.tab === nextTab;
+  if (isMemoryTab(nextTab)) {
+    state.graveyardMode = false;
+    state.selectedRelPath = '';
+    state.selectedCard = null;
+    state.detailReturnStack = [];
+    state.selectedCardPaths = [];
+    state.confirmDeleteRel = '';
+    state.confirmDeleteAllKind = '';
+    state.digDeeperOpen = false;
+    state.digDeeperResultPath = '';
+  } else if (!wasSame) {
+    state.selectedRelPath = '';
+    state.selectedCard = null;
+    state.detailReturnStack = [];
+    state.digDeeperOpen = false;
+    state.digDeeperResultPath = '';
+  }
+  state.tab = nextTab;
+  render();
+  if (!connected) return;
+  if (isMemoryTab(nextTab)) {
+    if (state.memoryViewMode !== 'list') {
+      void loadMemoryGraph();
+    } else {
+      void loadMemoryAndStats();
+    }
+    void loadSkillDrafts();
+  } else if (nextTab === 'skills') {
+    void loadSkillDrafts();
+  } else {
+    void loadRoutine();
+  }
+}
+
+function initHeader(): void {
+  if (headerInitialized) return;
+  headerInitialized = true;
 
   headerEl.innerHTML = `
     <div class="dr-brand">
       ${dreamsLogoSVG('dr-sticker-halo-top')}
       <span class="dr-title">Dreams</span>
     </div>
-    ${
-      showWorkspaceControls
-        ? `
-      <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
-        <button class="dr-tab" role="tab" data-action="tab-routine" aria-selected="${state.tab === 'routine'}">Routine</button>
-        <button class="dr-tab" role="tab" data-action="tab-memory" aria-selected="${state.tab === 'memory'}">Memory</button>
-        <button class="dr-tab" role="tab" data-action="tab-skills" aria-selected="${state.tab === 'skills'}">Skills${skillCount > 0 ? `<span class="dr-tab-badge">${skillCount}</span>` : ''}</button>
-      </div>
-      <div class="dr-header-actions">
-        <button class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
-          ${ICON_REFRESH}
-          <span class="dr-tooltip">Refresh</span>
-        </button>
-        <button class="dr-icon-btn" data-action="settings" aria-label="Settings">
-          ${ICON_SETTINGS}
-          <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
-        </button>
-      </div>
-    `
-        : `<div></div>`
-    }
+    <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
+      ${TAB_DEFS.map(
+        (t) =>
+          `<button id="dr-tab-${t.id}" type="button" class="dr-tab" role="tab" data-action="${t.action}" aria-controls="dr-app-main" aria-selected="${state.tab === t.id}">${t.label}${t.id === 'skills' ? '<span id="dr-skills-badge" class="dr-tab-badge" hidden></span>' : ''}</button>`,
+      ).join('')}
+    </div>
+    <div class="dr-header-actions">
+      <button type="button" class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
+        ${ICON_REFRESH}
+        <span class="dr-tooltip">Refresh</span>
+      </button>
+      <button type="button" class="dr-icon-btn" data-action="settings" aria-label="Settings">
+        ${ICON_SETTINGS}
+        <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
+      </button>
+    </div>
   `;
 
-  headerEl.querySelector('[data-action="tab-routine"]')?.addEventListener('click', () => {
-    state.tab = 'routine';
-    render();
-    void loadRoutine();
-  });
-  headerEl.querySelector('[data-action="tab-memory"]')?.addEventListener('click', () => {
-    if (state.tab !== 'memory') {
-      state.selectedRelPath = '';
-      state.selectedCard = null;
+  for (const t of TAB_DEFS) {
+    const btn = headerEl.querySelector<HTMLButtonElement>(`[data-action="${t.action}"]`);
+    if (btn) {
+      tabButtonMap.set(t.id, btn);
+      btn.addEventListener('click', () => {
+        switchTab(t.id);
+      });
     }
-    state.tab = 'memory';
-    render();
-    void loadMemoryAndStats();
-    void loadSkillDrafts();
-  });
-  headerEl.querySelector('[data-action="tab-skills"]')?.addEventListener('click', () => {
-    if (state.tab !== 'skills') {
-      state.selectedRelPath = '';
-      state.selectedCard = null;
-    }
-    state.tab = 'skills';
-    render();
-    void loadSkillDrafts();
-  });
+  }
+  skillsBadgeEl = headerEl.querySelector<HTMLSpanElement>('#dr-skills-badge');
+
   headerEl.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
-    if (state.tab === 'routine') void loadRoutine();
-    else if (state.tab === 'memory') {
+    if (!connected) {
+      render();
+      return;
+    }
+    if (state.tab === 'routine') {
+      void loadRoutine();
+    } else if (isMemoryTab(state.tab)) {
       if (state.memoryViewMode !== 'list') void loadMemoryGraph();
       else void loadMemoryAndStats();
       void loadSkillDrafts();
-    } else void loadSkillDrafts();
+    } else {
+      void loadSkillDrafts();
+    }
   });
+
   headerEl.querySelector('[data-action="settings"]')?.addEventListener('click', () => {
     settingsDialog.open();
   });
 }
 
+function renderHeader(): void {
+  initHeader();
+  const skillCount = state.skillDrafts.length + state.skillCandidates.length;
+  for (const t of TAB_DEFS) {
+    const btn = tabButtonMap.get(t.id);
+    if (btn) {
+      btn.setAttribute('aria-selected', String(state.tab === t.id));
+    }
+  }
+  if (skillsBadgeEl) {
+    skillsBadgeEl.hidden = skillCount <= 0;
+    skillsBadgeEl.textContent = skillCount > 0 ? String(skillCount) : '';
+  }
+  appMainEl.setAttribute('aria-labelledby', `dr-tab-${state.tab}`);
+}
+
 function syncShell(): void {
   const snap = authController.getSnapshot();
-  const showAuthGate = isAuthGateVisible();
-  authSetupMount.hidden = !showAuthGate;
-  appMainEl.hidden = showAuthGate;
   renderHeader();
-  renderSettingsAuthCard(snap.status);
-  if (!showAuthGate) {
-    renderMain();
-  }
+  settingsDialog.setAuthStatus(snap.status, () => {
+    void openConfigureAppAI();
+  });
+  renderMain();
 }
 
 function render(): void {
   renderHeader();
-  if (isAuthGateVisible()) {
-    authSetupMount.hidden = false;
-    appMainEl.hidden = true;
-    return;
-  }
-  authSetupMount.hidden = true;
-  appMainEl.hidden = false;
   renderMain();
 }
 
 function renderMain(): void {
-  const viewKey = `${state.settingsHydrated ? 'ready' : state.bootError ? 'boot-err' : 'boot'}|${state.tab}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
+  const viewKey = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
   const prevCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
   const prevScrollTop = prevCanvas ? prevCanvas.scrollTop : 0;
   const sameView = state.lastViewKey === viewKey;
   state.lastViewKey = viewKey;
 
   const isRunning = state.runState?.status === 'running';
-  const bootingSettings = !initialAuthHydrated || !state.settingsHydrated;
+  const memTab = isMemoryTab(state.tab);
 
   appMainEl.innerHTML = `
-    ${bootingSettings ? '' : renderStrip(isRunning)}
+    ${renderStrip(isRunning)}
 
-    <main class="dr-canvas ${!bootingSettings && state.tab === 'memory' && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
+    <main class="dr-canvas ${memTab && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
       ${
-        bootingSettings
-          ? state.bootError
-            ? renderBootErrorScreen()
-            : `<div class="dr-empty">Checking configuration...</div>`
-          : state.tab === 'routine'
-            ? renderRoutineTab(isRunning)
-            : state.tab === 'memory'
-              ? renderMemoryTab()
-              : renderSkillsTab()
+        state.tab === 'routine'
+          ? renderRoutineTab(isRunning)
+          : state.tab === 'skills'
+            ? renderSkillsTab()
+            : renderMemoryTab()
       }
     </main>
 
-    ${bootingSettings ? '' : renderSelectionBar()}
+    ${renderSelectionBar()}
   `;
 
   bindEvents(appMainEl);
@@ -1824,7 +2107,7 @@ function renderStrip(isRunning: boolean): string {
       <div class="dr-strip">
         <div id="dr-run-banner" class="dr-run-banner">
           <span>Running <strong id="dr-run-banner-step">${esc(state.runState?.step || 'routine')}</strong>: <span id="dr-run-banner-msg">${esc(state.runState?.message || 'in progress...')}</span></span>
-          <button class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel</button>
+          <button type="button" class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel</button>
         </div>
       </div>
     `;
@@ -1834,18 +2117,13 @@ function renderStrip(isRunning: boolean): string {
     return '';
   }
 
-  if (state.tab === 'memory' && state.selectedRelPath) {
+  if (state.selectedRelPath) {
     return '';
   }
 
-  const kinds: Array<{ id: MemoryKind; icon: string; label: string }> = [
-    { id: 'atlas', icon: ICON_ATLAS, label: 'Atlas' },
-    { id: 'episodes', icon: ICON_EPISODES, label: 'Episodes' },
-    { id: 'insights', icon: ICON_INSIGHTS, label: 'Insights' },
-    { id: 'graveyard', icon: ICON_GRAVEYARD, label: 'Graveyard' },
-  ];
-  const isGraveyard = state.memoryKind === 'graveyard';
-  const confirmingAll = state.confirmDeleteAllKind === state.memoryKind;
+  const kind = activeMemoryKind();
+  const isGraveyard = state.graveyardMode;
+  const confirmingAll = state.confirmDeleteAllKind === kind;
   const deleteAllLabel = isGraveyard
     ? confirmingAll
       ? 'Confirm empty?'
@@ -1855,10 +2133,10 @@ function renderStrip(isRunning: boolean): string {
       : 'Move all to graveyard';
 
   const viewSwitcher = `
-    <div class="dr-tabs" role="tablist" aria-label="Memory view mode">
-      <button class="dr-tab" role="tab" data-action="view-mode" data-mode="list" aria-selected="${state.memoryViewMode === 'list'}">List</button>
-      <button class="dr-tab" role="tab" data-action="view-mode" data-mode="garden" aria-selected="${state.memoryViewMode === 'garden'}">Tree</button>
-      <button class="dr-tab" role="tab" data-action="view-mode" data-mode="cosmos" aria-selected="${state.memoryViewMode === 'cosmos'}">Cosmos</button>
+    <div class="dr-tabs" role="group" aria-label="Memory view mode">
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="list" aria-pressed="${state.memoryViewMode === 'list'}">List</button>
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="garden" aria-pressed="${state.memoryViewMode === 'garden'}">Tree</button>
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="cosmos" aria-pressed="${state.memoryViewMode === 'cosmos'}">Cosmos</button>
     </div>
   `;
 
@@ -1875,44 +2153,17 @@ function renderStrip(isRunning: boolean): string {
     <div class="dr-strip">
       <div class="dr-filter-group">
         ${viewSwitcher}
-        ${kinds
-          .map(
-            (k) =>
-              `<button class="dr-chip" data-action="kind" data-kind="${k.id}" aria-pressed="${state.memoryKind === k.id}">${k.icon} ${k.label}</button>`,
-          )
-          .join('')}
+        <button type="button" class="dr-chip" data-action="toggle-graveyard" aria-pressed="${isGraveyard}">${ICON_GRAVEYARD} Graveyard</button>
       </div>
       <div class="dr-filter-group">
-        <input class="dr-search" type="search" id="dr-memory-search" placeholder="Filter cards..." value="${esc(state.memoryFilter)}" />
+        <input class="dr-search" type="search" id="dr-memory-search" aria-label="Filter cards" placeholder="Filter cards..." value="${esc(state.memoryFilter)}" />
         ${
           state.cards.length > 0
-            ? `<button class="dr-btn ${confirmingAll ? 'dr-btn-danger' : ''}" data-action="delete-all">${esc(deleteAllLabel)}</button>`
+            ? `<button type="button" class="dr-btn ${confirmingAll ? 'dr-btn-danger' : ''}" data-action="delete-all">${esc(deleteAllLabel)}</button>`
             : ''
         }
       </div>
     </div>
-  `;
-}
-
-function renderBootErrorScreen(): string {
-  return `
-    <section class="kit-auth-setup" aria-label="Configuration error">
-      <div class="kit-auth-card">
-        <div class="kit-auth-header">
-          <div class="dr-brand">
-            ${dreamsLogoSVG('dr-sticker-halo-boot')}
-            <div>
-              <h2 class="kit-auth-title">Could not load configuration</h2>
-              <p class="kit-auth-subtitle">Dreams could not reach the local settings service.</p>
-            </div>
-          </div>
-        </div>
-        <div class="kit-status kit-status-error" role="alert">${esc(state.bootError)}</div>
-        <div class="kit-auth-actions">
-          <button type="button" class="kit-btn kit-btn-primary" data-action="retry-boot">Retry</button>
-        </div>
-      </div>
-    </section>
   `;
 }
 
@@ -1929,38 +2180,127 @@ function renderOnboardingBanner(isRunning: boolean): string {
           <h3 class="dr-card-title">Initialize your memory bundle</h3>
           <p class="dr-card-desc">Run an initial nap to map recent sessions and build your first project atlas.</p>
         </div>
-        <button class="dr-btn dr-btn-primary" data-action="run-nap" ${isRunning ? 'disabled' : ''}>Run initial nap</button>
+        <button type="button" class="dr-btn dr-btn-primary" data-action="run-nap" ${isRunning ? 'disabled' : ''}>Run initial nap</button>
       </div>
     </section>
   `;
 }
 
+function resolveLastRunSummary(cfg: AppConfigInfo | null): {
+  at?: string;
+  status?: string;
+} {
+  if (cfg?.last_run_at) {
+    return {
+      at: cfg.last_run_at,
+      status: cfg.last_run_status,
+    };
+  }
+  const steps = state.pipeline?.steps || [];
+  let latestAt = '';
+  let latestStatus = '';
+  let latestMs = 0;
+  for (const s of steps) {
+    if (s.last_run?.at) {
+      const t = Date.parse(s.last_run.at);
+      if (!Number.isNaN(t) && t >= latestMs) {
+        latestMs = t;
+        latestAt = s.last_run.at;
+        latestStatus = s.last_run.status || '';
+      }
+    }
+  }
+  return latestAt ? { at: latestAt, status: latestStatus } : {};
+}
+
 function renderNightlyScheduleBar(isRunning: boolean): string {
   const cfg = state.appConfig;
   const scheduled = isScheduleEnabled(cfg);
-  const statusLabel = scheduled ? 'Scheduled' : 'Off';
+  const unhealthy =
+    scheduled && (cfg?.schedule_healthy === false || cfg?.schedule_needs_repair === true);
+  const statusPill = unhealthy
+    ? `<span class="dr-pill dr-pill-err">Schedule error</span>`
+    : scheduled
+      ? `<span class="dr-pill dr-pill-ok" title="Scheduler healthy">Scheduled</span>`
+      : `<span class="dr-pill">Off</span>`;
   const timeVal = `${pad2(state.scheduleHour)}:${pad2(state.scheduleMinute)}`;
 
-  return `
-    <div class="dr-sched-bar">
-      <div class="dr-sched-left">
-        <label class="dr-switch" aria-label="Enable nightly schedule">
-          <input type="checkbox" data-action="toggle-schedule" ${scheduled ? 'checked' : ''} ${state.scheduleBusy ? 'disabled' : ''} />
-          <span class="dr-slider"></span>
-        </label>
-        <span class="dr-sched-label">Nightly</span>
-        <input
-          type="time"
-          class="dr-time-input"
-          data-action="set-schedule-time"
-          aria-label="Nightly schedule time"
-          value="${timeVal}"
-          ${state.scheduleBusy ? 'disabled' : ''}
-        />
-        ${scheduled ? `<button class="dr-btn" data-action="apply-schedule-time" ${state.scheduleBusy ? 'disabled' : ''}>Save time</button>` : ''}
-        <span class="dr-pill ${scheduled ? 'dr-pill-ok' : ''}">${esc(statusLabel)}</span>
+  const lastRun = resolveLastRunSummary(cfg);
+  const lastRunFresh = formatFreshness(lastRun.at);
+  const lastRunStatusLower = (lastRun.status || '').toLowerCase();
+  const lastRunDotClass =
+    lastRunStatusLower === 'ok' ||
+    lastRunStatusLower === 'completed' ||
+    lastRunStatusLower === 'succeeded'
+      ? 'ok'
+      : lastRunStatusLower === 'error' || lastRunStatusLower === 'failed'
+        ? 'error'
+        : '';
+  const lastRunText = lastRunFresh
+    ? lastRunFresh.relative === lastRunFresh.shortDate
+      ? `Last run ${lastRunFresh.exact}`
+      : `Last run ${lastRunFresh.relative} · ${lastRunFresh.exact}`
+    : 'No runs yet';
+
+  const healthDetail =
+    cfg?.schedule_health_detail ||
+    (typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
+      ? `Nightly scheduler exited with code ${cfg.schedule_exit_code}.`
+      : 'Nightly scheduler health check failed.');
+
+  const alertHtml = unhealthy
+    ? `
+      <div class="dr-sched-alert" role="alert">
+        <div class="dr-sched-alert-copy">
+          <div class="dr-sched-alert-head">
+            <span>Nightly scheduler needs repair</span>
+            ${
+              typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
+                ? `<span class="dr-pill dr-pill-err">Exit ${cfg.schedule_exit_code}</span>`
+                : ''
+            }
+          </div>
+          <div>${esc(healthDetail)}</div>
+        </div>
+        <button type="button" class="dr-btn dr-btn-primary" data-action="repair-schedule" ${state.scheduleBusy ? 'disabled' : ''}>Repair schedule</button>
       </div>
-      <button class="dr-btn dr-btn-primary" data-action="run-all" ${isRunning ? 'disabled' : ''}>Run routine</button>
+    `
+    : '';
+
+  const legacyWarnHtml = cfg?.legacy_schedule_warning
+    ? `<div class="dr-sched-warning" role="status">${esc(cfg.legacy_schedule_warning)}</div>`
+    : '';
+
+  return `
+    <div class="dr-sched-wrap">
+      <div class="dr-sched-bar">
+        <div class="dr-sched-left">
+          <label class="dr-switch" aria-label="Enable nightly schedule">
+            <input type="checkbox" data-action="toggle-schedule" ${scheduled ? 'checked' : ''} ${state.scheduleBusy ? 'disabled' : ''} />
+            <span class="dr-slider"></span>
+          </label>
+          <span class="dr-sched-label">Nightly</span>
+          <input
+            type="time"
+            class="dr-time-input"
+            data-action="set-schedule-time"
+            aria-label="Nightly schedule time"
+            value="${timeVal}"
+            ${state.scheduleBusy ? 'disabled' : ''}
+          />
+          ${scheduled ? `<button type="button" class="dr-btn" data-action="apply-schedule-time" ${state.scheduleBusy ? 'disabled' : ''}>Save time</button>` : ''}
+          ${statusPill}
+        </div>
+        <div class="dr-sched-right">
+          <span class="dr-last-run-badge" ${lastRunFresh ? `title="Last run ${esc(lastRunFresh.exact)}"` : ''}>
+            <span class="dr-dot ${lastRunDotClass}"></span>
+            <span>${esc(lastRunText)}</span>
+          </span>
+          <button type="button" class="dr-btn dr-btn-primary" data-action="run-all" ${isRunning ? 'disabled' : ''}>Run routine</button>
+        </div>
+      </div>
+      ${alertHtml}
+      ${legacyWarnHtml}
     </div>
   `;
 }
@@ -2078,10 +2418,10 @@ function renderDoubleDiamondDiagram(isRunning: boolean): string {
 
   return `
     <div class="dr-flow">
-      <!-- Diamond 1: Local Memory -->
-      <section class="dr-diamond-frame d1" aria-label="Diamond 1 Local Memory">
+      <!-- Diamond 1: Memory -->
+      <section class="dr-diamond-frame d1" aria-label="Diamond 1 Memory">
         <div class="dr-diamond-head">
-          <span class="dr-diamond-tag">Diamond 1 · Local Memory</span>
+          <span class="dr-diamond-tag">Diamond 1 · Memory</span>
           <span class="dr-input-chip">Root Sessions</span>
         </div>
 
@@ -2115,10 +2455,10 @@ function renderDoubleDiamondDiagram(isRunning: boolean): string {
         <path data-edge="gate-deep" class="${edges['gate-deep']}" d="M 100 0 C 100 15, 150 13, 150 30" />
       </svg>
 
-      <!-- Diamond 2: Open-Box Research -->
-      <section class="dr-diamond-frame d2" aria-label="Diamond 2 Open-Box Research">
+      <!-- Diamond 2: Research -->
+      <section class="dr-diamond-frame d2" aria-label="Diamond 2 Research">
         <div class="dr-diamond-head">
-          <span class="dr-diamond-tag">Diamond 2 · Open-Box Research</span>
+          <span class="dr-diamond-tag">Diamond 2 · Research</span>
           <span class="dr-days-mini">Outward Discovery</span>
         </div>
 
@@ -2306,17 +2646,20 @@ function renderLiveLogsSection(isRunning: boolean): string {
 }
 
 function renderRoutineTab(isRunning: boolean): string {
-  if (!state.pipeline) {
-    return `<div class="dr-empty">Loading routine schedule...</div>`;
-  }
-  if (state.editingStepId && stepById(state.editingStepId)) {
+  if (state.pipeline && state.editingStepId && stepById(state.editingStepId)) {
     return renderStageEditorPage(isRunning);
   }
   const showLogs = isRunning || Boolean(state.runState?.logs && state.runState.logs.length > 0);
+  const pipelineHtml = state.pipeline
+    ? renderDoubleDiamondDiagram(isRunning)
+    : connected
+      ? `<div class="dr-empty">Loading routine schedule...</div>`
+      : renderDoubleDiamondDiagram(isRunning);
+
   return `
     ${renderOnboardingBanner(isRunning)}
     ${renderNightlyScheduleBar(isRunning)}
-    ${renderDoubleDiamondDiagram(isRunning)}
+    ${pipelineHtml}
     ${showLogs ? `<section class="dr-card">${renderLiveLogsSection(isRunning)}</section>` : ''}
   `;
 }
@@ -2383,7 +2726,7 @@ function renderMemoryTab(): string {
   if (state.memoryViewMode !== 'list') {
     if (state.graphLoading || !state.memoryGraph) {
       const label = state.memoryViewMode === 'garden' ? 'tree' : 'cosmos';
-      return `<div class="dr-empty">Loading ${label} view...</div>`;
+      return `<div class="dr-empty">${connected ? `Loading ${label} view...` : `Open Dreams inside an MCP host to view the memory ${label}.`}</div>`;
     }
     const isTree = state.memoryViewMode === 'garden';
     const svgHtml = isTree
@@ -2392,6 +2735,7 @@ function renderMemoryTab(): string {
     return `<div id="dr-graph-host" class="dr-graph-host ${isTree ? 'is-tree' : 'is-cosmos'}">${svgHtml}</div>`;
   }
 
+  const kind = activeMemoryKind();
   const statsHtml = renderStatsBar();
   const q = state.memoryFilter.trim().toLowerCase();
   const filtered = state.cards.filter((c) => {
@@ -2404,10 +2748,14 @@ function renderMemoryTab(): string {
     );
   });
 
+  const emptyMessage = !connected
+    ? `No ${esc(kind)} cards loaded yet.`
+    : `No ${esc(kind)} cards found.`;
+
   const listHtml = state.loading
     ? `<div class="dr-empty">Loading cards...</div>`
     : filtered.length === 0
-      ? `<div class="dr-empty">No ${esc(state.memoryKind)} cards found.</div>`
+      ? `<div class="dr-empty">${emptyMessage}</div>`
       : `<div class="dr-list">
           ${filtered
             .map((c) => {
@@ -2425,6 +2773,11 @@ function renderMemoryTab(): string {
                 isInsight && originLabel
                   ? `<span class="dr-pill ${origin === 'external' ? 'dr-pill-insight' : ''}">${originLabel}${c.proof_tier ? ` · ${esc(c.proof_tier)}` : ''}</span>`
                   : '';
+              const epCount = c.episode_count ?? c.supporting_episodes?.length ?? 0;
+              const episodesPill =
+                isInsight && epCount > 0
+                  ? `<span class="dr-pill">${epCount} ${epCount === 1 ? 'episode' : 'episodes'}</span>`
+                  : '';
               const scorePill =
                 typeof c.score === 'number' && c.score > 0
                   ? `<span class="dr-pill ${c.promotion_eligible ? 'dr-pill-ok' : ''}">${c.score} pts</span>`
@@ -2432,18 +2785,21 @@ function renderMemoryTab(): string {
               const promoPill = c.promotion_eligible
                 ? `<span class="dr-pill dr-pill-warn">Promotion ready</span>`
                 : '';
-              const reviveBtn =
-                state.memoryKind === 'graveyard'
-                  ? `<button class="dr-btn" data-action="revive" data-slug="${esc(c.slug)}">Revive</button>`
-                  : '';
-              const isGraveyardCard = state.memoryKind === 'graveyard' || c.rel_path.startsWith('graveyard/');
+              const isGraveyardCard = state.graveyardMode || c.rel_path.startsWith('graveyard/');
+              const reviveBtn = isGraveyardCard
+                ? `<button type="button" class="dr-btn" data-action="revive" data-slug="${esc(c.slug)}">Revive</button>`
+                : '';
               const confirmingDel = state.confirmDeleteRel === c.rel_path;
               const deleteBtn = isGraveyardCard
-                ? `<button class="dr-btn ${confirmingDel ? 'dr-btn-danger' : ''}" data-action="delete-card" data-rel="${esc(c.rel_path)}">${confirmingDel ? 'Confirm delete?' : 'Delete forever'}</button>`
-                : `<button class="dr-btn" data-action="delete-card" data-rel="${esc(c.rel_path)}">Delete</button>`;
+                ? `<button type="button" class="dr-btn ${confirmingDel ? 'dr-btn-danger' : ''}" data-action="delete-card" data-rel="${esc(c.rel_path)}">${confirmingDel ? 'Confirm delete?' : 'Delete forever'}</button>`
+                : `<button type="button" class="dr-btn" data-action="delete-card" data-rel="${esc(c.rel_path)}">Delete</button>`;
               const isSelected = state.selectedCardPaths.includes(c.rel_path);
               const isOpen = state.selectedRelPath === c.rel_path;
-              const checkboxHtml = `<input type="checkbox" class="dr-card-check" data-action="toggle-select-card" data-rel="${esc(c.rel_path)}" ${isSelected ? 'checked' : ''} aria-label="Select ${esc(c.title || c.slug)}" style="margin-right:6px;accent-color:var(--dr-accent);cursor:pointer;flex-shrink:0;" />`;
+              const showCheckbox = isInsight && !state.graveyardMode;
+              const checkboxHtml = showCheckbox
+                ? `<input type="checkbox" class="dr-card-check" data-action="toggle-select-card" data-rel="${esc(c.rel_path)}" ${isSelected ? 'checked' : ''} aria-label="Select ${esc(c.title || c.slug)}" style="margin-right:6px;accent-color:var(--dr-accent);cursor:pointer;flex-shrink:0;" />`
+                : '';
+              const freshnessHtml = renderFreshnessBadge(cardTimestamp(c));
               return `
                 <div class="dr-list-item ${isSelected ? 'is-selected' : ''} ${isOpen ? 'selected' : ''}" data-action="select-card" data-rel="${esc(c.rel_path)}" role="button" tabindex="0">
                   <div class="dr-item-top">
@@ -2453,6 +2809,7 @@ function renderMemoryTab(): string {
                     </div>
                     <div class="dr-filter-group">
                       ${originPill}
+                      ${episodesPill}
                       ${scorePill}
                       ${promoPill}
                       ${reviveBtn}
@@ -2460,9 +2817,16 @@ function renderMemoryTab(): string {
                     </div>
                   </div>
                   ${c.description ? `<div class="dr-card-desc">${esc(c.description)}</div>` : ''}
-                  <div class="dr-item-meta">
-                    ${(c.territories || []).map((t) => `<span class="dr-pill">${esc(t)}</span>`).join('')}
-                  </div>
+                  ${
+                    (c.territories && c.territories.length > 0) || freshnessHtml
+                      ? `<div class="dr-item-foot">
+                          <div class="dr-item-meta">
+                            ${(c.territories || []).map((t) => `<span class="dr-pill">${esc(t)}</span>`).join('')}
+                          </div>
+                          ${freshnessHtml}
+                        </div>`
+                      : ''
+                  }
                 </div>
               `;
             })
@@ -2556,10 +2920,26 @@ function renderCardDetailScreen(): string {
     state.skillCandidates.find(
       (c) => (c.rel_path || `insights/${c.slug}.md`) === state.selectedRelPath,
     );
-  const backLabel = state.tab === 'skills' ? '← Back to Skills' : '← Back to Memory';
+  const returnEntry =
+    state.detailReturnStack.length > 0
+      ? state.detailReturnStack[state.detailReturnStack.length - 1]
+      : null;
+  const backLabel = returnEntry
+    ? returnEntry.relPath.startsWith('insights/')
+      ? '← Back to Insight'
+      : `← Back to ${returnEntry.title}`
+    : state.graveyardMode
+      ? '← Back to Graveyard'
+      : state.tab === 'skills'
+        ? '← Back to Skills'
+        : state.tab === 'episodes'
+          ? '← Back to Episodes'
+          : state.tab === 'atlas'
+            ? '← Back to Atlas'
+            : '← Back to Insights';
   const backBar = `
     <div class="dr-stage-backbar">
-      <button class="dr-btn" data-action="close-detail">${backLabel}</button>
+      <button type="button" class="dr-btn" data-action="close-detail" ${returnEntry ? `title="Back to ${esc(returnEntry.title)}"` : ''}>${esc(backLabel)}</button>
       <span class="dr-days-mini"><code>${esc(state.selectedRelPath)}</code></span>
     </div>
   `;
@@ -2571,24 +2951,70 @@ function renderCardDetailScreen(): string {
   const card = state.selectedCard;
   const slug = summary?.slug || card.slug || '';
   const isInsight = summary?.kind === 'insights' || card.rel_path.startsWith('insights/');
-  const isDiscovery = isInsight && ((summary?.origin || String(card.meta?.origin || '')).toLowerCase() === 'external');
-  const isGraveyardCard = state.memoryKind === 'graveyard' || card.rel_path.startsWith('graveyard/');
+  const isDiscovery =
+    isInsight &&
+    (summary?.origin || String(card.meta?.origin || '')).toLowerCase() === 'external';
+  const isGraveyardCard = state.graveyardMode || card.rel_path.startsWith('graveyard/');
   const isSkillCandidate = state.skillCandidates.some((c) => c.slug === slug);
   const showSkillCta = isInsight && Boolean(summary?.promotion_eligible || isSkillCandidate);
   const existingDraft = state.skillDrafts.find((d) => d.slug === slug);
   const drafting = state.skillDraftLoadingSlug === slug;
   const confirmingDel = state.confirmDeleteRel === card.rel_path;
 
-  const reviveBtn = isGraveyardCard && slug
-    ? `<button class="dr-btn" data-action="revive" data-slug="${esc(slug)}">Revive</button>`
-    : '';
+  const reviveBtn =
+    isGraveyardCard && slug
+      ? `<button type="button" class="dr-btn" data-action="revive" data-slug="${esc(slug)}">Revive</button>`
+      : '';
   const deleteBtn = isGraveyardCard
-    ? `<button class="dr-btn ${confirmingDel ? 'dr-btn-danger' : ''}" data-action="delete-card" data-rel="${esc(card.rel_path)}">${confirmingDel ? 'Confirm delete?' : 'Delete forever'}</button>`
-    : `<button class="dr-btn" data-action="delete-card" data-rel="${esc(card.rel_path)}">Delete</button>`;
+    ? `<button type="button" class="dr-btn ${confirmingDel ? 'dr-btn-danger' : ''}" data-action="delete-card" data-rel="${esc(card.rel_path)}">${confirmingDel ? 'Confirm delete?' : 'Delete forever'}</button>`
+    : `<button type="button" class="dr-btn" data-action="delete-card" data-rel="${esc(card.rel_path)}">Delete</button>`;
 
   const isRunning = state.runState?.status === 'running';
   const digRunning =
     isRunning && (state.runState?.step === 'dig_deeper' || state.activeJobKind === 'dig_deeper');
+
+  const freshnessHtml = renderFreshnessBadge(
+    cardTimestamp(card) || (summary ? cardTimestamp(summary) : undefined),
+  );
+  const supportingEpisodes = isInsight ? resolveSupportingEpisodes(card, summary) : [];
+  const supportingHtml =
+    supportingEpisodes.length > 0
+      ? `
+        <section class="dr-supporting-episodes" aria-label="Supporting episodes">
+          <div class="dr-supporting-head">
+            <h4 class="dr-supporting-title">Supporting Episodes</h4>
+            <span class="dr-pill">${supportingEpisodes.length} ${supportingEpisodes.length === 1 ? 'episode' : 'episodes'}</span>
+          </div>
+          <div class="dr-supporting-list">
+            ${supportingEpisodes
+              .map((ep) => {
+                const clickable = ep.exists !== false && Boolean(ep.rel_path);
+                const evidencePill = ep.evidence
+                  ? `<span class="dr-pill ${ep.evidence.toLowerCase() === 'corroborated' ? 'dr-pill-ok' : ''}">${esc(ep.evidence)}</span>`
+                  : '';
+                const datePill = ep.date ? `<span class="dr-freshness">${esc(ep.date)}</span>` : '';
+                const missingPill = !clickable ? `<span class="dr-pill">Archived</span>` : '';
+                const inner = `
+                  <div class="dr-supporting-item-top">
+                    <span class="dr-supporting-item-name">${esc(ep.title || ep.slug)}</span>
+                    <div class="dr-filter-group">
+                      ${evidencePill}
+                      ${datePill}
+                      ${missingPill}
+                    </div>
+                  </div>
+                  ${ep.takeaway ? `<p class="dr-supporting-item-takeaway">${esc(ep.takeaway)}</p>` : ''}
+                `;
+                if (clickable) {
+                  return `<button type="button" class="dr-supporting-item" data-action="open-supporting-episode" data-rel="${esc(ep.rel_path)}">${inner}</button>`;
+                }
+                return `<div class="dr-supporting-item is-missing">${inner}</div>`;
+              })
+              .join('')}
+          </div>
+        </section>
+      `
+      : '';
 
   return `
     ${backBar}
@@ -2599,18 +3025,19 @@ function renderCardDetailScreen(): string {
             <h3 class="dr-card-title">${esc(card.title || summary?.title || card.rel_path)}</h3>
             ${isDiscovery ? `<span class="dr-pill dr-pill-insight">${ICON_INSIGHTS} Insight</span>` : ''}
             ${typeof summary?.score === 'number' && summary.score > 0 ? `<span class="dr-pill ${summary.promotion_eligible ? 'dr-pill-ok' : ''}">${summary.score} pts</span>` : ''}
+            ${freshnessHtml}
           </div>
-          ${summary?.description ? `<p class="dr-card-desc">${esc(summary.description)}</p>` : ''}
+          ${summary?.description || card.description ? `<p class="dr-card-desc">${esc(summary?.description || card.description)}</p>` : ''}
         </div>
         <div class="dr-filter-group">
-          <button class="dr-btn" data-action="copy-card-md">Copy Markdown</button>
-          <button class="dr-btn" data-action="toggle-dig-deeper">${state.digDeeperOpen ? 'Hide deep dive' : 'Dig deeper'}</button>
+          <button type="button" class="dr-btn" data-action="copy-card-md">Copy Markdown</button>
+          <button type="button" class="dr-btn" data-action="toggle-dig-deeper">${state.digDeeperOpen ? 'Hide deep dive' : 'Dig deeper'}</button>
           ${reviveBtn}
           ${
             showSkillCta
               ? existingDraft
-                ? `<button class="dr-btn dr-btn-primary" data-action="view-skill-draft" data-slug="${esc(slug)}">View skill draft</button>`
-                : `<button class="dr-btn dr-btn-primary" data-action="draft-skill-from-memory" data-slug="${esc(slug)}" ${drafting ? 'disabled' : ''}>${drafting ? 'Drafting...' : 'Draft skill'}</button>`
+                ? `<button type="button" class="dr-btn dr-btn-primary" data-action="view-skill-draft" data-slug="${esc(slug)}">View skill draft</button>`
+                : `<button type="button" class="dr-btn dr-btn-primary" data-action="draft-skill-from-memory" data-slug="${esc(slug)}" ${drafting ? 'disabled' : ''}>${drafting ? 'Drafting...' : 'Draft skill'}</button>`
               : ''
           }
           ${deleteBtn}
@@ -2641,18 +3068,20 @@ function renderCardDetailScreen(): string {
                <div class="dr-card-foot" style="border-top:none;padding-top:2px;">
                  ${
                    state.digDeeperResultPath && !digRunning
-                     ? `<button class="dr-btn" data-action="open-dig-result" data-rel="${esc(state.digDeeperResultPath)}">Open new insight</button>`
+                     ? `<button type="button" class="dr-btn" data-action="open-dig-result" data-rel="${esc(state.digDeeperResultPath)}">Open new insight</button>`
                      : `<span class="dr-card-desc">Grounded web research saved to <code>insights/</code>.</span>`
                  }
                  <div class="dr-filter-group">
-                   ${digRunning ? `<button class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel</button>` : ''}
-                   <button class="dr-btn dr-btn-primary" data-action="start-dig-deeper" data-rel="${esc(card.rel_path)}" ${isRunning ? 'disabled' : ''}>${digRunning ? 'Digging...' : 'Start deep dive'}</button>
+                   ${digRunning ? `<button type="button" class="dr-btn dr-btn-danger" data-action="cancel-run">Cancel</button>` : ''}
+                   <button type="button" class="dr-btn dr-btn-primary" data-action="start-dig-deeper" data-rel="${esc(card.rel_path)}" ${isRunning ? 'disabled' : ''}>${digRunning ? 'Digging...' : 'Start deep dive'}</button>
                  </div>
                </div>
                ${digRunning || (state.runState?.step === 'dig_deeper' && (state.runState?.logs?.length ?? 0) > 0) ? renderLiveLogsSection(digRunning) : ''}
              </section>`
           : ''
       }
+
+      ${supportingHtml}
 
       <div class="dr-md">${renderMarkdown((card.body || card.raw || '').replace(/^\s*#\s+[^\n]+\n+/, ''))}</div>
     </article>
@@ -2774,7 +3203,10 @@ function renderSkillsTab(): string {
 
   const candidatesHtml =
     state.skillCandidates.length === 0
-      ? `<div class="dr-empty">No promotion-ready insights waiting for a draft.</div>`
+      ? `<div class="dr-empty">
+          <span>No promotion-ready insights waiting for a draft.</span>
+          <button type="button" class="dr-btn" data-action="go-insights">Browse Insights</button>
+        </div>`
       : `<div class="dr-list">
           ${state.skillCandidates
             .map((c) => {
@@ -2828,7 +3260,8 @@ function renderSkillsTab(): string {
 
 function renderSelectionBar(): string {
   if (
-    state.tab !== 'memory' ||
+    !isMemoryTab(state.tab) ||
+    state.graveyardMode ||
     state.selectedRelPath ||
     state.memoryViewMode !== 'list' ||
     state.selectedCardPaths.length === 0
@@ -2846,10 +3279,10 @@ function renderSelectionBar(): string {
         ${
           canCombine
             ? `<input class="dr-dock-input" id="dr-combine-guidance" type="text" placeholder="Optional focus note for combining..." value="${esc(state.combineGuidance)}" style="min-width:180px;" />
-               <button class="dr-btn dr-btn-primary" data-action="run-combine" ${state.combineRunning ? 'disabled' : ''}>${state.combineRunning ? 'Combining...' : `Combine (${selectedInsights.length})`}</button>`
+               <button type="button" class="dr-btn dr-btn-primary" data-action="run-combine" ${state.combineRunning ? 'disabled' : ''}>${state.combineRunning ? 'Combining...' : `Combine (${selectedInsights.length})`}</button>`
             : ''
         }
-        <button class="dr-btn" data-action="clear-selection" ${state.combineRunning ? 'disabled' : ''}>Clear</button>
+        <button type="button" class="dr-btn" data-action="clear-selection" ${state.combineRunning ? 'disabled' : ''}>Clear</button>
       </div>
     </div>
   `;
@@ -2857,13 +3290,27 @@ function renderSelectionBar(): string {
 
 function renderSettingsPrefs(): void {
   const cfg = state.appConfig;
-  if (!cfg) {
-    settingsPrefsEl.innerHTML = `<div class="dr-empty">Checking runtime configuration...</div>`;
-    return;
-  }
   const f = state.settingsForm;
+  const themePref = state.themePreference;
 
   settingsPrefsEl.innerHTML = `
+    <section class="kit-settings-card" aria-label="Appearance">
+      <div class="kit-settings-card-header">
+        <h3 class="kit-settings-card-title">Appearance</h3>
+      </div>
+      <div class="pref-row">
+        <div class="pref-label-stack">
+          <span class="pref-label">Theme</span>
+          <p class="pref-hint">Follow the host theme or force Light or Dark mode.</p>
+        </div>
+        <div class="pref-segmented" role="group" aria-label="Theme preference">
+          <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="host" aria-pressed="${themePref === 'host'}">Host</button>
+          <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="light" aria-pressed="${themePref === 'light'}">Light</button>
+          <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="dark" aria-pressed="${themePref === 'dark'}">Dark</button>
+        </div>
+      </div>
+    </section>
+
     <section class="kit-settings-card" aria-label="Models and paths">
       <div class="kit-settings-card-header">
         <h3 class="kit-settings-card-title">Models &amp; Paths</h3>
@@ -2907,7 +3354,7 @@ function renderSettingsPrefs(): void {
       <div class="kit-field">
         <label class="kit-label" for="dr-cfg-projects-dir">Projects folder</label>
         <input id="dr-cfg-projects-dir" class="kit-input" type="text" placeholder="/Users/you/projects" value="${esc(f.projects_dir)}" />
-        <p class="kit-settings-card-detail">Root folder containing your local code repositories, e.g. /Users/you/projects. Shown as the trunk in Memory Tree.</p>
+        <p class="kit-settings-card-detail">Root folder containing your code repositories, e.g. /Users/you/projects. Shown as the trunk in Memory Tree.</p>
       </div>
 
       <div class="dr-settings-actions">
@@ -2917,14 +3364,24 @@ function renderSettingsPrefs(): void {
       </div>
     </section>
 
-    <section class="kit-settings-card" aria-label="Local storage">
+    <section class="kit-settings-card" aria-label="Storage">
       <div class="kit-settings-card-header">
-        <h3 class="kit-settings-card-title">Local Storage</h3>
+        <h3 class="kit-settings-card-title">Storage</h3>
       </div>
-      <code class="kit-code">${esc(cfg.okf_dir || '')}</code>
-      <p class="kit-settings-card-detail">Sessions: ${esc(cfg.brain_dir || '')}</p>
+      <code class="kit-code">${esc(cfg?.okf_dir || '~/.agents/dreams')}</code>
+      ${cfg?.brain_dir ? `<p class="kit-settings-card-detail">Sessions: ${esc(cfg.brain_dir)}</p>` : ''}
+      ${cfg?.settings_path ? `<p class="kit-settings-card-detail">Settings: ${esc(cfg.settings_path)}</p>` : ''}
     </section>
   `;
+
+  settingsPrefsEl
+    .querySelectorAll<HTMLButtonElement>('[data-action="set-theme-pref"]')
+    .forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pref = (btn.dataset.themePref as ThemePreference) || 'host';
+        void setThemePreference(pref);
+      });
+    });
 
   settingsPrefsEl
     .querySelector<HTMLInputElement>('#dr-cfg-default-model')
@@ -2974,10 +3431,8 @@ function renderSettingsPrefs(): void {
 // ---------------------------------------------------------------------------
 
 function bindEvents(root: HTMLElement): void {
-  root.querySelector('[data-action="retry-boot"]')?.addEventListener('click', () => {
-    state.bootError = '';
-    syncShell();
-    void bootHydration();
+  root.querySelector('[data-action="go-insights"]')?.addEventListener('click', () => {
+    switchTab('insights');
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-action="view-mode"]').forEach((el) => {
@@ -2986,7 +3441,9 @@ function bindEvents(root: HTMLElement): void {
       state.memoryViewMode = mode;
       state.selectedRelPath = '';
       state.selectedCard = null;
+      state.detailReturnStack = [];
       render();
+      if (!connected) return;
       if (mode !== 'list') {
         void loadMemoryGraph();
       } else {
@@ -2998,6 +3455,7 @@ function bindEvents(root: HTMLElement): void {
   const graphHost = root.querySelector<HTMLElement>('#dr-graph-host');
   if (graphHost) {
     attachGraphInteractions(graphHost, (kind, id) => {
+      state.detailReturnStack = [];
       if (kind === 'skill') {
         const draft = state.skillDrafts.find((d) => d.slug === id || d.schema_slug === id);
         if (draft) {
@@ -3036,6 +3494,9 @@ function bindEvents(root: HTMLElement): void {
     }
   });
   root.querySelector('[data-action="apply-schedule-time"]')?.addEventListener('click', () => {
+    void setNightlySchedule(true);
+  });
+  root.querySelector('[data-action="repair-schedule"]')?.addEventListener('click', () => {
     void setNightlySchedule(true);
   });
   root.querySelector('[data-action="cancel-run"]')?.addEventListener('click', () => {
@@ -3152,16 +3613,18 @@ function bindEvents(root: HTMLElement): void {
     });
   });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-action="kind"]').forEach((el) => {
-    el.addEventListener('click', () => {
-      state.memoryKind = (el.dataset.kind as MemoryKind) || 'atlas';
-      state.selectedCard = null;
-      state.selectedRelPath = '';
-      state.selectedCardPaths = [];
-      state.confirmDeleteRel = '';
-      state.confirmDeleteAllKind = '';
+  root.querySelector<HTMLButtonElement>('[data-action="toggle-graveyard"]')?.addEventListener('click', () => {
+    state.graveyardMode = !state.graveyardMode;
+    state.selectedCard = null;
+    state.selectedRelPath = '';
+    state.detailReturnStack = [];
+    state.selectedCardPaths = [];
+    state.confirmDeleteRel = '';
+    state.confirmDeleteAllKind = '';
+    render();
+    if (connected) {
       void loadMemoryAndStats();
-    });
+    }
   });
 
   root.querySelector<HTMLButtonElement>('[data-action="clear-selection"]')?.addEventListener('click', () => {
@@ -3179,10 +3642,11 @@ function bindEvents(root: HTMLElement): void {
   });
 
   root.querySelector('[data-action="delete-all"]')?.addEventListener('click', () => {
-    if (state.confirmDeleteAllKind === state.memoryKind) {
+    const kind = activeMemoryKind();
+    if (state.confirmDeleteAllKind === kind) {
       void deleteAllInCurrentLayer();
     } else {
-      state.confirmDeleteAllKind = state.memoryKind;
+      state.confirmDeleteAllKind = kind;
       render();
     }
   });
@@ -3214,10 +3678,42 @@ function bindEvents(root: HTMLElement): void {
   });
 
   root.querySelectorAll<HTMLElement>('[data-action="select-card"]').forEach((el) => {
+    const open = () => {
+      const rel = el.dataset.rel;
+      if (rel) {
+        state.detailReturnStack = [];
+        void openCard(rel);
+      }
+    };
     el.addEventListener('click', (ev) => {
       if ((ev.target as HTMLElement)?.closest('[data-action="revive"], [data-action="delete-card"], [data-action="toggle-select-card"]')) return;
-      const rel = el.dataset.rel;
-      if (rel) void openCard(rel);
+      open();
+    });
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        open();
+      }
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-action="open-supporting-episode"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const rel = el.dataset.rel || '';
+      if (!rel) return;
+      const curPath = state.selectedRelPath;
+      if (curPath) {
+        const curSummary = state.cards.find((c) => c.rel_path === curPath);
+        const curTitle = state.selectedCard?.title || curSummary?.title || 'Insight';
+        state.detailReturnStack.push({
+          relPath: curPath,
+          title: curTitle,
+          tab: state.tab,
+        });
+      }
+      state.digDeeperOpen = false;
+      state.digDeeperResultPath = '';
+      void openCard(rel);
     });
   });
 
@@ -3226,7 +3722,7 @@ function bindEvents(root: HTMLElement): void {
       ev.stopPropagation();
       const rel = el.dataset.rel || '';
       if (!rel) return;
-      const isGraveyardCard = state.memoryKind === 'graveyard' || rel.startsWith('graveyard/');
+      const isGraveyardCard = state.graveyardMode || rel.startsWith('graveyard/');
       if (isGraveyardCard && state.confirmDeleteRel !== rel) {
         state.confirmDeleteRel = rel;
         render();
@@ -3253,10 +3749,15 @@ function bindEvents(root: HTMLElement): void {
   });
 
   root.querySelector('[data-action="close-detail"]')?.addEventListener('click', () => {
-    state.selectedCard = null;
-    state.selectedRelPath = '';
     state.digDeeperOpen = false;
     state.digDeeperResultPath = '';
+    const prev = state.detailReturnStack.pop();
+    if (prev) {
+      void openCard(prev.relPath);
+      return;
+    }
+    state.selectedCard = null;
+    state.selectedRelPath = '';
     render();
   });
 
@@ -3416,24 +3917,32 @@ window.addEventListener('beforeunload', () => {
 });
 
 async function boot(): Promise<void> {
-  if (!isHosted) {
-    state.settingsHydrated = true;
-    initialAuthHydrated = true;
-    authController.open({ allowDismiss: false, tab: 'enterprise' });
-  } else {
-    syncShell();
-  }
+  // Desktop-first zero-wall launch: render the 5-tab workspace immediately on frame 1.
+  syncShell();
   try {
-    await connectAndBindTheme(app, { skipConnect: !isHosted });
+    await connectAndBindTheme(app, {
+      skipConnect: !isHosted,
+      onChange: (ctx) => {
+        if (ctx.theme === 'light' || ctx.theme === 'dark') {
+          state.hostTheme = ctx.theme;
+          if (state.themePreference === 'host') {
+            applyTheme(ctx.theme);
+          }
+        }
+      },
+    });
     if (!isHosted) {
       return;
+    }
+    const hostCtx = app.getHostContext();
+    if (hostCtx?.theme === 'light' || hostCtx?.theme === 'dark') {
+      state.hostTheme = hostCtx.theme;
     }
     connected = true;
     await bootHydration();
   } catch (err) {
-    state.bootError = `Host connection unavailable: ${errorText(err)}`;
     syncShell();
-    showToast(state.bootError);
+    showToast(`Host connection unavailable: ${errorText(err)}`);
   }
 }
 

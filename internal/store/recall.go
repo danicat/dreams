@@ -22,6 +22,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/danicat/dreams/internal/fsutil"
 	"github.com/danicat/dreams/internal/okf"
@@ -38,31 +39,49 @@ type RecallResult struct {
 	Hits      int    `json:"hits"`
 }
 
+// SupportingEpisode represents a grounding episode referenced by a card.
+type SupportingEpisode struct {
+	Slug     string `json:"slug"`
+	RelPath  string `json:"rel_path"`
+	Title    string `json:"title"`
+	Date     string `json:"date,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+	Takeaway string `json:"takeaway,omitempty"`
+	Exists   bool   `json:"exists"`
+}
+
 // CardSummary is the lightweight visualizer/API summary of a single OKF card.
 type CardSummary struct {
-	Kind              string             `json:"kind"`
-	Origin            string             `json:"origin,omitempty"`
-	Slug              string             `json:"slug"`
-	Path              string             `json:"path"`
-	Title             string             `json:"title"`
-	Description       string             `json:"description"`
-	WhenToRead        string             `json:"when_to_read,omitempty"`
-	Status            string             `json:"status"`
-	Score             int                `json:"score,omitempty"`
-	Territories       []string           `json:"territories,omitempty"`
-	Tags              []string           `json:"tags,omitempty"`
-	Sources           []string           `json:"sources,omitempty"`
-	ProofTier         string             `json:"proof_tier,omitempty"`
-	PromotionEligible bool               `json:"promotion_eligible,omitempty"`
-	PromotionNote     *okf.PromotionNote `json:"promotion_note,omitempty"`
+	Kind               string              `json:"kind"`
+	Origin             string              `json:"origin,omitempty"`
+	Slug               string              `json:"slug"`
+	Path               string              `json:"path"`
+	Title              string              `json:"title"`
+	Description        string              `json:"description"`
+	WhenToRead         string              `json:"when_to_read,omitempty"`
+	Status             string              `json:"status"`
+	Score              int                 `json:"score,omitempty"`
+	Territories        []string            `json:"territories,omitempty"`
+	Tags               []string            `json:"tags,omitempty"`
+	Sources            []string            `json:"sources,omitempty"`
+	ProofTier          string              `json:"proof_tier,omitempty"`
+	PromotionEligible  bool                `json:"promotion_eligible,omitempty"`
+	PromotionNote      *okf.PromotionNote  `json:"promotion_note,omitempty"`
+	GeneratedAt        string              `json:"generated_at,omitempty"`
+	UpdatedAt          string              `json:"updated_at,omitempty"`
+	EpisodeCount       int                 `json:"episode_count,omitempty"`
+	SupportingEpisodes []SupportingEpisode `json:"supporting_episodes,omitempty"`
 }
 
 // CardDetail is the full parsed card returned by ReadCard.
 type CardDetail struct {
-	Path string       `json:"path"`
-	Meta okf.CardMeta `json:"meta"`
-	Body string       `json:"body"`
-	Raw  string       `json:"raw"`
+	Path               string              `json:"path"`
+	Meta               okf.CardMeta        `json:"meta"`
+	Body               string              `json:"body"`
+	Raw                string              `json:"raw"`
+	GeneratedAt        string              `json:"generated_at,omitempty"`
+	UpdatedAt          string              `json:"updated_at,omitempty"`
+	SupportingEpisodes []SupportingEpisode `json:"supporting_episodes,omitempty"`
 }
 
 // Recall searches the OKF bundle by keyword query, canonicalized territory, or
@@ -417,11 +436,36 @@ func ListCards(root, kind, territory string, limit int) ([]CardSummary, error) {
 		canonTerr = okf.CanonicalizeTerritory(territory)
 	}
 
-	var out []CardSummary
-	for _, k := range targetKinds {
-		docs, err := ListDocs(filepath.Join(root, k))
+	var (
+		epDocsLoaded bool
+		epDocs       []Doc
+		epIndex      map[string]Doc
+	)
+	needsEpIndex := slices.Contains(targetKinds, "insights") || slices.Contains(targetKinds, "atlas") || slices.Contains(targetKinds, "graveyard")
+	if needsEpIndex {
+		loaded, err := ListDocs(filepath.Join(root, "episodes"))
 		if err != nil {
 			return nil, err
+		}
+		epDocsLoaded = true
+		epDocs = loaded
+		epIndex = make(map[string]Doc, len(loaded))
+		for _, ep := range loaded {
+			epIndex[ep.Slug] = ep
+		}
+	}
+
+	var out []CardSummary
+	for _, k := range targetKinds {
+		var docs []Doc
+		if k == "episodes" && epDocsLoaded {
+			docs = epDocs
+		} else {
+			var err error
+			docs, err = ListDocs(filepath.Join(root, k))
+			if err != nil {
+				return nil, err
+			}
 		}
 		var layerCards []CardSummary
 		for _, doc := range docs {
@@ -453,22 +497,31 @@ func ListCards(root, kind, territory string, limit int) ([]CardSummary, error) {
 					origin = "internal"
 				}
 			}
+			generatedAt, updatedAt := resolveCardTimestamps(k, doc.Slug, doc.Meta, doc.ModTime)
+			var supporting []SupportingEpisode
+			if k != "episodes" {
+				supporting = resolveSupportingEpisodes(root, doc.Meta, epIndex)
+			}
 			layerCards = append(layerCards, CardSummary{
-				Kind:              k,
-				Origin:            origin,
-				Slug:              doc.Slug,
-				Path:              k + "/" + doc.Name,
-				Title:             title,
-				Description:       doc.Meta.Description,
-				WhenToRead:        doc.Meta.WhenToRead,
-				Status:            doc.Meta.Status,
-				Score:             doc.Meta.Score,
-				Territories:       doc.Meta.Territories,
-				Tags:              doc.Meta.Tags,
-				Sources:           sources,
-				ProofTier:         doc.Meta.ProofTier,
-				PromotionEligible: k == "insights" && doc.Meta.Score >= score.PromotionThreshold,
-				PromotionNote:     doc.Meta.Promotion,
+				Kind:               k,
+				Origin:             origin,
+				Slug:               doc.Slug,
+				Path:               k + "/" + doc.Name,
+				Title:              title,
+				Description:        doc.Meta.Description,
+				WhenToRead:         doc.Meta.WhenToRead,
+				Status:             doc.Meta.Status,
+				Score:              doc.Meta.Score,
+				Territories:        doc.Meta.Territories,
+				Tags:               doc.Meta.Tags,
+				Sources:            sources,
+				ProofTier:          doc.Meta.ProofTier,
+				PromotionEligible:  k == "insights" && doc.Meta.Score >= score.PromotionThreshold,
+				PromotionNote:      doc.Meta.Promotion,
+				GeneratedAt:        generatedAt,
+				UpdatedAt:          updatedAt,
+				EpisodeCount:       len(supporting),
+				SupportingEpisodes: supporting,
 			})
 		}
 		switch k {
@@ -531,12 +584,236 @@ func ReadCard(root, relPath string) (CardDetail, error) {
 	if err != nil {
 		return CardDetail{}, fmt.Errorf("parse card %q: %w", cleaned, err)
 	}
+	var modTime time.Time
+	if info, statErr := r.Stat(cleaned); statErr == nil {
+		modTime = info.ModTime().UTC()
+	}
+	kind := ""
+	slug := strings.TrimSuffix(parts[len(parts)-1], ".md")
+	if len(parts) == 2 {
+		kind = parts[0]
+	}
+	generatedAt, updatedAt := resolveCardTimestamps(kind, slug, meta, modTime)
+	var supporting []SupportingEpisode
+	if kind != "episodes" {
+		supporting = resolveSupportingEpisodes(root, meta, nil)
+	}
 	return CardDetail{
-		Path: filepath.ToSlash(cleaned),
-		Meta: meta,
-		Body: body,
-		Raw:  string(data),
+		Path:               filepath.ToSlash(cleaned),
+		Meta:               meta,
+		Body:               body,
+		Raw:                string(data),
+		GeneratedAt:        generatedAt,
+		UpdatedAt:          updatedAt,
+		SupportingEpisodes: supporting,
 	}, nil
+}
+
+func parseCardTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func episodeDateFromSlug(slug string) (time.Time, bool) {
+	s1 := time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	s2 := time.Date(1971, 1, 1, 0, 0, 0, 0, time.UTC)
+	d1 := okf.EpisodeDateFromID(slug, s1)
+	d2 := okf.EpisodeDateFromID(slug, s2)
+	if d1.Equal(d2) {
+		return d1.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func resolveCardTimestamps(kind, slug string, meta okf.CardMeta, modTime time.Time) (generatedAt, updatedAt string) {
+	var genRaw string
+	if meta.Generated != nil {
+		genRaw = strings.TrimSpace(meta.Generated.At)
+	}
+	if genRaw != "" {
+		if t, ok := parseCardTimestamp(genRaw); ok {
+			generatedAt = t.UTC().Format(time.RFC3339)
+		} else {
+			generatedAt = genRaw
+		}
+	} else if kind == "episodes" {
+		if d, ok := episodeDateFromSlug(slug); ok {
+			generatedAt = d.UTC().Format(time.RFC3339)
+		} else if !modTime.IsZero() {
+			generatedAt = modTime.UTC().Format(time.RFC3339)
+		}
+	} else if !modTime.IsZero() {
+		generatedAt = modTime.UTC().Format(time.RFC3339)
+	}
+
+	var latest time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (latest.IsZero() || t.After(latest)) {
+			latest = t.UTC()
+		}
+	}
+	consider(modTime)
+	if genRaw != "" {
+		if t, ok := parseCardTimestamp(genRaw); ok {
+			consider(t)
+		}
+	}
+	if t, ok := parseCardTimestamp(meta.RevivedAt); ok {
+		consider(t)
+	}
+	if t, ok := parseCardTimestamp(meta.RetiredAt); ok {
+		consider(t)
+	}
+	for _, ev := range meta.EvidenceEvents {
+		if t, ok := parseCardTimestamp(ev.Date); ok {
+			consider(t)
+		}
+	}
+
+	if !latest.IsZero() {
+		updatedAt = latest.UTC().Format(time.RFC3339)
+	} else if generatedAt != "" {
+		updatedAt = generatedAt
+	}
+	return generatedAt, updatedAt
+}
+
+func isValidEpisodeSlug(slug string) bool {
+	if slug == "" || slug == "." || strings.ContainsRune(slug, '\x00') || strings.ContainsAny(slug, `/\`) || strings.Contains(slug, "..") {
+		return false
+	}
+	return true
+}
+
+func episodeSlugFromSource(src string) string {
+	s := strings.TrimSpace(src)
+	var rem string
+	switch {
+	case strings.HasPrefix(s, "../episodes/"):
+		rem = strings.TrimPrefix(s, "../episodes/")
+	case strings.HasPrefix(s, "episodes/"):
+		rem = strings.TrimPrefix(s, "episodes/")
+	default:
+		return ""
+	}
+	if !strings.HasSuffix(rem, ".md") {
+		return ""
+	}
+	slug := strings.TrimSuffix(rem, ".md")
+	if !isValidEpisodeSlug(slug) {
+		return ""
+	}
+	return slug
+}
+
+func resolveSupportingEpisodes(root string, meta okf.CardMeta, epIndex map[string]Doc) []SupportingEpisode {
+	type epEntry struct {
+		slug     string
+		date     string
+		evidence string
+		takeaway string
+	}
+	var ordered []epEntry
+	pos := make(map[string]int)
+
+	addEntry := func(slug, date, evidence, takeaway string) {
+		slug = strings.TrimSuffix(strings.TrimSpace(slug), ".md")
+		if !isValidEpisodeSlug(slug) {
+			return
+		}
+		if idx, exists := pos[slug]; exists {
+			if ordered[idx].date == "" && date != "" {
+				ordered[idx].date = date
+			}
+			if ordered[idx].evidence == "" && evidence != "" {
+				ordered[idx].evidence = evidence
+			}
+			if ordered[idx].takeaway == "" && takeaway != "" {
+				ordered[idx].takeaway = takeaway
+			}
+			return
+		}
+		pos[slug] = len(ordered)
+		ordered = append(ordered, epEntry{
+			slug:     slug,
+			date:     strings.TrimSpace(date),
+			evidence: strings.TrimSpace(evidence),
+			takeaway: strings.TrimSpace(takeaway),
+		})
+	}
+
+	for _, ev := range meta.EvidenceEvents {
+		addEntry(ev.Episode, ev.Date, ev.Evidence, ev.Takeaway)
+	}
+	for _, src := range meta.Sources {
+		if slug := episodeSlugFromSource(src); slug != "" {
+			addEntry(slug, "", "", "")
+		}
+	}
+	for _, es := range meta.EpisodeSources {
+		addEntry(es.ID, "", "", "")
+	}
+
+	if len(ordered) == 0 {
+		return nil
+	}
+
+	var r *os.Root
+	if epIndex == nil && strings.TrimSpace(root) != "" {
+		if opened, err := fsutil.OpenRoot(root); err == nil {
+			r = opened
+			defer func() { _ = r.Close() }()
+		}
+	}
+
+	out := make([]SupportingEpisode, 0, len(ordered))
+	for _, entry := range ordered {
+		title := entry.slug
+		exists := false
+		if epIndex != nil {
+			if doc, ok := epIndex[entry.slug]; ok {
+				exists = true
+				if t := strings.TrimSpace(doc.Meta.Title); t != "" {
+					title = t
+				}
+			}
+		} else if r != nil {
+			epRel := filepath.Join("episodes", entry.slug+".md")
+			if data, err := r.ReadFile(epRel); err == nil {
+				exists = true
+				if epMeta, _, parseErr := okf.ParseFrontmatter(string(data)); parseErr == nil {
+					if t := strings.TrimSpace(epMeta.Title); t != "" {
+						title = t
+					}
+				}
+			}
+		}
+		date := entry.date
+		if date == "" {
+			if d, ok := episodeDateFromSlug(entry.slug); ok {
+				date = d.Format("2006-01-02")
+			}
+		}
+		out = append(out, SupportingEpisode{
+			Slug:     entry.slug,
+			RelPath:  "episodes/" + entry.slug + ".md",
+			Title:    title,
+			Date:     date,
+			Evidence: entry.evidence,
+			Takeaway: entry.takeaway,
+			Exists:   exists,
+		})
+	}
+	return out
 }
 
 func hasTerritory(territories []string, canonTarget string) bool {

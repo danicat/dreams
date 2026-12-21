@@ -32,11 +32,12 @@ import (
 
 // Doc represents a loaded OKF Markdown document on disk.
 type Doc struct {
-	Path string
-	Name string
-	Slug string
-	Meta okf.CardMeta
-	Body string
+	Path    string
+	Name    string
+	Slug    string
+	Meta    okf.CardMeta
+	Body    string
+	ModTime time.Time
 }
 
 // EnsureBundle creates root and all canonical OKF layer subdirectories with 0700 permissions.
@@ -85,12 +86,17 @@ func ListDocs(dir string) ([]Doc, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse doc %q: %w", p, err)
 		}
+		var modTime time.Time
+		if info, statErr := r.Stat(name); statErr == nil {
+			modTime = info.ModTime().UTC()
+		}
 		docs = append(docs, Doc{
-			Path: p,
-			Name: name,
-			Slug: strings.TrimSuffix(name, ".md"),
-			Meta: meta,
-			Body: body,
+			Path:    p,
+			Name:    name,
+			Slug:    strings.TrimSuffix(name, ".md"),
+			Meta:    meta,
+			Body:    body,
+			ModTime: modTime,
 		})
 	}
 	return docs, nil

@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   release:
-    uses: danicat/mcp-app-kit/.github/workflows/release-go.yml@v0.1.1
+    uses: danicat/mcp-app-kit/.github/workflows/release-go.yml@v0.2.2
     with:
       go-version: '1.27'
       node-version: '22'

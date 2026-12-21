@@ -3,8 +3,8 @@ module github.com/danicat/dreams
 go 1.27.0
 
 require (
-	github.com/danicat/mcp-app-kit v0.1.3
-	github.com/danicat/mcp-app-kit/auth/gemini v0.1.1
+	github.com/danicat/mcp-app-kit v0.2.2
+	github.com/danicat/mcp-app-kit/auth/gemini v0.2.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/sys v0.51.0
 	google.golang.org/genai v1.85.0

@@ -95,3 +95,28 @@ func TestValidateProjectsDir(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeThemePreference(t *testing.T) {
+	valid := map[string]string{
+		"":       "",
+		"  ":     "",
+		"host":   "host",
+		"HOST":   "host",
+		"light":  "light",
+		" Dark ": "dark",
+	}
+	for in, want := range valid {
+		got, err := NormalizeThemePreference(in)
+		if err != nil {
+			t.Errorf("NormalizeThemePreference(%q) unexpected error: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("NormalizeThemePreference(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, bad := range []string{"auto", "system", "neon", "solarized"} {
+		if _, err := NormalizeThemePreference(bad); err == nil {
+			t.Errorf("NormalizeThemePreference(%q) expected error, got nil", bad)
+		}
+	}
+}

@@ -39,9 +39,21 @@ type RuntimeConfig struct {
 	DeepResearchAgent    string `json:"deep_research_agent,omitempty"`
 	ProjectsDir          string `json:"projects_dir,omitempty"`
 	SkillPreviewPrompt   string `json:"skill_preview_prompt,omitempty"`
+	ThemePreference      string `json:"theme_preference,omitempty"`
 }
 
-// NormalizeRuntimeConfig trims fields and validates thinking levels.
+// NormalizeThemePreference validates and normalizes a UI theme preference.
+// Valid values are "", "host", "light", and "dark".
+func NormalizeThemePreference(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", "host", "light", "dark":
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid theme_preference %q (allowed: \"host\", \"light\", \"dark\", or empty)", raw)
+	}
+}
+
+// NormalizeRuntimeConfig trims fields and validates thinking levels and theme preference.
 func NormalizeRuntimeConfig(rc RuntimeConfig) (RuntimeConfig, error) {
 	rc.DefaultModel = strings.TrimSpace(rc.DefaultModel)
 	rc.NapModel = strings.TrimSpace(rc.NapModel)
@@ -50,6 +62,11 @@ func NormalizeRuntimeConfig(rc RuntimeConfig) (RuntimeConfig, error) {
 	rc.DeepResearchAgent = strings.TrimSpace(rc.DeepResearchAgent)
 	rc.ProjectsDir = strings.TrimSpace(rc.ProjectsDir)
 	rc.SkillPreviewPrompt = strings.TrimSpace(rc.SkillPreviewPrompt)
+	theme, err := NormalizeThemePreference(rc.ThemePreference)
+	if err != nil {
+		return RuntimeConfig{}, err
+	}
+	rc.ThemePreference = theme
 	return rc, nil
 }
 

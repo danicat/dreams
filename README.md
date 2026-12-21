@@ -25,7 +25,7 @@
 4. **Diamond 1: Associative Reduce (`insights/<slug>.md`)**: Synthesizes non-obvious cross-project playbooks (`origin: internal`) filtered by cold-review checks and installed skill de-overlap, adding a lightweight `promotion_note` on high-scoring insights (`>= 100` points).
 5. **Diamond 2: Open-Box Research (`insights/<slug>.md`)**: Gated external discovery pass (skipped on idle days and under `--nap`). A Research Gate emits `0..3` high-leverage leads (defaulting to `[]` for routine days), runs grounded web search and capped Deep Research, filters by Proof Tier (`T1` to `T4`), and writes `insights/` cards (`origin: external`) only for genuinely new alternatives or abstractions.
 6. **Global MCP App & Fast SessionStart Hook**:
-   - **`open_dreams` Global MCP App**: Full-page multi-pane workspace with **Routine** (Double-Diamond diagram, stage editor, live logs, and nightly schedule), **Memory** (List, Tree, and Cosmos views across Atlas, Episodes, Insights, and Graveyard, plus Dig deeper and Combine), and **Skills** (draft, revise, copy, and track created skills).
+   - **`open_dreams` Global MCP App**: Full-page workspace with five top-level tabs (**Insights**, **Episodes**, **Atlas**, **Skills**, and **Routine**), landing directly on **Insights** with supporting-episode drill-down, card freshness timestamps, List / Tree / Cosmos views, Graveyard restore, Dig deeper, Combine, Skill drafting, and Double-Diamond routine & nightly scheduler health controls.
    - **Low-latency `SessionStart` hook**: Reads `manifest.json` directly in milliseconds without initializing any LLM client, injecting workspace-matched `atlas/` and `insights/` triggers.
    - **Zero-friction telemetry**: `telemetry.jsonl` tracks `SessionStart` impressions, `recall`/`trace` queries, and `read_file` opens harvested directly from transcripts under its own lock.
 
@@ -47,7 +47,7 @@ Dreams stores credentials in `${PLUGIN_DATA}/.env` (`~/.gemini/antigravity/plugi
 
 > **Why separate credentials from Antigravity?** Dreams runs unattended at 3:00 AM via your OS scheduler (even when the Antigravity App is closed), uses parallel workers with strict JSON schemas for deterministic scoring, works standalone via `go install`, and avoids spawning nightly chat threads in your sidebar. Antigravity also does not currently expose MCP `sampling/createMessage` to MCP Apps, so Dreams calls the Gemini API directly with your chosen project or key.
 
-When you open **Dreams** in Antigravity without credentials configured, the **Configure AI support** screen prompts you to choose a backend (reopen it anytime from **Settings** -> **Configure AI support**):
+Dreams opens directly onto **Insights** so you can browse cards, inspect episodes, search your atlas, and manage graveyard entries without configuring credentials first. When you trigger an App AI action (such as **Run routine**, **Dig deeper**, **Combine**, or **Draft skill**) without credentials configured — or whenever you open **Settings (`⌘,`)** -> **Configure App AI** — the **Configure App AI** dialog prompts you to choose a backend:
 
 - **Gemini Enterprise / Vertex AI (recommended, no static API keys)**: Run `gcloud auth application-default login` once in your terminal, enter your Google Cloud Project ID and Location (`global`), click **Save**, click **Test**, then **Continue**.
 - **API Key (Google AI Studio)**: Add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-key>` to the displayed `.env` path, click **Refresh** to verify the key, then **Continue**.

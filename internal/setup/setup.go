@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -38,9 +39,12 @@ import (
 const (
 	scheduleTimeout        = 30 * time.Second
 	defaultLaunchLabel     = "com.antigravity.dreams"
+	legacyLaunchPlistName  = "dev.danicat.dream.plist"
 	defaultWindowsTaskName = "AntigravityDreams"
 	crontabMarker          = "# antigravity-dreams"
 )
+
+var launchdExitCodeRe = regexp.MustCompile(`(?i)last exit code\s*=\s*(-?\d+)`)
 
 // CmdRunner executes external system commands (launchctl, crontab).
 // Injectable for unit testing.
@@ -72,26 +76,32 @@ type Config struct {
 	Runner    CmdRunner
 	GOOS      string
 	HomeDir   string
+	UID       int
 }
 
 // CheckResult holds structured setup diagnostics shared by `dreams setup --check`
 // and MCP settings endpoints.
 type CheckResult struct {
-	OK                 bool        `json:"ok"`
-	GoVersion          string      `json:"go_version"`
-	BinPath            string      `json:"bin_path"`
-	Auth               auth.Status `json:"auth"`
-	BrainDir           string      `json:"brain_dir"`
-	BrainDirExists     bool        `json:"brain_dir_exists"`
-	RootSessionCount   int         `json:"root_session_count"`
-	OKFDir             string      `json:"okf_dir"`
-	ManifestExists     bool        `json:"manifest_exists"`
-	ScheduleConfigured bool        `json:"schedule_configured"`
-	ScheduleHour       int         `json:"schedule_hour"`
-	ScheduleMinute     int         `json:"schedule_minute"`
-	ScheduleStatus     string      `json:"schedule_status"`
-	SchedulePath       string      `json:"schedule_path,omitempty"`
-	ScheduleBackend    string      `json:"schedule_backend"`
+	OK                    bool        `json:"ok"`
+	GoVersion             string      `json:"go_version"`
+	BinPath               string      `json:"bin_path"`
+	Auth                  auth.Status `json:"auth"`
+	BrainDir              string      `json:"brain_dir"`
+	BrainDirExists        bool        `json:"brain_dir_exists"`
+	RootSessionCount      int         `json:"root_session_count"`
+	OKFDir                string      `json:"okf_dir"`
+	ManifestExists        bool        `json:"manifest_exists"`
+	ScheduleConfigured    bool        `json:"schedule_configured"`
+	ScheduleHour          int         `json:"schedule_hour"`
+	ScheduleMinute        int         `json:"schedule_minute"`
+	ScheduleStatus        string      `json:"schedule_status"`
+	SchedulePath          string      `json:"schedule_path,omitempty"`
+	ScheduleBackend       string      `json:"schedule_backend"`
+	ScheduleHealthy       bool        `json:"schedule_healthy"`
+	ScheduleExitCode      int         `json:"schedule_exit_code,omitempty"`
+	ScheduleNeedsRepair   bool        `json:"schedule_needs_repair,omitempty"`
+	ScheduleHealthDetail  string      `json:"schedule_health_detail,omitempty"`
+	LegacyScheduleWarning string      `json:"legacy_schedule_warning,omitempty"`
 }
 
 // ScheduleOptions configures InstallScheduleWith / UninstallScheduleWith.
@@ -166,6 +176,16 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	schedMinute := 0
 	schedStatus := "not configured"
 	schedPath := ""
+	schedHealthy := false
+	schedExitCode := 0
+	schedNeedsRepair := false
+	schedHealthDetail := ""
+	legacyWarning := ""
+
+	uid := cfg.UID
+	if uid <= 0 {
+		uid = os.Getuid()
+	}
 
 	switch goos {
 	case "darwin":
@@ -176,6 +196,13 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 			schedPath = found
 			if h, m, ok := parsePlistScheduleTime(found); ok {
 				schedHour, schedMinute = h, m
+			}
+			schedHealthy, schedExitCode, schedNeedsRepair, schedHealthDetail = checkMacOSScheduleHealth(ctx, runner, uid, found, binPath)
+		}
+		if home != "" {
+			legacyPlist := filepath.Join(home, "Library", "LaunchAgents", legacyLaunchPlistName)
+			if isRegularFile(legacyPlist) && (schedPath == "" || filepath.Clean(legacyPlist) != filepath.Clean(schedPath)) {
+				legacyWarning = "Legacy schedule dev.danicat.dream.plist is still present in ~/Library/LaunchAgents and may log errors nightly."
 			}
 		}
 	case "windows":
@@ -189,6 +216,8 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 			if h, m, ok := parseSchtasksStartTime(stdout); ok {
 				schedHour, schedMinute = h, m
 			}
+			schedHealthy = true
+			schedHealthDetail = "Healthy"
 		}
 	default:
 		tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
@@ -205,27 +234,34 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 				if h, m, ok := parseCrontabScheduleTime(trimmed); ok {
 					schedHour, schedMinute = h, m
 				}
+				schedHealthy = true
+				schedHealthDetail = "Healthy"
 				break
 			}
 		}
 	}
 
 	return CheckResult{
-		OK:                 authStatus.Configured,
-		GoVersion:          runtime.Version(),
-		BinPath:            binPath,
-		Auth:               authStatus,
-		BrainDir:           cfg.BrainDir,
-		BrainDirExists:     brainExists,
-		RootSessionCount:   rootSessions,
-		OKFDir:             cfg.OKFDir,
-		ManifestExists:     manifestExists,
-		ScheduleConfigured: schedConfigured,
-		ScheduleHour:       schedHour,
-		ScheduleMinute:     schedMinute,
-		ScheduleStatus:     schedStatus,
-		SchedulePath:       schedPath,
-		ScheduleBackend:    backend,
+		OK:                    authStatus.Configured,
+		GoVersion:             runtime.Version(),
+		BinPath:               binPath,
+		Auth:                  authStatus,
+		BrainDir:              cfg.BrainDir,
+		BrainDirExists:        brainExists,
+		RootSessionCount:      rootSessions,
+		OKFDir:                cfg.OKFDir,
+		ManifestExists:        manifestExists,
+		ScheduleConfigured:    schedConfigured,
+		ScheduleHour:          schedHour,
+		ScheduleMinute:        schedMinute,
+		ScheduleStatus:        schedStatus,
+		SchedulePath:          schedPath,
+		ScheduleBackend:       backend,
+		ScheduleHealthy:       schedHealthy,
+		ScheduleExitCode:      schedExitCode,
+		ScheduleNeedsRepair:   schedNeedsRepair,
+		ScheduleHealthDetail:  schedHealthDetail,
+		LegacyScheduleWarning: legacyWarning,
 	}
 }
 
@@ -250,6 +286,12 @@ func FormatCheckReport(res CheckResult) string {
 		fmt.Sprintf("  Transcripts dir:  %s (%s, %d root session(s))", brainState, res.BrainDir, res.RootSessionCount),
 		fmt.Sprintf("  Memory bundle:    %s (%s)", bundleState, res.OKFDir),
 		fmt.Sprintf("  Nightly schedule: %s", res.ScheduleStatus),
+	}
+	if res.ScheduleConfigured && !res.ScheduleHealthy && res.ScheduleHealthDetail != "" {
+		lines = append(lines, fmt.Sprintf("  Schedule health:  NEEDS REPAIR (%s)", res.ScheduleHealthDetail))
+	}
+	if res.LegacyScheduleWarning != "" {
+		lines = append(lines, fmt.Sprintf("  Legacy schedule:  WARNING (%s)", res.LegacyScheduleWarning))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -393,6 +435,11 @@ func installMacOSSchedule(
 	}
 
 	domain := fmt.Sprintf("gui/%d", uid)
+	serviceTarget := fmt.Sprintf("%s/%s", domain, label)
+	bootoutLabelCtx, cancelLabel := context.WithTimeout(ctx, scheduleTimeout)
+	_, _, _ = runner.Run(bootoutLabelCtx, "", "launchctl", "bootout", serviceTarget)
+	cancelLabel()
+
 	bootoutCtx, cancelOut := context.WithTimeout(ctx, scheduleTimeout)
 	_, _, _ = runner.Run(bootoutCtx, "", "launchctl", "bootout", domain, plistPath)
 	cancelOut()
@@ -706,13 +753,13 @@ func parsePlistScheduleTime(plistPath string) (hour, minute int, ok bool) {
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	var (
-		inKey       bool
-		inInteger   bool
-		currentKey  string
-		haveHour    bool
-		haveMinute  bool
-		parsedHour  int
-		parsedMin   int
+		inKey      bool
+		inInteger  bool
+		currentKey string
+		haveHour   bool
+		haveMinute bool
+		parsedHour int
+		parsedMin  int
 	)
 	for {
 		tok, err := dec.Token()
@@ -757,6 +804,132 @@ func parsePlistScheduleTime(plistPath string) (hour, minute int, ok bool) {
 		return parsedHour, parsedMin, true
 	}
 	return 0, 0, false
+}
+
+func checkMacOSScheduleHealth(
+	ctx context.Context,
+	runner CmdRunner,
+	uid int,
+	plistPath, binPath string,
+) (healthy bool, exitCode int, needsRepair bool, detail string) {
+	label, progArgs := parsePlistMetadata(plistPath)
+	if label == "" {
+		label = strings.TrimSuffix(filepath.Base(plistPath), ".plist")
+	}
+
+	staleDirectBin := false
+	if launchMJS, _ := resolveLaunchMJS(binPath); launchMJS != "" {
+		hasLaunchMJS := false
+		for _, arg := range progArgs {
+			if strings.Contains(arg, "launch.mjs") {
+				hasLaunchMJS = true
+				break
+			}
+		}
+		if !hasLaunchMJS {
+			staleDirectBin = true
+		}
+	}
+
+	serviceTarget := fmt.Sprintf("gui/%d/%s", uid, label)
+	tctx, cancel := context.WithTimeout(ctx, scheduleTimeout)
+	defer cancel()
+	stdout, stderr, printErr := runner.Run(tctx, "", "launchctl", "print", serviceTarget)
+	combined := stdout + "\n" + stderr
+	low := strings.ToLower(combined)
+
+	var (
+		hasExitCode bool
+		parsedCode  int
+	)
+	if m := launchdExitCodeRe.FindStringSubmatch(combined); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			hasExitCode = true
+			parsedCode = n
+		}
+	}
+	spawnFailed := strings.Contains(low, "job state = spawn failed") || strings.Contains(low, "needs lwcr update")
+
+	if spawnFailed || (hasExitCode && parsedCode != 0) {
+		switch {
+		case parsedCode == 78:
+			return false, parsedCode, true, "macOS launchd failed to start the nightly job (exit code 78: EX_CONFIG). Click Repair schedule to reinstall via bin/launch.mjs."
+		case hasExitCode && parsedCode != 0:
+			return false, parsedCode, true, fmt.Sprintf("macOS launchd failed to start the nightly job (exit code %d). Click Repair schedule to reinstall via bin/launch.mjs.", parsedCode)
+		default:
+			return false, 0, true, "macOS launchd failed to start the nightly job (spawn failed). Click Repair schedule to reinstall via bin/launch.mjs."
+		}
+	}
+	if printErr != nil {
+		return false, 0, true, "Nightly schedule file exists but is not loaded in macOS launchd. Click Repair schedule to reload it."
+	}
+	if staleDirectBin {
+		return false, 0, true, "Nightly schedule points directly to a compiled binary instead of bin/launch.mjs and can fail after rebuilds. Click Repair schedule to migrate it."
+	}
+	return true, 0, false, "Healthy"
+}
+
+func parsePlistMetadata(plistPath string) (label string, progArgs []string) {
+	data, err := os.ReadFile(plistPath)
+	if err != nil {
+		return "", nil
+	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var (
+		inKey           bool
+		inString        bool
+		inProgArgsArray bool
+		currentKey      string
+		buf             strings.Builder
+	)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "key":
+				inKey = true
+				buf.Reset()
+			case "array":
+				if currentKey == "ProgramArguments" {
+					inProgArgsArray = true
+				}
+			case "string":
+				inString = true
+				buf.Reset()
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "key":
+				inKey = false
+				currentKey = strings.TrimSpace(buf.String())
+				buf.Reset()
+			case "array":
+				if inProgArgsArray {
+					inProgArgsArray = false
+					currentKey = ""
+				}
+			case "string":
+				inString = false
+				val := strings.TrimSpace(buf.String())
+				buf.Reset()
+				if inProgArgsArray {
+					progArgs = append(progArgs, val)
+				} else if currentKey == "Label" && label == "" {
+					label = val
+					currentKey = ""
+				}
+			}
+		case xml.CharData:
+			if inKey || inString {
+				buf.Write(t)
+			}
+		}
+	}
+	return label, progArgs
 }
 
 func parseCrontabScheduleTime(line string) (hour, minute int, ok bool) {

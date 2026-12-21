@@ -380,3 +380,141 @@ func TestPathContainmentAndInputValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCardTimestampsAndSupportingEpisodes(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	// Add a second episode and an insight with rich metadata (Generated, RevivedAt,
+	// EvidenceEvents with Takeaway, Sources with both ../episodes/ and episodes/, plus a missing episode).
+	ep2Meta := okf.CardMeta{
+		Type:        "episode",
+		Title:       "Second Session",
+		Description: "Follow-up work.",
+		Status:      "active",
+		Territories: []string{"dreams"},
+	}
+	if err := okf.WriteDoc(root, "episodes/20261125_sess2.md", ep2Meta, "# Ep 2\n\nBody."); err != nil {
+		t.Fatalf("write ep2: %v", err)
+	}
+
+	insightMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Freshness & Grounding",
+		Description: "Tracks timestamps and supporting episodes.",
+		Status:      "active",
+		Score:       90,
+		Territories: []string{"dreams"},
+		Generated: &okf.GeneratedInfo{
+			At: "2026-11-20T03:00:00Z",
+			By: "dream/associative",
+		},
+		RevivedAt: "2026-12-05T14:30:00Z",
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261120_sess1", Date: "2026-11-20", Evidence: "direct", Territory: "dreams", Takeaway: "Initial observation"},
+			{Episode: "20261130_missing", Date: "2026-11-30", Evidence: "secondary", Territory: "dreams", Takeaway: "Deleted episode"},
+		},
+		Sources: []string{
+			"../episodes/20261120_sess1.md", // duplicate of event #1; must not duplicate
+			"episodes/20261125_sess2.md",    // distinct existing episode
+		},
+	}
+	if err := okf.WriteDoc(root, "insights/freshness.md", insightMeta, "# Freshness\n\nBody."); err != nil {
+		t.Fatalf("write freshness insight: %v", err)
+	}
+
+	// Set an older mtime on insights/freshness.md so RevivedAt (2026-12-05T14:30:00Z) wins as UpdatedAt.
+	oldTime := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(root, "insights", "freshness.md"), oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes freshness.md: %v", err)
+	}
+	// Set an older mtime on episodes/20261120_sess1.md to verify episode GeneratedAt derives from slug date.
+	epMtime := time.Date(2026, 11, 22, 8, 15, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(root, "episodes", "20261120_sess1.md"), epMtime, epMtime); err != nil {
+		t.Fatalf("chtimes episode: %v", err)
+	}
+
+	// Verify Doc.ModTime is populated by ListDocs.
+	insightDocs, err := store.ListDocs(filepath.Join(root, "insights"))
+	if err != nil {
+		t.Fatalf("ListDocs insights: %v", err)
+	}
+	foundDoc := false
+	for _, d := range insightDocs {
+		if d.Slug == "freshness" {
+			foundDoc = true
+			if !d.ModTime.Equal(oldTime) {
+				t.Errorf("Doc.ModTime = %v, want %v", d.ModTime, oldTime)
+			}
+		}
+	}
+	if !foundDoc {
+		t.Fatal("freshness doc missing from ListDocs")
+	}
+
+	// Verify ListCards populates GeneratedAt, UpdatedAt, EpisodeCount, SupportingEpisodes.
+	cards, err := store.ListCards(root, "insights", "", 0)
+	if err != nil {
+		t.Fatalf("ListCards insights: %v", err)
+	}
+	var freshCard *store.CardSummary
+	for i := range cards {
+		if cards[i].Slug == "freshness" {
+			freshCard = &cards[i]
+			break
+		}
+	}
+	if freshCard == nil {
+		t.Fatal("freshness card missing from ListCards")
+	}
+	if freshCard.GeneratedAt != "2026-11-20T03:00:00Z" {
+		t.Errorf("ListCards GeneratedAt = %q, want 2026-11-20T03:00:00Z", freshCard.GeneratedAt)
+	}
+	if freshCard.UpdatedAt != "2026-12-05T14:30:00Z" {
+		t.Errorf("ListCards UpdatedAt = %q, want 2026-12-05T14:30:00Z", freshCard.UpdatedAt)
+	}
+	if freshCard.EpisodeCount != 3 || len(freshCard.SupportingEpisodes) != 3 {
+		t.Fatalf("ListCards SupportingEpisodes len=%d count=%d, want 3: %+v", len(freshCard.SupportingEpisodes), freshCard.EpisodeCount, freshCard.SupportingEpisodes)
+	}
+	// Check order and fields.
+	se0 := freshCard.SupportingEpisodes[0]
+	if se0.Slug != "20261120_sess1" || se0.RelPath != "episodes/20261120_sess1.md" || se0.Title != "Go Rewrite Kickoff" || se0.Date != "2026-11-20" || se0.Evidence != "direct" || se0.Takeaway != "Initial observation" || !se0.Exists {
+		t.Errorf("SupportingEpisodes[0] = %+v", se0)
+	}
+	se1 := freshCard.SupportingEpisodes[1]
+	if se1.Slug != "20261130_missing" || se1.Title != "20261130_missing" || se1.Date != "2026-11-30" || se1.Evidence != "secondary" || se1.Exists {
+		t.Errorf("SupportingEpisodes[1] = %+v", se1)
+	}
+	se2 := freshCard.SupportingEpisodes[2]
+	if se2.Slug != "20261125_sess2" || se2.Title != "Second Session" || se2.Date != "2026-11-25" || !se2.Exists {
+		t.Errorf("SupportingEpisodes[2] = %+v", se2)
+	}
+
+	// Verify episode GeneratedAt derives from slug date when meta.Generated.At is absent.
+	epCards, err := store.ListCards(root, "episodes", "", 0)
+	if err != nil {
+		t.Fatalf("ListCards episodes: %v", err)
+	}
+	for _, ep := range epCards {
+		if ep.Slug == "20261120_sess1" {
+			if ep.GeneratedAt != "2026-11-20T00:00:00Z" {
+				t.Errorf("episode GeneratedAt = %q, want 2026-11-20T00:00:00Z", ep.GeneratedAt)
+			}
+			if ep.UpdatedAt != "2026-11-22T08:15:00Z" {
+				t.Errorf("episode UpdatedAt = %q, want 2026-11-22T08:15:00Z", ep.UpdatedAt)
+			}
+		}
+	}
+
+	// Verify ReadCard mirrors timestamps and supporting episodes.
+	detail, err := store.ReadCard(root, "insights/freshness.md")
+	if err != nil {
+		t.Fatalf("ReadCard freshness: %v", err)
+	}
+	if detail.GeneratedAt != "2026-11-20T03:00:00Z" || detail.UpdatedAt != "2026-12-05T14:30:00Z" {
+		t.Errorf("ReadCard timestamps = (%q, %q)", detail.GeneratedAt, detail.UpdatedAt)
+	}
+	if len(detail.SupportingEpisodes) != 3 || !detail.SupportingEpisodes[0].Exists || detail.SupportingEpisodes[1].Exists || !detail.SupportingEpisodes[2].Exists {
+		t.Errorf("ReadCard SupportingEpisodes = %+v", detail.SupportingEpisodes)
+	}
+}
