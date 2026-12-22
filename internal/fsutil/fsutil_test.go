@@ -21,7 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/danicat/dreams/internal/fsutil"
 )
@@ -133,43 +132,50 @@ func TestAppendJSONL(t *testing.T) {
 func TestLockExclusion(t *testing.T) {
 	lockPath := filepath.Join(t.TempDir(), ".dream.lock")
 
+	// Double unlock must be safe and idempotent.
 	unlock1, err := fsutil.Lock(lockPath)
 	if err != nil {
 		t.Fatalf("first Lock failed: %v", err)
 	}
-
-	var acquired atomic.Bool
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		unlock2, err := fsutil.Lock(lockPath)
-		if err != nil {
-			t.Errorf("second Lock failed: %v", err)
-			return
-		}
-		acquired.Store(true)
-		if err := unlock2(); err != nil {
-			t.Errorf("second unlock failed: %v", err)
-		}
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-	if acquired.Load() {
-		t.Fatal("second lock acquired while first lock still held")
-	}
-
 	if err := unlock1(); err != nil {
 		t.Fatalf("first unlock failed: %v", err)
 	}
-	// Double unlock must be safe and idempotent.
 	if err := unlock1(); err != nil {
 		t.Fatalf("second call to unlock1 failed: %v", err)
 	}
 
+	// Concurrent lockers must serialize with zero overlap inside the critical section.
+	var active atomic.Int32
+	var total atomic.Int32
+	var wg sync.WaitGroup
+	const workers = 4
+	const iters = 5
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iters {
+				unlock, err := fsutil.Lock(lockPath)
+				if err != nil {
+					t.Errorf("Lock failed: %v", err)
+					return
+				}
+				if got := active.Add(1); got != 1 {
+					t.Errorf("concurrent lock holders = %d, want 1", got)
+				}
+				runtime.Gosched()
+				total.Add(1)
+				active.Add(-1)
+				if err := unlock(); err != nil {
+					t.Errorf("unlock failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
 	wg.Wait()
-	if !acquired.Load() {
-		t.Fatal("second lock was never acquired after first unlock")
+	if got := total.Load(); got != workers*iters {
+		t.Fatalf("completed critical sections = %d, want %d", got, workers*iters)
 	}
 }
 

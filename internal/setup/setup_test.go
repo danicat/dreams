@@ -82,7 +82,26 @@ func (f *fakeRunner) Run(_ context.Context, stdin string, name string, args ...s
 	return "", "", nil
 }
 
+func isolateSetupEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PLUGIN_DATA", "")
+	t.Setenv("PLUGIN_ROOT", "")
+	t.Setenv("DREAMS_PLUGIN_ROOT", "")
+	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "")
+}
+
 func TestCheckDiagnostics(t *testing.T) {
+	isolateSetupEnv(t)
 	secretKey := "test-secret-value-do-not-leak"
 	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("GEMINI_API_KEY="+secretKey+"\n"), 0o600); err != nil {
@@ -149,9 +168,9 @@ func TestCheckDiagnostics(t *testing.T) {
 }
 
 func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
-	t.Setenv("PLUGIN_ROOT", "")
+	isolateSetupEnv(t)
 	home := t.TempDir()
+	dataDir := t.TempDir()
 	okfDir := filepath.Join(home, ".agents", "dreams")
 	binPath := "/usr/local/bin/dreams"
 	runner := &fakeRunner{}
@@ -197,6 +216,7 @@ func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
 	res := Check(context.Background(), Config{
 		OKFDir:  okfDir,
 		BinPath: binPath,
+		DataDir: dataDir,
 		Runner:  runner,
 		GOOS:    "darwin",
 		HomeDir: home,
@@ -225,8 +245,7 @@ func TestInstallAndUninstallMacOSLaunchd(t *testing.T) {
 }
 
 func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
-	t.Setenv("PLUGIN_ROOT", "")
+	isolateSetupEnv(t)
 	runner := &fakeRunner{
 		crontab: "0 1 * * * /usr/bin/backup\n15 2 * * * /old/dreams run # antigravity-dreams\n",
 	}
@@ -290,8 +309,7 @@ func TestInstallAndUninstallLinuxCrontab(t *testing.T) {
 }
 
 func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
-	t.Setenv("PLUGIN_ROOT", "")
+	isolateSetupEnv(t)
 	runner := &fakeRunner{}
 	okfDir := `C:\Users\dev\.agents\dreams`
 	binPath := `C:\Users\dev\bin\dreams.exe`
@@ -315,6 +333,7 @@ func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
 	res := Check(context.Background(), Config{
 		OKFDir:  t.TempDir(),
 		BinPath: binPath,
+		DataDir: t.TempDir(),
 		Runner:  runner,
 		GOOS:    "windows",
 		HomeDir: t.TempDir(),
@@ -338,7 +357,7 @@ func TestInstallCheckAndUninstallWindowsSchtasks(t *testing.T) {
 }
 
 func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
-	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
+	isolateSetupEnv(t)
 	fakeBin := t.TempDir()
 	nodeName := "node"
 	if runtime.GOOS == "windows" {
@@ -486,6 +505,7 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 }
 
 func TestResolveScheduleCommandPrefersMCPAppKitNodeBin(t *testing.T) {
+	isolateSetupEnv(t)
 	fakePathBin := t.TempDir()
 	nodeName := "node"
 	if runtime.GOOS == "windows" {
@@ -537,8 +557,7 @@ func TestResolveScheduleCommandPrefersMCPAppKitNodeBin(t *testing.T) {
 }
 
 func TestScheduleExplicitDataDirPropagation(t *testing.T) {
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
-	t.Setenv("PLUGIN_ROOT", "")
+	isolateSetupEnv(t)
 	t.Setenv("PLUGIN_DATA", "/env/fallback/should-not-win")
 
 	explicitDataDir := "/custom/data's dir"
@@ -641,9 +660,7 @@ func TestScheduleExplicitDataDirPropagation(t *testing.T) {
 }
 
 func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
-	t.Setenv("PLUGIN_ROOT", "")
-	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
+	isolateSetupEnv(t)
 
 	pluginRoot := t.TempDir()
 	launchMJS := filepath.Join(pluginRoot, "bin", "launch.mjs")
@@ -686,6 +703,7 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		res := Check(context.Background(), Config{
 			OKFDir:  filepath.Join(home, ".agents", "dreams"),
 			BinPath: versionedBin,
+			DataDir: t.TempDir(),
 			Runner:  runner,
 			GOOS:    "darwin",
 			HomeDir: home,
@@ -709,6 +727,7 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		res := Check(context.Background(), Config{
 			OKFDir:  filepath.Join(home, ".agents", "dreams"),
 			BinPath: versionedBin,
+			DataDir: t.TempDir(),
 			Runner:  runner,
 			GOOS:    "darwin",
 			HomeDir: home,
@@ -733,6 +752,7 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		res := Check(context.Background(), Config{
 			OKFDir:  filepath.Join(home, ".agents", "dreams"),
 			BinPath: versionedBin,
+			DataDir: t.TempDir(),
 			Runner:  runner,
 			GOOS:    "darwin",
 			HomeDir: home,
@@ -753,6 +773,7 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		res := Check(context.Background(), Config{
 			OKFDir:  filepath.Join(home, ".agents", "dreams"),
 			BinPath: versionedBin,
+			DataDir: t.TempDir(),
 			Runner:  runner,
 			GOOS:    "darwin",
 			HomeDir: home,
@@ -774,6 +795,7 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		res := Check(context.Background(), Config{
 			OKFDir:  filepath.Join(home, ".agents", "dreams"),
 			BinPath: versionedBin,
+			DataDir: t.TempDir(),
 			Runner:  runner,
 			GOOS:    "darwin",
 			HomeDir: home,

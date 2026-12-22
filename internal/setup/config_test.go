@@ -22,6 +22,9 @@ import (
 )
 
 func TestValidateProjectsDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	allowed := []string{
 		"",
 		"~/projects",

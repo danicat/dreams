@@ -71,8 +71,40 @@ func seedTestBundle(t *testing.T, okfDir string) {
 	}
 }
 
-func TestCLIHookSessionStart(t *testing.T) {
+func isolateCLIEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	for _, k := range []string{
+		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"DREAMS_PLUGIN_ROOT",
+		"DREAMS_APP_HTML",
+		"DREAM_OKF_DIR",
+		"DREAM_BRAIN_DIR",
+		"DREAM_PROJECTS_DIR",
+		"DREAM_MODEL",
+		"DREAM_NAP_MODEL",
+		"DREAM_DEEP_RESEARCH_AGENT",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+	} {
+		t.Setenv(k, "")
+	}
 	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+}
+
+func TestCLIHookSessionStart(t *testing.T) {
+	isolateCLIEnv(t)
 	okfDir := t.TempDir()
 
 	var stdout, stderr bytes.Buffer
@@ -86,7 +118,7 @@ func TestCLIHookSessionStart(t *testing.T) {
 }
 
 func TestCLIStatusRecallTraceReviveStatsAndSyncDryRun(t *testing.T) {
-	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	isolateCLIEnv(t)
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	seedTestBundle(t, okfDir)
@@ -180,8 +212,7 @@ func TestCLIStatusRecallTraceReviveStatsAndSyncDryRun(t *testing.T) {
 }
 
 func TestCLIStdioBootstrapAndSetupAuth(t *testing.T) {
-	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
-	t.Setenv("PLUGIN_DATA", "")
+	isolateCLIEnv(t)
 
 	// 1. --version prints name and version and exits 0.
 	{

@@ -21,10 +21,18 @@ import {
   applyTheme,
   connectAndBindTheme,
   createConfigureAISupportDialog,
+  createInlineNoticeBanner,
+  createModelSelector,
   createSettingsDialog,
+  getDefaultModalStack,
+  initKitTooltips,
+  showToast as showKitToast,
   type AuthBackend,
   type AuthStatusSnapshot,
+  type InlineNoticeBannerHandle,
+  type ModelTestResult,
   type ThemeMode,
+  type ToastTone,
 } from '@danicat/mcp-app-kit-ui';
 import {
   dreamsLogoSVG,
@@ -495,9 +503,8 @@ const state = {
   scheduleHour: 3,
   scheduleMinute: 0,
   scheduleBusy: false,
+  dismissedLegacyWarning: '',
   loading: false,
-  toast: '',
-  toastTimer: 0 as number | undefined,
   pollTimer: 0 as number | undefined,
   lastViewKey: '',
   lastOpenSignature: '',
@@ -515,7 +522,9 @@ function activeMemoryKind(): MemoryKind {
   return 'insights';
 }
 
-const app = new App({ name: 'Dreams', version: '0.2.4' }, {}, { autoResize: false });
+declare const __APP_VERSION__: string;
+
+const app = new App({ name: 'Dreams', version: __APP_VERSION__ }, {}, { autoResize: false });
 const isHosted = window.parent !== null && window.parent !== window;
 let connected = false;
 let suppressAuthSync = false;
@@ -531,7 +540,6 @@ function requireEl<T extends HTMLElement>(id: string): T {
 const headerEl = requireEl<HTMLElement>('dr-app-header');
 const appMainEl = requireEl<HTMLDivElement>('dr-app-main');
 const modelDatalistEl = requireEl<HTMLDataListElement>('dr-model-list');
-const toastMountEl = requireEl<HTMLDivElement>('dr-toast-mount');
 
 // ---------------------------------------------------------------------------
 // Defensive tool result & kit auth helpers
@@ -618,20 +626,24 @@ function toAuthStatusSnapshot(
   };
 }
 
-function renderToast(): void {
-  toastMountEl.innerHTML = state.toast
-    ? `<div class="dr-toast" role="status">${esc(state.toast)}</div>`
-    : '';
+function inferToastTone(msg: string): ToastTone {
+  if (/\b(fail|failed|error|unavailable|could not)\b/i.test(msg)) {
+    return 'danger';
+  }
+  if (/\b(saved|completed|combined|revived|copied|enabled|repaired|recorded|revised)\b/i.test(msg)) {
+    return 'success';
+  }
+  return 'info';
 }
 
-function showToast(msg: string): void {
-  state.toast = msg;
-  renderToast();
-  if (state.toastTimer) window.clearTimeout(state.toastTimer);
-  state.toastTimer = window.setTimeout(() => {
-    state.toast = '';
-    renderToast();
-  }, 3200);
+function showToast(msg: string, tone?: ToastTone, title?: string): void {
+  const trimmed = msg.trim();
+  if (!trimmed) return;
+  showKitToast({
+    tone: tone ?? inferToastTone(trimmed),
+    title,
+    message: trimmed,
+  });
 }
 
 function updateModelDatalist(): void {
@@ -751,9 +763,12 @@ async function requireAppAIAuth(reason: string): Promise<boolean> {
   return Boolean(status?.configured);
 }
 
+const DEFAULT_CONSOLIDATION_MODEL = 'gemini-4-neon';
+
 const settingsDialog = createSettingsDialog({
   title: 'Settings',
   mountParent: document.body,
+  modalStack: getDefaultModalStack(),
   onConfigureAuth: () => {
     void openConfigureAppAI();
   },
@@ -773,9 +788,96 @@ const settingsDialog = createSettingsDialog({
   },
 });
 
+const modelSelector = createModelSelector({
+  title: 'App AI Model',
+  defaultModel: DEFAULT_CONSOLIDATION_MODEL,
+  description:
+    'Select a preset or enter any custom model ID for consolidation. Test checks the exact ID with zero fallback.',
+  presets: [
+    {
+      id: 'gemini-4-neon',
+      label: 'gemini-4-neon',
+      description: 'Default Dreams consolidation model',
+    },
+    {
+      id: 'gemini-4-hydrogen',
+      label: 'gemini-4-hydrogen',
+      description: 'Fast model for naps and light passes',
+    },
+    {
+      id: 'gemini-2.5-flash',
+      label: 'gemini-2.5-flash',
+      description: 'Fast general-purpose Gemini Flash model',
+    },
+    {
+      id: 'gemini-2.5-pro',
+      label: 'gemini-2.5-pro',
+      description: 'Higher-reasoning Gemini Pro model',
+    },
+  ],
+  scope: 'global',
+  onSave: async (modelId: string) => {
+    const updated = await callTool<AppConfigInfo>('app_save_settings', {
+      default_model: modelId,
+    });
+    if (updated) {
+      state.appConfig = {
+        ...updated,
+        config: {
+          ...(updated.config ?? {}),
+          default_model: updated.config?.default_model || modelId,
+        },
+      };
+    } else if (state.appConfig) {
+      state.appConfig = {
+        ...state.appConfig,
+        config: {
+          ...(state.appConfig.config ?? {}),
+          default_model: modelId,
+        },
+      };
+    }
+    state.settingsForm.default_model = modelId;
+    modelSelector.setSnapshot({
+      defaultModel: DEFAULT_CONSOLIDATION_MODEL,
+      globalModel: modelId,
+    });
+    showKitToast({
+      id: 'model-saved',
+      tone: 'success',
+      title: 'App AI model saved',
+      message: `Saved ${modelId} for General settings.`,
+    });
+  },
+  onTest: async (modelId: string): Promise<ModelTestResult> => {
+    const res = await callAppTool('app_test_model', { model: modelId });
+    if (res.isError) {
+      return {
+        ok: false,
+        message: extractToolText(res) || `Model test failed for ${modelId}.`,
+      };
+    }
+    const out = extractPayload<{
+      ok?: boolean;
+      model?: string;
+      latency_ms?: number;
+      message?: string;
+    }>(res);
+    return {
+      ok: Boolean(out?.ok),
+      latencyMs: typeof out?.latency_ms === 'number' ? out.latency_ms : undefined,
+      message: out?.message || extractToolText(res) || `Verified ${modelId}.`,
+    };
+  },
+});
+settingsDialog.body.appendChild(modelSelector.element);
+
 const settingsPrefsEl = document.createElement('div');
 settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
+
+const schedHealthBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
+const legacySchedBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
 
 function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
   if (!payload || typeof payload !== 'object') {
@@ -837,7 +939,7 @@ async function setThemePreference(pref: ThemePreference): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function isSettingsFormFocused(): boolean {
-  return Boolean(document.activeElement && settingsPrefsEl.contains(document.activeElement));
+  return Boolean(document.activeElement && settingsDialog.body.contains(document.activeElement));
 }
 
 function settingsConfigChanged(prev: AppConfigInfo | null, next: AppConfigInfo): boolean {
@@ -881,15 +983,21 @@ function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): 
     }
   }
   const c = cfg.config;
-  if (c && !preserveForm) {
-    state.settingsForm = {
-      default_model: c.default_model || '',
-      nap_model: c.nap_model || '',
-      default_thinking_level: c.default_thinking_level || '',
-      nap_thinking_level: c.nap_thinking_level || '',
-      deep_research_agent: c.deep_research_agent || '',
-      projects_dir: c.projects_dir || '',
-    };
+  if (!preserveForm) {
+    if (c) {
+      state.settingsForm = {
+        default_model: c.default_model || '',
+        nap_model: c.nap_model || '',
+        default_thinking_level: c.default_thinking_level || '',
+        nap_thinking_level: c.nap_thinking_level || '',
+        deep_research_agent: c.deep_research_agent || '',
+        projects_dir: c.projects_dir || '',
+      };
+    }
+    modelSelector.setSnapshot({
+      defaultModel: DEFAULT_CONSOLIDATION_MODEL,
+      globalModel: c?.default_model || '',
+    });
   }
 }
 
@@ -1117,14 +1225,20 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
   }
 }
 
+async function repairNightlySchedule(): Promise<void> {
+  await setNightlySchedule(true);
+}
+
 async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
   state.settingsSaving = true;
   renderSettingsPrefs();
   try {
     const skillPrompt =
       overrideSkillPrompt !== undefined ? overrideSkillPrompt : state.skillPromptCustom;
+    const activeDefaultModel =
+      modelSelector.getModelId() || state.settingsForm.default_model.trim();
     const updated = await callTool<AppConfigInfo>('app_save_settings', {
-      default_model: state.settingsForm.default_model.trim(),
+      default_model: activeDefaultModel,
       nap_model: state.settingsForm.nap_model.trim(),
       default_thinking_level: state.settingsForm.default_thinking_level,
       nap_thinking_level: state.settingsForm.nap_thinking_level,
@@ -1989,13 +2103,11 @@ function initHeader(): void {
       ).join('')}
     </div>
     <div class="dr-header-actions">
-      <button type="button" class="dr-icon-btn" data-action="refresh" aria-label="Refresh">
+      <button type="button" class="dr-icon-btn" data-action="refresh" aria-label="Refresh" data-kit-tooltip="Refresh">
         ${ICON_REFRESH}
-        <span class="dr-tooltip">Refresh</span>
       </button>
-      <button type="button" class="dr-icon-btn" data-action="settings" aria-label="Settings">
+      <button type="button" class="dr-icon-btn" data-action="settings" aria-label="Settings" data-kit-tooltip="Settings" data-kit-tooltip-kbd="⌘,">
         ${ICON_SETTINGS}
-        <span class="dr-tooltip">Settings <kbd>⌘,</kbd></span>
       </button>
     </div>
   `;
@@ -2089,6 +2201,7 @@ function renderMain(): void {
   `;
 
   bindEvents(appMainEl);
+  syncScheduleBanners(appMainEl);
 
   if (sameView && prevScrollTop > 0) {
     const nextCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
@@ -2213,6 +2326,69 @@ function resolveLastRunSummary(cfg: AppConfigInfo | null): {
   return latestAt ? { at: latestAt, status: latestStatus } : {};
 }
 
+function syncScheduleBanners(root: HTMLElement): void {
+  const slot = root.querySelector<HTMLElement>('#dr-sched-banners-slot');
+  if (!slot) {
+    schedHealthBanner.hide();
+    legacySchedBanner.hide();
+    return;
+  }
+  slot.appendChild(schedHealthBanner.element);
+  slot.appendChild(legacySchedBanner.element);
+
+  const cfg = state.appConfig;
+  const scheduled = isScheduleEnabled(cfg);
+  const unhealthy =
+    scheduled && (cfg?.schedule_healthy === false || cfg?.schedule_needs_repair === true);
+
+  if (unhealthy) {
+    const detail =
+      cfg?.schedule_health_detail ||
+      (typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
+        ? `Nightly scheduler exited with code ${cfg.schedule_exit_code}.`
+        : 'Nightly scheduler health check failed.');
+    const exitTag =
+      typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
+        ? ` (Exit ${cfg.schedule_exit_code})`
+        : '';
+    schedHealthBanner.show({
+      tone: 'danger',
+      dismissible: false,
+      message: `Nightly scheduler needs repair${exitTag}: ${detail}`,
+      actions: [
+        {
+          label: state.scheduleBusy ? 'Repairing...' : 'Repair schedule',
+          variant: 'primary',
+          onClick: () => {
+            if (!state.scheduleBusy) {
+              void repairNightlySchedule();
+            }
+          },
+        },
+      ],
+    });
+  } else {
+    schedHealthBanner.hide();
+  }
+
+  const legacyWarning = cfg?.legacy_schedule_warning?.trim() || '';
+  if (legacyWarning && legacyWarning !== state.dismissedLegacyWarning) {
+    legacySchedBanner.show({
+      tone: 'warning',
+      dismissible: true,
+      message: legacyWarning,
+      onDismiss: () => {
+        state.dismissedLegacyWarning = legacyWarning;
+        slot.hidden = !schedHealthBanner.isVisible() && !legacySchedBanner.isVisible();
+      },
+    });
+  } else {
+    legacySchedBanner.hide();
+  }
+
+  slot.hidden = !schedHealthBanner.isVisible() && !legacySchedBanner.isVisible();
+}
+
 function renderNightlyScheduleBar(isRunning: boolean): string {
   const cfg = state.appConfig;
   const scheduled = isScheduleEnabled(cfg);
@@ -2242,35 +2418,6 @@ function renderNightlyScheduleBar(isRunning: boolean): string {
       : `Last run ${lastRunFresh.relative} · ${lastRunFresh.exact}`
     : 'No runs yet';
 
-  const healthDetail =
-    cfg?.schedule_health_detail ||
-    (typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
-      ? `Nightly scheduler exited with code ${cfg.schedule_exit_code}.`
-      : 'Nightly scheduler health check failed.');
-
-  const alertHtml = unhealthy
-    ? `
-      <div class="dr-sched-alert" role="alert">
-        <div class="dr-sched-alert-copy">
-          <div class="dr-sched-alert-head">
-            <span>Nightly scheduler needs repair</span>
-            ${
-              typeof cfg?.schedule_exit_code === 'number' && cfg.schedule_exit_code !== 0
-                ? `<span class="dr-pill dr-pill-err">Exit ${cfg.schedule_exit_code}</span>`
-                : ''
-            }
-          </div>
-          <div>${esc(healthDetail)}</div>
-        </div>
-        <button type="button" class="dr-btn dr-btn-primary" data-action="repair-schedule" ${state.scheduleBusy ? 'disabled' : ''}>Repair schedule</button>
-      </div>
-    `
-    : '';
-
-  const legacyWarnHtml = cfg?.legacy_schedule_warning
-    ? `<div class="dr-sched-warning" role="status">${esc(cfg.legacy_schedule_warning)}</div>`
-    : '';
-
   return `
     <div class="dr-sched-wrap">
       <div class="dr-sched-bar">
@@ -2299,8 +2446,7 @@ function renderNightlyScheduleBar(isRunning: boolean): string {
           <button type="button" class="dr-btn dr-btn-primary" data-action="run-all" ${isRunning ? 'disabled' : ''}>Run routine</button>
         </div>
       </div>
-      ${alertHtml}
-      ${legacyWarnHtml}
+      <div id="dr-sched-banners-slot" class="dr-sched-banners-slot"></div>
     </div>
   `;
 }
@@ -2867,10 +3013,7 @@ function renderStatTile(
     <div class="dr-stat-tile">
       <div class="dr-stat-head">
         <span class="dr-stat-label">${esc(label)}</span>
-        <span class="dr-help-wrap">
-          <button type="button" class="dr-help-badge" aria-label="About ${esc(label)}">?</button>
-          <span class="dr-help-pop" role="tooltip">${esc(helpText)}</span>
-        </span>
+        <button type="button" class="dr-help-badge" aria-label="About ${esc(label)}" data-kit-tooltip="${esc(helpText)}">?</button>
       </div>
       <div class="dr-stat-val" ${valueTitle ? `title="${esc(valueTitle)}"` : ''} ${compactValue ? 'style="font-size:12.5px;font-weight:650;"' : ''}>${esc(value)}</div>
     </div>
@@ -3316,19 +3459,13 @@ function renderSettingsPrefs(): void {
         <h3 class="kit-settings-card-title">Models &amp; Paths</h3>
       </div>
 
-      <div class="dr-field-row">
-        <div class="kit-field">
-          <label class="kit-label" for="dr-cfg-default-model">Default Model</label>
-          <input id="dr-cfg-default-model" class="kit-input" type="text" list="dr-model-list" placeholder="gemini-4-neon" value="${esc(f.default_model)}" />
-        </div>
-        <div class="kit-field">
-          <label class="kit-label" for="dr-cfg-default-thinking">Default Thinking Level</label>
-          <select id="dr-cfg-default-thinking" class="kit-input">
-            ${THINKING_LEVELS.map(
-              (tl) => `<option value="${tl.value}" ${f.default_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
-            ).join('')}
-          </select>
-        </div>
+      <div class="kit-field">
+        <label class="kit-label" for="dr-cfg-default-thinking">Default Thinking Level</label>
+        <select id="dr-cfg-default-thinking" class="kit-input">
+          ${THINKING_LEVELS.map(
+            (tl) => `<option value="${tl.value}" ${f.default_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
+          ).join('')}
+        </select>
       </div>
 
       <div class="dr-field-row">
@@ -3383,12 +3520,6 @@ function renderSettingsPrefs(): void {
       });
     });
 
-  settingsPrefsEl
-    .querySelector<HTMLInputElement>('#dr-cfg-default-model')
-    ?.addEventListener('input', (ev) => {
-      state.settingsDirty = true;
-      state.settingsForm.default_model = (ev.currentTarget as HTMLInputElement).value;
-    });
   settingsPrefsEl
     .querySelector<HTMLSelectElement>('#dr-cfg-default-thinking')
     ?.addEventListener('change', (ev) => {
@@ -3494,9 +3625,6 @@ function bindEvents(root: HTMLElement): void {
     }
   });
   root.querySelector('[data-action="apply-schedule-time"]')?.addEventListener('click', () => {
-    void setNightlySchedule(true);
-  });
-  root.querySelector('[data-action="repair-schedule"]')?.addEventListener('click', () => {
     void setNightlySchedule(true);
   });
   root.querySelector('[data-action="cancel-run"]')?.addEventListener('click', () => {
@@ -3917,6 +4045,8 @@ window.addEventListener('beforeunload', () => {
 });
 
 async function boot(): Promise<void> {
+  // Initialize managed top-layer Shadow-DOM tooltips once at startup.
+  initKitTooltips();
   // Desktop-first zero-wall launch: render the 5-tab workspace immediately on frame 1.
   syncShell();
   try {

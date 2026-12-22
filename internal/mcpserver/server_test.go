@@ -26,15 +26,61 @@ import (
 	"time"
 
 	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"github.com/danicat/mcp-app-kit/jobs"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/genai"
 
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/mcpserver"
 	"github.com/danicat/dreams/internal/okf"
+	"github.com/danicat/dreams/internal/setup"
 	"github.com/danicat/dreams/internal/store"
 )
+
+type noopCmdRunner struct{}
+
+func (noopCmdRunner) Run(_ context.Context, _ string, _ string, _ ...string) (string, string, error) {
+	return "", "", nil
+}
+
+// isolateTestEnv strips ambient user HOME, OS config roots, plugin env, and
+// Google/Gemini credentials so tests behave identically on a populated dev
+// machine and on a blank Linux/Windows CI runner.
+func isolateTestEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	for _, k := range []string{
+		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"DREAMS_PLUGIN_ROOT",
+		"DREAMS_APP_HTML",
+		"DREAM_OKF_DIR",
+		"DREAM_BRAIN_DIR",
+		"DREAM_PROJECTS_DIR",
+		"DREAM_MODEL",
+		"DREAM_NAP_MODEL",
+		"DREAM_DEEP_RESEARCH_AGENT",
+		"DREAM_DISABLE_TELEMETRY",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+var _ setup.CmdRunner = noopCmdRunner{}
 
 type fakeSkillLLM struct{}
 
@@ -93,13 +139,15 @@ func newUITestClient(name string) *mcp.Client {
 
 func connectTestServer(t *testing.T, okfDir, brainDir string) (*mcpserver.Server, *mcp.ClientSession, func()) {
 	t.Helper()
+	isolateTestEnv(t)
 	ctx := context.Background()
 	srv, err := mcpserver.New(mcpserver.Config{
-		OKFDir:   okfDir,
-		BrainDir: brainDir,
-		DataDir:  t.TempDir(),
-		LLM:      fakeSkillLLM{},
-		AppHTML:  "<!doctype html><html><body>Dreams Test UI</body></html>",
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		DataDir:   t.TempDir(),
+		LLM:       fakeSkillLLM{},
+		AppHTML:   "<!doctype html><html><body>Dreams Test UI</body></html>",
+		CmdRunner: noopCmdRunner{},
 		InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 			return "installed test schedule", nil
 		},
@@ -184,11 +232,8 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	if len(modelVisible) != 1 {
 		t.Errorf("model-visible tools = %v, want exactly [open_dreams]", modelVisible)
 	}
-	if appOnlyCount != 26 {
-		t.Errorf("app-only tool count = %d, want 26", appOnlyCount)
-	}
-	if len(toolsRes.Tools) != 27 {
-		t.Errorf("total tool count = %d, want 27", len(toolsRes.Tools))
+	if appOnlyCount == 0 || appOnlyCount != len(toolsRes.Tools)-1 {
+		t.Errorf("app-only tool count = %d out of %d total tools, want every non-open_dreams tool app-only", appOnlyCount, len(toolsRes.Tools))
 	}
 
 	// Read embedded UI resource.
@@ -218,7 +263,7 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	}
 
 	// Verify default embedded ui.AppHTML is served when Config.AppHTML is empty.
-	srvDefault, err := mcpserver.New(mcpserver.Config{OKFDir: okfDir, BrainDir: brainDir, DataDir: t.TempDir()})
+	srvDefault, err := mcpserver.New(mcpserver.Config{OKFDir: okfDir, BrainDir: brainDir, DataDir: t.TempDir(), CmdRunner: noopCmdRunner{}})
 	if err != nil {
 		t.Fatalf("mcpserver.New default UI: %v", err)
 	}
@@ -695,15 +740,17 @@ func TestAppToolsEndToEnd(t *testing.T) {
 }
 
 func TestServer_AuthSetupTools(t *testing.T) {
+	isolateTestEnv(t)
 	pluginData := t.TempDir()
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	probeFail := false
 	srv, err := mcpserver.New(mcpserver.Config{
-		OKFDir:   okfDir,
-		BrainDir: brainDir,
-		DataDir:  pluginData,
-		LLM:      fakeSkillLLM{},
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		DataDir:   pluginData,
+		LLM:       fakeSkillLLM{},
+		CmdRunner: noopCmdRunner{},
 		AuthProvider: auth.StaticProvider{
 			Classifier: auth.ClassifyGemini,
 			Prober: func(_ context.Context, _ auth.Snapshot) error {
@@ -869,17 +916,19 @@ func TestServer_AuthSetupTools(t *testing.T) {
 }
 
 func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
+	isolateTestEnv(t)
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	if err := store.EnsureBundle(okfDir); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)
 	}
 	srv, err := mcpserver.New(mcpserver.Config{
-		OKFDir:   okfDir,
-		BrainDir: brainDir,
-		DataDir:  t.TempDir(),
-		LLM:      fakeSkillLLM{},
-		AppHTML:  "<html><body>Test</body></html>",
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		DataDir:   t.TempDir(),
+		LLM:       fakeSkillLLM{},
+		AppHTML:   "<html><body>Test</body></html>",
+		CmdRunner: noopCmdRunner{},
 		InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 			return "ok", nil
 		},
@@ -941,6 +990,7 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		{"app_list_skill_drafts", map[string]any{}},
 		{"app_discard_skill_draft", map[string]any{"slug": "foo"}},
 		{"app_list_models", map[string]any{}},
+		{"app_test_model", map[string]any{"model": "gemini-4-neon"}},
 		{"app_dig_deeper", map[string]any{"rel_path": "insights/foo.md"}},
 		{"app_combine_cards", map[string]any{"rel_paths": []string{"insights/a.md", "insights/b.md"}}},
 		{"app_mark_skill_promoted", map[string]any{"slug": "foo"}},
@@ -1010,6 +1060,7 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 }
 
 func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
+	isolateTestEnv(t)
 	base := t.TempDir()
 	okfDir := filepath.Join(base, "dreams")
 	brainDir := filepath.Join(base, "brain")
@@ -1059,11 +1110,12 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 	ctx := context.Background()
 	startClient := func() (*mcpserver.Server, *mcp.ClientSession, func()) {
 		srv, err := mcpserver.New(mcpserver.Config{
-			OKFDir:   okfDir,
-			BrainDir: brainDir,
-			DataDir:  dataDir,
-			LLM:      fakeSkillLLM{},
-			AppHTML:  "<html><body>Test</body></html>",
+			OKFDir:    okfDir,
+			BrainDir:  brainDir,
+			DataDir:   dataDir,
+			LLM:       fakeSkillLLM{},
+			AppHTML:   "<html><body>Test</body></html>",
+			CmdRunner: noopCmdRunner{},
 			InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
 				return "ok", nil
 			},
@@ -1227,4 +1279,267 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 	if cfgOut2.ThemePreference != "dark" || cfgOut2.Config.DefaultModel != "gemini-4-neon" {
 		t.Errorf("cold-boot AppConfigOutput lost settings: %+v", cfgOut2)
 	}
+}
+
+func TestServer_TestModelTool(t *testing.T) {
+	isolateTestEnv(t)
+
+	newServerClient := func(t *testing.T, dataDir string, provider *gemini.Provider) (*mcp.ClientSession, func()) {
+		t.Helper()
+		okfDir := filepath.Join(t.TempDir(), "dreams")
+		brainDir := filepath.Join(t.TempDir(), "brain")
+		if err := store.EnsureBundle(okfDir); err != nil {
+			t.Fatalf("EnsureBundle: %v", err)
+		}
+		srv, err := mcpserver.New(mcpserver.Config{
+			OKFDir:       okfDir,
+			BrainDir:     brainDir,
+			DataDir:      dataDir,
+			AuthProvider: provider,
+			LLM:          fakeSkillLLM{},
+			AppHTML:      "<html><body>Test</body></html>",
+			CmdRunner:    noopCmdRunner{},
+		})
+		if err != nil {
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+		ctx := context.Background()
+		st, ct := mcp.NewInMemoryTransports()
+		srvSess, err := srv.MCPServer().Connect(ctx, st, nil)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("server connect: %v", err)
+		}
+		client := newUITestClient("test-model-client")
+		cs, err := client.Connect(ctx, ct, nil)
+		if err != nil {
+			_ = srvSess.Close()
+			srv.Close()
+			t.Fatalf("client connect: %v", err)
+		}
+		return cs, func() {
+			_ = cs.Close()
+			_ = srvSess.Close()
+			srv.Close()
+		}
+	}
+
+	resultText := func(res *mcp.CallToolResult) string {
+		if res == nil {
+			return ""
+		}
+		raw, _ := json.Marshal(res.Content)
+		return string(raw)
+	}
+
+	t.Run("valid_configured_model_succeeds_exact_match", func(t *testing.T) {
+		dataDir := t.TempDir()
+		envPath := filepath.Join(dataDir, ".env")
+		if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-api-key-value\n"), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		var gotModels []string
+		provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, modelID string) error {
+			gotModels = append(gotModels, modelID)
+			return nil
+		}))
+		cs, cleanup := newServerClient(t, dataDir, provider)
+		defer cleanup()
+
+		const wantModel = "gemini-4-neon"
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "app_test_model",
+			Arguments: map[string]any{"model": "  " + wantModel + "  "},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("app_test_model failed: err=%v res=%+v text=%s", err, res, resultText(res))
+		}
+		if len(gotModels) != 1 || gotModels[0] != wantModel {
+			t.Fatalf("testModelFn called with %v, want exact single call [%q]", gotModels, wantModel)
+		}
+		var out mcpserver.TestModelOutput
+		raw, _ := json.Marshal(res.StructuredContent)
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal TestModelOutput: %v (raw=%s)", err, string(raw))
+		}
+		if !out.OK {
+			t.Errorf("out.OK = false, want true (out=%+v)", out)
+		}
+		if out.Model != wantModel {
+			t.Errorf("out.Model = %q, want %q", out.Model, wantModel)
+		}
+		if out.Backend != string(auth.BackendAPIKey) {
+			t.Errorf("out.Backend = %q, want %q", out.Backend, auth.BackendAPIKey)
+		}
+		if strings.TrimSpace(out.Message) == "" {
+			t.Errorf("out.Message is empty, want non-empty confirmation")
+		}
+	})
+
+	t.Run("model_not_found_returns_actionable_error_without_fallback", func(t *testing.T) {
+		dataDir := t.TempDir()
+		envPath := filepath.Join(dataDir, ".env")
+		if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-api-key-value\n"), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		const missingModel = "gemini-99-nonexistent"
+		var calls int
+		provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, modelID string) error {
+			calls++
+			if modelID != missingModel {
+				t.Errorf("unexpected fallback model probed: %q", modelID)
+			}
+			return genai.APIError{Code: 404, Status: "NOT_FOUND", Message: "model not found"}
+		}))
+		cs, cleanup := newServerClient(t, dataDir, provider)
+		defer cleanup()
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "app_test_model",
+			Arguments: map[string]any{"model": missingModel},
+		})
+		if err != nil {
+			t.Fatalf("expected tool ErrorResult, got protocol error: %v", err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("expected IsError==true for 404 model, got res=%+v", res)
+		}
+		if calls != 1 {
+			t.Errorf("testModelFn calls = %d, want 1 (zero fallback)", calls)
+		}
+		text := resultText(res)
+		if !strings.Contains(text, missingModel) {
+			t.Errorf("error text %s must name exact model ID %q", text, missingModel)
+		}
+		if strings.Contains(text, "test-api-key-value") {
+			t.Errorf("error text leaked secret: %s", text)
+		}
+	})
+
+	t.Run("invalid_model_ids_fail_fast_before_probing", func(t *testing.T) {
+		dataDir := t.TempDir()
+		envPath := filepath.Join(dataDir, ".env")
+		if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=test-api-key-value\n"), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		probed := false
+		provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, _ string) error {
+			probed = true
+			return nil
+		}))
+		cs, cleanup := newServerClient(t, dataDir, provider)
+		defer cleanup()
+
+		for _, bad := range []string{"", "   ", "bad model", "../etc"} {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "app_test_model",
+				Arguments: map[string]any{"model": bad},
+			})
+			if err != nil {
+				t.Errorf("model=%q: expected tool ErrorResult, got protocol error: %v", bad, err)
+				continue
+			}
+			if res == nil || !res.IsError {
+				t.Errorf("model=%q: expected IsError==true, got res=%+v", bad, res)
+			}
+		}
+		if probed {
+			t.Fatal("testModelFn must not be called for invalid model IDs")
+		}
+	})
+
+	t.Run("unconfigured_auth_fails_fast", func(t *testing.T) {
+		dataDir := t.TempDir()
+		probed := false
+		provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, _ string) error {
+			probed = true
+			return nil
+		}))
+		cs, cleanup := newServerClient(t, dataDir, provider)
+		defer cleanup()
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "app_test_model",
+			Arguments: map[string]any{"model": "gemini-4-neon"},
+		})
+		if err != nil {
+			t.Fatalf("expected tool ErrorResult, got protocol error: %v", err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("expected IsError==true when auth is unconfigured, got res=%+v", res)
+		}
+		if probed {
+			t.Fatal("testModelFn must not be called when App AI is unconfigured")
+		}
+		text := resultText(res)
+		if !strings.Contains(text, "Configure App AI") {
+			t.Errorf("expected error prompting Configure App AI, got: %s", text)
+		}
+	})
+
+	t.Run("save_settings_validates_model_ids_and_allows_empty_reset", func(t *testing.T) {
+		dataDir := t.TempDir()
+		provider := gemini.NewProvider()
+		cs, cleanup := newServerClient(t, dataDir, provider)
+		defer cleanup()
+
+		badRes, badErr := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "app_save_settings",
+			Arguments: map[string]any{"default_model": "bad model id"},
+		})
+		if badErr == nil && (badRes == nil || !badRes.IsError) {
+			t.Fatalf("expected app_save_settings to reject malformed default_model, got res=%+v", badRes)
+		}
+
+		badNapRes, badNapErr := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "app_save_settings",
+			Arguments: map[string]any{"nap_model": "../escape"},
+		})
+		if badNapErr == nil && (badNapRes == nil || !badNapRes.IsError) {
+			t.Fatalf("expected app_save_settings to reject malformed nap_model, got res=%+v", badNapRes)
+		}
+
+		// Valid model with surrounding whitespace is normalized and stored.
+		okRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "app_save_settings",
+			Arguments: map[string]any{
+				"default_model": "  gemini-4-neon  ",
+				"nap_model":     "  gemini-4-hydrogen  ",
+			},
+		})
+		if err != nil || okRes.IsError {
+			t.Fatalf("app_save_settings valid models failed: err=%v res=%+v", err, okRes)
+		}
+		var out mcpserver.AppConfigOutput
+		raw, _ := json.Marshal(okRes.StructuredContent)
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal AppConfigOutput: %v", err)
+		}
+		if out.Config.DefaultModel != "gemini-4-neon" || out.Config.NapModel != "gemini-4-hydrogen" {
+			t.Fatalf("unexpected saved models: default=%q nap=%q", out.Config.DefaultModel, out.Config.NapModel)
+		}
+
+		// Empty string resets back to default cleanly.
+		resetRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "app_save_settings",
+			Arguments: map[string]any{
+				"default_model": "",
+				"nap_model":     "   ",
+			},
+		})
+		if err != nil || resetRes.IsError {
+			t.Fatalf("app_save_settings empty reset failed: err=%v res=%+v", err, resetRes)
+		}
+		var resetOut mcpserver.AppConfigOutput
+		resetRaw, _ := json.Marshal(resetRes.StructuredContent)
+		if err := json.Unmarshal(resetRaw, &resetOut); err != nil {
+			t.Fatalf("unmarshal reset AppConfigOutput: %v", err)
+		}
+		if resetOut.Config.DefaultModel != "" || resetOut.Config.NapModel != "" {
+			t.Fatalf("expected empty models after reset, got default=%q nap=%q", resetOut.Config.DefaultModel, resetOut.Config.NapModel)
+		}
+	})
 }

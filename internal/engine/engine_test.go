@@ -115,7 +115,36 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
+func isolateEngineEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, k := range []string{
+		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"DREAMS_PLUGIN_ROOT",
+		"DREAM_OKF_DIR",
+		"DREAM_BRAIN_DIR",
+		"DREAM_PROJECTS_DIR",
+		"DREAM_MODEL",
+		"DREAM_NAP_MODEL",
+		"DREAM_DEEP_RESEARCH_AGENT",
+		"DREAM_DISABLE_TELEMETRY",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func TestDiamond1EndToEndWithPromotionNote(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	brainDir := filepath.Join(tmp, "brain")
@@ -312,6 +341,7 @@ func TestDiamond1EndToEndWithPromotionNote(t *testing.T) {
 }
 
 func TestDiamond2CollapsedTier1AndCappedTier2(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	if err := store.EnsureBundle(okfDir); err != nil {
@@ -422,6 +452,7 @@ func TestDiamond2CollapsedTier1AndCappedTier2(t *testing.T) {
 }
 
 func TestDiamond2ZeroEmissionAndNapSkip(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	brainDir := filepath.Join(tmp, "brain")
@@ -473,6 +504,7 @@ func TestDiamond2ZeroEmissionAndNapSkip(t *testing.T) {
 }
 
 func TestPipelineWeekdayGating(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	if err := store.EnsureBundle(okfDir); err != nil {
@@ -532,6 +564,7 @@ func TestPipelineWeekdayGating(t *testing.T) {
 }
 
 func TestRunStepClearsStaleLastRunImmediately(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	brainDir := filepath.Join(tmp, "brain")
@@ -589,6 +622,7 @@ func TestRunStepClearsStaleLastRunImmediately(t *testing.T) {
 }
 
 func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
+	isolateEngineEnv(t)
 	tmp := t.TempDir()
 	okfDir := filepath.Join(tmp, "okf")
 	brainDir := filepath.Join(tmp, "brain")
@@ -679,6 +713,7 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 }
 
 func TestConsolidateRunsWhenResearchSkipped(t *testing.T) {
+	isolateEngineEnv(t)
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	if err := store.EnsureBundle(okfDir); err != nil {
@@ -720,6 +755,7 @@ func TestConsolidateRunsWhenResearchSkipped(t *testing.T) {
 }
 
 func TestCombineInsightsMergesAndArchivesOriginals(t *testing.T) {
+	isolateEngineEnv(t)
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	if err := store.EnsureBundle(okfDir); err != nil {

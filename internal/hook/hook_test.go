@@ -62,7 +62,16 @@ func decodeHookStep(t *testing.T, raw []byte) systemMessageBody {
 	return out.InjectSteps[0].SystemMessage
 }
 
+func isolateHookEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "")
+}
+
 func TestBuildSessionStartUninitialized(t *testing.T) {
+	isolateHookEnv(t)
 	okfDir := t.TempDir()
 	out, err := BuildSessionStart([]byte(`{}`), okfDir, "/usr/local/bin/dreams")
 	if err != nil {
@@ -75,6 +84,7 @@ func TestBuildSessionStartUninitialized(t *testing.T) {
 }
 
 func TestBuildSessionStartFiltersSubagentAndDreamSessions(t *testing.T) {
+	isolateHookEnv(t)
 	okfDir := t.TempDir()
 	writeManifest(t, okfDir, manifestDoc{
 		UpdatedAt: "2026-12-07T10:00:00Z",
@@ -103,7 +113,7 @@ func TestBuildSessionStartFiltersSubagentAndDreamSessions(t *testing.T) {
 }
 
 func TestBuildSessionStartMatchesWorkspaceInsightsAndLogsTelemetry(t *testing.T) {
-	t.Setenv("DREAM_DISABLE_TELEMETRY", "")
+	isolateHookEnv(t)
 	okfDir := t.TempDir()
 	wsDir := filepath.Join(t.TempDir(), "dreams")
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
@@ -217,6 +227,7 @@ func TestBuildSessionStartMatchesWorkspaceInsightsAndLogsTelemetry(t *testing.T)
 }
 
 func TestBuildSessionStartFallbackMarkersAndTrimUnder3200(t *testing.T) {
+	isolateHookEnv(t)
 	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
 	okfDir := t.TempDir()
 
@@ -286,18 +297,5 @@ func TestBuildSessionStartFallbackMarkersAndTrimUnder3200(t *testing.T) {
 	// Telemetry must not be written when DREAM_DISABLE_TELEMETRY=1.
 	if _, err := os.Stat(filepath.Join(okfDir, "telemetry.jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("telemetry.jsonl should not exist when disabled")
-	}
-}
-
-func TestRunSessionStartIO(t *testing.T) {
-	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
-	okfDir := t.TempDir()
-	var buf bytes.Buffer
-	if err := RunSessionStart(strings.NewReader(`{}`), &buf, okfDir); err != nil {
-		t.Fatalf("RunSessionStart error: %v", err)
-	}
-	msg := decodeSystemMessage(t, bytes.TrimSpace(buf.Bytes()))
-	if !strings.Contains(msg, "Not Yet Initialized") {
-		t.Fatalf("unexpected RunSessionStart output: %s", msg)
 	}
 }

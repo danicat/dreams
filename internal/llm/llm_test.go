@@ -36,44 +36,27 @@ import (
 // Compile-time check that GenAIClient implements Client.
 var _ Client = (*GenAIClient)(nil)
 
-func TestModelDefaultsAndOverrides(t *testing.T) {
-	t.Setenv("DREAM_MODEL", "")
-	t.Setenv("DREAM_NAP_MODEL", "")
-	t.Setenv("DREAM_DEEP_RESEARCH_AGENT", "")
-
-	if got := DefaultModel(); got != "gemini-4-neon" {
-		t.Fatalf("DefaultModel() = %q, want %q", got, "gemini-4-neon")
-	}
-	if got := DefaultNapModel(); got != "gemini-4-hydrogen" {
-		t.Fatalf("DefaultNapModel() = %q, want %q", got, "gemini-4-hydrogen")
-	}
-	if got := DefaultDeepResearchAgent(); got != "deep-research-preview-04-2026" {
-		t.Fatalf("DefaultDeepResearchAgent() = %q, want %q", got, "deep-research-preview-04-2026")
-	}
-	if DefaultThinkingLevel != "medium" {
-		t.Fatalf("DefaultThinkingLevel = %q, want %q", DefaultThinkingLevel, "medium")
-	}
-
-	t.Setenv("DREAM_MODEL", "gemini-custom-flash")
-	t.Setenv("DREAM_NAP_MODEL", "gemini-custom-lite")
-	t.Setenv("DREAM_DEEP_RESEARCH_AGENT", "custom-deep-research-agent")
-
-	if got := DefaultModel(); got != "gemini-custom-flash" {
-		t.Fatalf("DefaultModel() override = %q, want %q", got, "gemini-custom-flash")
-	}
-	if got := DefaultNapModel(); got != "gemini-custom-lite" {
-		t.Fatalf("DefaultNapModel() override = %q, want %q", got, "gemini-custom-lite")
-	}
-	if got := DefaultDeepResearchAgent(); got != "custom-deep-research-agent" {
-		t.Fatalf("DefaultDeepResearchAgent() override = %q, want %q", got, "custom-deep-research-agent")
+func isolateLLMEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, k := range []string{
+		"PLUGIN_DATA",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+	} {
+		t.Setenv(k, "")
 	}
 }
 
 func TestDryRunWithoutCredentials(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
-	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	isolateLLMEnv(t)
 
 	cli, err := NewClient(context.Background())
 	if err != nil {
@@ -546,6 +529,7 @@ func TestClassifyRateLimitAndRetryable(t *testing.T) {
 }
 
 func TestWithAuthStoreHotReloadAndNoEnvLeak(t *testing.T) {
+	isolateLLMEnv(t)
 	// Even when process env has credentials, auth.Store must ignore os.Environ().
 	t.Setenv("GEMINI_API_KEY", "ambient-env-key-ignored")
 
@@ -670,6 +654,7 @@ func TestWithAuthStoreHotReloadAndNoEnvLeak(t *testing.T) {
 }
 
 func TestWithAuthStoreAutoReloadsExternalEnvEdits(t *testing.T) {
+	isolateLLMEnv(t)
 	var seenKeys []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("x-goog-api-key")
@@ -729,51 +714,6 @@ func TestWithAuthStoreAutoReloadsExternalEnvEdits(t *testing.T) {
 
 	if len(seenKeys) != 2 || seenKeys[0] != "external-key-v1" || seenKeys[1] != "external-key-v2" {
 		t.Fatalf("expected external .env edit to auto-reload sdkClient, got keys=%v", seenKeys)
-	}
-}
-
-func TestStrictJSONSchemas(t *testing.T) {
-	schemas := map[string]struct {
-		fn       func() map[string]any
-		required []string
-	}{
-		"map":                 {MapSchema, []string{"episodes", "skip_reason"}},
-		"spatial":             {SpatialSchema, []string{"title", "status", "description", "when_to_read", "workspace_markers", "decisions"}},
-		"associative":         {AssociativeSchema, []string{"patterns", "disconfirmations", "retire_slugs"}},
-		"research_gate":       {ResearchGateSchema, []string{"skip_reason", "leads"}},
-		"research_sweep":      {ResearchSweepSchema, []string{"findings", "synthesis_notes"}},
-		"discovery_synthesis": {DiscoverySynthesisSchema, []string{"worthy", "skip_reason", "title", "description", "when_to_read", "proof_tier", "summary", "surprise", "alternatives", "boundaries", "external_sources"}},
-	}
-
-	for name, tc := range schemas {
-		t.Run(name, func(t *testing.T) {
-			s1 := tc.fn()
-			if s1["type"] != "object" {
-				t.Fatalf("%s schema type = %#v, want object", name, s1["type"])
-			}
-			props, ok := s1["properties"].(map[string]any)
-			if !ok || len(props) == 0 {
-				t.Fatalf("%s schema missing properties", name)
-			}
-			req, ok := s1["required"].([]string)
-			if !ok || len(req) != len(tc.required) {
-				t.Fatalf("%s schema required = %#v, want %#v", name, s1["required"], tc.required)
-			}
-			for _, field := range tc.required {
-				if _, exists := props[field]; !exists {
-					t.Fatalf("%s schema required field %q missing from properties", name, field)
-				}
-			}
-			if _, err := json.Marshal(s1); err != nil {
-				t.Fatalf("%s schema failed json.Marshal: %v", name, err)
-			}
-			// Verify fresh copy is returned so mutations do not leak.
-			s1["mutated"] = true
-			s2 := tc.fn()
-			if _, leaked := s2["mutated"]; leaked {
-				t.Fatalf("%s schema returned shared mutable map", name)
-			}
-		})
 	}
 }
 

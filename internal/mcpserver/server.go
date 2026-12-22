@@ -36,6 +36,7 @@ import (
 	"github.com/danicat/mcp-app-kit/stdio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/danicat/dreams"
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/llm"
 	"github.com/danicat/dreams/internal/okf"
@@ -53,9 +54,10 @@ const (
 	AppMIMEType = mcpui.AppResourceMIME
 	// ServerName is the MCP server implementation name.
 	ServerName = "dreams"
-	// ServerVersion is the MCP server implementation version.
-	ServerVersion = "0.2.4"
 )
+
+// ServerVersion is the MCP server implementation version, derived from plugin.json.
+var ServerVersion = dreams.Version
 
 // Config configures the Dreams MCP server.
 type Config struct {
@@ -70,6 +72,7 @@ type Config struct {
 	Engine            *engine.Engine
 	LLM               llm.Client
 	AppHTML           string
+	CmdRunner         setup.CmdRunner
 	InstallSchedule   func(hour, minute int, okfDir, binPath, dataDir string) (string, error)
 	UninstallSchedule func(binPath string) (string, error)
 }
@@ -77,9 +80,10 @@ type Config struct {
 // Server wraps an *mcp.Server with Dreams engine operations, isolated auth, and
 // bounded background job tracking.
 type Server struct {
-	cfg           Config
-	authStore     *auth.Store
-	settingsStore *settings.Store
+	cfg            Config
+	authStore      *auth.Store
+	geminiProvider *gemini.Provider
+	settingsStore  *settings.Store
 	jobMgr        *jobs.Manager
 	baseCtx       context.Context
 	baseCancel    context.CancelFunc
@@ -97,7 +101,7 @@ type Server struct {
 }
 
 // New constructs and registers the Dreams MCP server (1 model-visible tool,
-// 1 UI resource, and 26 app-only tools).
+// 1 UI resource, and 27 app-only tools).
 func New(cfg Config) (*Server, error) {
 	if cfg.OKFDir == "" {
 		home, _ := os.UserHomeDir()
@@ -156,6 +160,11 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	s.authStore = authStore
+	if gp, ok := cfg.AuthProvider.(*gemini.Provider); ok && gp != nil {
+		s.geminiProvider = gp
+	} else {
+		s.geminiProvider = gemini.NewProvider()
+	}
 
 	dataDir := strings.TrimSpace(cfg.DataDir)
 	if dataDir == "" {
@@ -520,6 +529,20 @@ type ListModelsOutput struct {
 	Error        string          `json:"error,omitempty"`
 }
 
+// TestModelInput configures the app_test_model live verification tool.
+type TestModelInput struct {
+	Model string `json:"model" jsonschema:"Exact Gemini model ID to test with zero fallback"`
+}
+
+// TestModelOutput summarizes the outcome of a live zero-fallback model accessibility test.
+type TestModelOutput struct {
+	OK        bool   `json:"ok"`
+	Model     string `json:"model"`
+	Backend   string `json:"backend,omitempty"`
+	LatencyMS int64  `json:"latency_ms"`
+	Message   string `json:"message"`
+}
+
 // DigDeeperInput launches a web-grounded deep dive anchored on any memory card.
 type DigDeeperInput struct {
 	RelPath       string `json:"rel_path,omitempty" jsonschema:"Bundle-relative card path to investigate"`
@@ -731,6 +754,12 @@ func (s *Server) registerTools() error {
 		Title:       "List Available Gemini Models",
 		Description: "Query the live Gemini Models API for available models matching a family prefix (cached 10 minutes).",
 	}, s.handleListModels)
+
+	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
+		Name:        "app_test_model",
+		Title:       "Test App AI Model",
+		Description: "Verify that the exact requested Gemini model ID is accessible with current App AI credentials (zero fallback).",
+	}, s.handleTestModel)
 
 	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_dig_deeper",
@@ -1380,6 +1409,7 @@ func (s *Server) buildAppConfigOutput(ctx context.Context) (AppConfigOutput, err
 		BinPath:   s.cfg.BinPath,
 		DataDir:   s.cfg.DataDir,
 		AuthStore: s.authStore,
+		Runner:    s.cfg.CmdRunner,
 	})
 	rc, err := s.loadEffectiveConfig()
 	if err != nil {
@@ -1434,10 +1464,26 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, AppConfigOutput{}, err
 	}
 	if in.DefaultModel != nil {
-		rc.DefaultModel = *in.DefaultModel
+		if strings.TrimSpace(*in.DefaultModel) == "" {
+			rc.DefaultModel = ""
+		} else {
+			cleanModel, err := gemini.ValidateModelID(*in.DefaultModel)
+			if err != nil {
+				return nil, AppConfigOutput{}, fmt.Errorf("invalid default_model: %w", err)
+			}
+			rc.DefaultModel = cleanModel
+		}
 	}
 	if in.NapModel != nil {
-		rc.NapModel = *in.NapModel
+		if strings.TrimSpace(*in.NapModel) == "" {
+			rc.NapModel = ""
+		} else {
+			cleanModel, err := gemini.ValidateModelID(*in.NapModel)
+			if err != nil {
+				return nil, AppConfigOutput{}, fmt.Errorf("invalid nap_model: %w", err)
+			}
+			rc.NapModel = cleanModel
+		}
 	}
 	if in.DefaultThinkingLevel != nil {
 		rc.DefaultThinkingLevel = *in.DefaultThinkingLevel
@@ -1742,6 +1788,43 @@ func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, i
 	}, nil
 }
 
+func (s *Server) handleTestModel(ctx context.Context, _ *mcp.CallToolRequest, in TestModelInput) (*mcp.CallToolResult, TestModelOutput, error) {
+	cleanModel, err := gemini.ValidateModelID(in.Model)
+	if err != nil {
+		return mcpui.ErrorResult("%v", err), TestModelOutput{}, nil
+	}
+	snap, err := s.authStore.Reload()
+	if err != nil {
+		return mcpui.ErrorResult("reload App AI credentials: %v", err), TestModelOutput{}, nil
+	}
+	status := s.geminiProvider.Classify(snap)
+	if !status.Configured {
+		return mcpui.ErrorResult("App AI is not configured. Open Configure App AI before testing a model."), TestModelOutput{}, nil
+	}
+
+	testCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	res, err := s.geminiProvider.TestModel(testCtx, snap, cleanModel)
+	if err != nil {
+		return mcpui.ErrorResult("%s", err.Error()), TestModelOutput{
+			OK:        false,
+			Model:     res.Model,
+			Backend:   string(res.Backend),
+			LatencyMS: res.LatencyMS,
+			Message:   err.Error(),
+		}, nil
+	}
+
+	return mcpui.StructuredResult(res.Detail, TestModelOutput{
+		OK:        res.Verified,
+		Model:     res.Model,
+		Backend:   string(res.Backend),
+		LatencyMS: res.LatencyMS,
+		Message:   res.Detail,
+	})
+}
+
 func (s *Server) handleDigDeeper(_ context.Context, req *mcp.CallToolRequest, in DigDeeperInput) (*mcp.CallToolResult, RunStepOutput, error) {
 	rel := strings.TrimSpace(in.RelPath)
 	if rel == "" {
@@ -1839,6 +1922,7 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 		BinPath:   binPath,
 		DataDir:   s.cfg.DataDir,
 		AuthStore: s.authStore,
+		Runner:    s.cfg.CmdRunner,
 	})
 	configured := res.ScheduleConfigured
 	schedHour := res.ScheduleHour

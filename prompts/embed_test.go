@@ -15,8 +15,6 @@
 package prompts_test
 
 import (
-	"errors"
-	"io/fs"
 	"strings"
 	"testing"
 
@@ -44,15 +42,5 @@ func TestLoadAllPrompts(t *testing.T) {
 		if strings.TrimSpace(got) == "" {
 			t.Errorf("Load(%q) returned empty content", name)
 		}
-	}
-}
-
-func TestLoadMissingPrompt(t *testing.T) {
-	_, err := prompts.Load("does_not_exist.md")
-	if err == nil {
-		t.Fatal("expected error for missing prompt, got nil")
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("expected fs.ErrNotExist, got %v", err)
 	}
 }

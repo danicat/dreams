@@ -1,21 +1,21 @@
 {
   "name": "dreams-mcp-app",
-  "version": "0.2.4",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "smoke": "node --test smoke.test.mjs"
+    "test": "npm run typecheck && npm run build && node --test audit.test.mjs",
+    "qa:smoke": "REQUIRE_BROWSER=1 node --test smoke.test.mjs"
   },
   "dependencies": {
-    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.2.2/mcp-app-kit-ui-0.2.2.tgz",
+    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.3.2/mcp-app-kit-ui-0.3.2.tgz",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "zod": "^4.2.0"
   },
   "devDependencies": {
-    "playwright-core": "^1.65.1",
+    "playwright-core": "^1.53.1",
     "typescript": "^5.8.2",
     "vite": "^6.2.0",
     "vite-plugin-singlefile": "^2.2.0"

@@ -45,7 +45,16 @@ func writeJSONL(t *testing.T, path string, items []map[string]any) {
 	}
 }
 
+func isolateTelemetryEnv(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "")
+}
+
 func TestHarvestSummarizeAndFormat(t *testing.T) {
+	isolateTelemetryEnv(t)
 	base := t.TempDir()
 	root := filepath.Join(base, "dreams")
 	brain := filepath.Join(base, "brain")
@@ -182,6 +191,7 @@ func TestHarvestSummarizeAndFormat(t *testing.T) {
 }
 
 func TestHarvestDoesNotAdvanceWatermarksOnAppendFailure(t *testing.T) {
+	isolateTelemetryEnv(t)
 	base := t.TempDir()
 	root := filepath.Join(base, "dreams")
 	brain := filepath.Join(base, "brain")
@@ -219,6 +229,7 @@ func TestHarvestDoesNotAdvanceWatermarksOnAppendFailure(t *testing.T) {
 }
 
 func TestSummarizeDeduplicatesPerSessionAndScopesToActiveLayers(t *testing.T) {
+	isolateTelemetryEnv(t)
 	root := filepath.Join(t.TempDir(), "dreams")
 	if err := store.EnsureBundle(root); err != nil {
 		t.Fatalf("EnsureBundle: %v", err)

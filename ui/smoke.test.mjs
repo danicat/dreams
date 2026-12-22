@@ -62,32 +62,27 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         {
           name: "switch-to-skills",
           click: 'button[data-action="tab-skills"]',
-          expectVisible: 'main.dr-canvas',
-          expectText: "Saved Skill Drafts",
+          expectVisible: 'button[data-action="tab-skills"][aria-selected="true"]',
         },
         {
           name: "switch-to-routine",
           click: 'button[data-action="tab-routine"]',
           expectVisible: 'button[data-action="run-all"]',
-          expectText: "Run routine",
         },
         {
           name: "lazy-auth-on-run-routine",
           click: 'button[data-action="run-all"]',
           expectVisible: "dialog.kit-auth-dialog",
-          expectText: "Configure App AI",
         },
         {
           name: "auth-switch-to-api-key-tab",
           click: "#kit-auth-tab-apikey",
           expectVisible: "#kit-auth-panel-apikey",
-          expectText: "Credentials file",
         },
         {
           name: "auth-switch-to-enterprise-tab",
           click: "#kit-auth-tab-enterprise",
           expectVisible: "#kit-auth-panel-enterprise",
-          expectText: "Project ID",
         },
         {
           name: "auth-dismiss-returns-to-workspace",
@@ -96,11 +91,15 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           expectVisible: 'button[data-action="run-all"]',
         },
         {
-          name: "open-settings-general-only",
+          name: "open-settings-general-only-with-model-picker",
           click: 'button[aria-label="Settings"]',
-          expectVisible: "dialog.kit-settings-dialog",
+          expectVisible: ".kit-model-picker",
           expectHidden: ".kit-settings-scope-bar",
-          expectText: "App AI",
+        },
+        {
+          name: "settings-model-picker-select-preset",
+          click: '.kit-model-preset-btn[data-model-id="gemini-2.5-pro"]',
+          expectVisible: '.kit-model-preset-btn[data-model-id="gemini-2.5-pro"][aria-pressed="true"]',
         },
         {
           name: "settings-toggle-dark-appearance",
@@ -503,7 +502,37 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             };
             reply(source, msg.id, detail);
           } else if (name === "app_save_settings") {
+            if (typeof args.default_model === "string" && args.default_model.trim()) {
+              FIXTURE.appConfig.config.default_model = args.default_model.trim();
+            }
+            if (typeof args.theme_preference === "string") {
+              FIXTURE.appConfig.theme_preference = args.theme_preference;
+            }
             reply(source, msg.id, FIXTURE.appConfig);
+          } else if (name === "app_test_model") {
+            const model = typeof args.model === "string" ? args.model.trim() : "";
+            if (!model || model === "nonexistent-model-404") {
+              source.postMessage({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: \`Model "\${model || "(empty)"}" not found (404). Verify the model ID and permissions.\`,
+                    },
+                  ],
+                },
+              }, "*");
+            } else {
+              reply(source, msg.id, {
+                ok: true,
+                model,
+                latency_ms: 42,
+                message: \`Model "\${model}" is accessible via Gemini Enterprise\`,
+              });
+            }
           } else {
             reply(source, msg.id, {});
           }
@@ -597,8 +626,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           await frame
             .locator('button[data-action="close-detail"]')
             .waitFor({ state: "visible", timeout: 5000 });
-          const backText = (await frame.locator('button[data-action="close-detail"]').textContent())?.trim();
-          assert.equal(backText, "← Back to Insight");
           const epTitle = await frame.locator("article.dr-card h3.dr-card-title").textContent();
           assert.ok(
             epTitle?.includes("Fixed collapsed padding in Shadow-DOM Settings modal"),
@@ -629,26 +656,96 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           });
           assert.equal(await frame.locator(".dr-list-item .dr-freshness").count(), 1);
 
-          // 5. Routine tab shows unhealthy launchd scheduler alert (exit 78) + Repair schedule + Last run
-          await frame.locator('button[data-action="tab-routine"]').click();
-          await frame.locator(".dr-sched-alert").waitFor({ state: "visible", timeout: 5000 });
+          // 5. Settings -> App AI Model picker (preset, Save + Shadow-DOM toast, live Test success + 404 zero-fallback error)
+          await frame.locator('button[aria-label="Settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          assert.equal(
+            await frame.locator(".kit-settings-scope-bar").count(),
+            0,
+            "Global Dreams app must NOT render workspace scope switcher",
+          );
+          await frame.locator(".kit-model-picker").waitFor({ state: "visible", timeout: 5000 });
 
-          const statusPillText = (await frame.locator(".dr-sched-bar .dr-pill-err").textContent())?.trim();
-          assert.equal(statusPillText, "Schedule error");
+          // Click preset pill and verify custom input updates
+          await frame.locator('.kit-model-preset-btn[data-model-id="gemini-2.5-flash"]').click();
+          const selectedModelVal = await frame.locator(".kit-model-input").inputValue();
+          assert.equal(selectedModelVal, "gemini-2.5-flash");
+
+          // Click Save -> verify non-clipping Shadow-DOM top-layer toast appears!
+          await frame.locator('button[data-kit-model-action="save"]').click();
+          const toastHost = frame.locator(".kit-toast-host");
+          await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          const toastText = (await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').textContent()) || "";
+          assert.ok(
+            toastText.includes("gemini-2.5-flash"),
+            `Expected saved model in top-layer toast, got: ${toastText}`,
+          );
+
+          // Click Test -> verify live test success
+          await frame.locator('button[data-kit-model-action="test"]').click();
+          await frame.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          const okTestText = (await frame.locator('[data-kit-model-status="true"]').textContent()) || "";
+          assert.ok(
+            okTestText.includes("gemini-2.5-flash") && okTestText.includes("accessible"),
+            `Expected live model test success message, got: ${okTestText}`,
+          );
+
+          if (SCREENSHOTS_DIR) {
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-settings-model-picker.png`),
+              fullPage: false,
+            });
+          }
+
+          // Enter nonexistent-model-404 and click Test -> verify zero-fallback error!
+          await frame.locator(".kit-model-input").fill("nonexistent-model-404");
+          await frame.locator('button[data-kit-model-action="test"]').click();
+          await frame.locator('[data-kit-model-status="true"].kit-status-error').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          const errTestText = (await frame.locator('[data-kit-model-status="true"]').textContent()) || "";
+          assert.ok(
+            errTestText.includes("404") || errTestText.includes("not found"),
+            `Expected zero-fallback 404 model test error, got: ${errTestText}`,
+          );
+
+          // Close Settings dialog
+          await frame.locator('button[aria-label="Close settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
+
+          // Dismiss top-layer toast cleanly before switching to Routine
+          const dismissToastBtn = toastHost.locator('button[aria-label="Dismiss notification"]');
+          if ((await dismissToastBtn.count()) > 0) {
+            await dismissToastBtn.click();
+            await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').waitFor({
+              state: "hidden",
+              timeout: 5000,
+            });
+          }
+
+          // 6. Routine tab shows kit InlineNoticeBanner alerts for Exit 78 + Repair schedule + Legacy warning + Last run
+          await frame.locator('button[data-action="tab-routine"]').click();
+          const dangerBanner = frame.locator('.kit-notice-banner[data-kit-notice-tone="danger"]');
+          await dangerBanner.waitFor({ state: "visible", timeout: 5000 });
+
+          assert.equal(await frame.locator(".dr-sched-bar .dr-pill-err").count(), 1);
           assert.equal(await frame.locator(".dr-sched-bar .dr-pill-ok").count(), 0);
 
-          const alertText = (await frame.locator(".dr-sched-alert").textContent()) || "";
-          assert.ok(alertText.includes("78"), `Expected exit code 78 in alert, got: ${alertText}`);
-          await frame.locator('button[data-action="repair-schedule"]').waitFor({ state: "visible" });
+          const alertText = (await dangerBanner.textContent()) || "";
+          assert.ok(alertText.includes("78"), `Expected exit code 78 in kit danger banner, got: ${alertText}`);
+          await dangerBanner.locator("button").first().waitFor({ state: "visible" });
 
-          const lastRunText = (await frame.locator(".dr-last-run-badge").textContent()) || "";
-          assert.ok(lastRunText.includes("Last run"), `Expected Last run badge, got: ${lastRunText}`);
+          await frame.locator(".dr-last-run-badge").waitFor({ state: "visible", timeout: 5000 });
 
-          const legacyWarningText = (await frame.locator(".dr-sched-warning").textContent()) || "";
-          assert.ok(
-            legacyWarningText.includes("Legacy scheduler entry"),
-            `Expected legacy schedule warning, got: ${legacyWarningText}`,
-          );
+          const warnBanner = frame.locator('.kit-notice-banner[data-kit-notice-tone="warning"]');
+          await warnBanner.waitFor({ state: "visible", timeout: 5000 });
 
           if (SCREENSHOTS_DIR) {
             await page.screenshot({

@@ -31,6 +31,7 @@ import (
 	"github.com/danicat/mcp-app-kit/stdio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/danicat/dreams"
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/hook"
 	"github.com/danicat/dreams/internal/llm"
@@ -40,7 +41,7 @@ import (
 	"github.com/danicat/dreams/internal/telemetry"
 )
 
-var version = "0.2.4"
+var version = dreams.Version
 
 type nopWriteCloser struct {
 	io.Writer

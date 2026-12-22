@@ -12,10 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
+const pluginManifest = JSON.parse(
+  readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'),
+) as { version?: string };
+const appVersion = typeof pluginManifest.version === 'string' ? pluginManifest.version.trim() : '';
+if (!appVersion) {
+  throw new Error('Root plugin.json must define a non-empty string "version" field.');
+}
+
 export default defineConfig({
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+  },
   plugins: [viteSingleFile()],
   build: {
     target: 'es2022',

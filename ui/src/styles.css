@@ -269,33 +269,6 @@ body {
   height: 18px;
 }
 
-.dr-tooltip {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: var(--dr-tooltip-bg);
-  color: var(--dr-tooltip-text);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  opacity: 0;
-  transform: translateY(-2px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
-  z-index: 30;
-}
-
-.dr-icon-btn:hover .dr-tooltip,
-.dr-icon-btn:focus-visible .dr-tooltip {
-  opacity: 1;
-  transform: translateY(0);
-}
-
 .dr-btn {
   display: inline-flex;
   align-items: center;
@@ -501,48 +474,15 @@ body {
   white-space: nowrap;
 }
 
-.dr-sched-alert {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--dr-radius-sm);
-  background: var(--dr-err-bg);
-  color: var(--dr-err-text);
-  border: 1px solid var(--ui-danger-border);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.dr-sched-alert-copy {
+.dr-sched-banners-slot {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  flex: 1 1 220px;
-  min-width: 0;
-}
-
-.dr-sched-alert-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-weight: 650;
-}
-
-.dr-sched-warning {
-  display: flex;
-  align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--dr-radius-sm);
-  background: var(--dr-warn-bg);
-  color: var(--dr-warn-text);
-  border: 1px solid var(--ui-warning-border);
-  font-size: 11.5px;
-  line-height: 1.45;
+}
+
+.dr-sched-banners-slot[hidden],
+.dr-sched-banners-slot:empty {
+  display: none;
 }
 
 /* Freshness Signage & Supporting Episodes */
@@ -1062,11 +1002,6 @@ body {
   text-overflow: ellipsis;
 }
 
-.dr-help-wrap {
-  display: inline-flex;
-  flex-shrink: 0;
-}
-
 .dr-help-badge {
   width: 16px;
   height: 16px;
@@ -1082,6 +1017,7 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: help;
 }
 
@@ -1090,64 +1026,6 @@ body {
   border-color: var(--dr-accent);
   color: var(--dr-text);
   outline: none;
-}
-
-.dr-help-pop {
-  position: absolute;
-  top: 28px;
-  width: 215px;
-  max-width: calc(100cqi - 24px);
-  padding: 7px 9px;
-  border-radius: 8px;
-  background: var(--dr-tooltip-bg);
-  color: var(--dr-tooltip-text);
-  font-size: 11px;
-  font-weight: 450;
-  line-height: 1.4;
-  white-space: normal;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
-  pointer-events: none;
-  opacity: 0;
-  transform: translateY(-2px);
-  transition: opacity 0.14s ease, transform 0.14s ease;
-  z-index: 40;
-}
-
-.dr-stat-tile:nth-child(odd) .dr-help-pop {
-  left: 0;
-}
-
-.dr-stat-tile:nth-child(even) .dr-help-pop {
-  right: 0;
-}
-
-@container (min-width: 560px) {
-  .dr-stat-tile:nth-child(1) .dr-help-pop {
-    left: 0;
-    right: auto;
-  }
-  .dr-stat-tile:nth-child(2) .dr-help-pop,
-  .dr-stat-tile:nth-child(3) .dr-help-pop {
-    left: 50%;
-    right: auto;
-    transform: translate(-50%, -2px);
-  }
-  .dr-stat-tile:nth-child(2) .dr-help-wrap:hover .dr-help-pop,
-  .dr-stat-tile:nth-child(2) .dr-help-wrap:focus-within .dr-help-pop,
-  .dr-stat-tile:nth-child(3) .dr-help-wrap:hover .dr-help-pop,
-  .dr-stat-tile:nth-child(3) .dr-help-wrap:focus-within .dr-help-pop {
-    transform: translate(-50%, 0);
-  }
-  .dr-stat-tile:nth-child(4) .dr-help-pop {
-    left: auto;
-    right: 0;
-  }
-}
-
-.dr-help-wrap:hover .dr-help-pop,
-.dr-help-wrap:focus-within .dr-help-pop {
-  opacity: 1;
-  transform: translateY(0);
 }
 
 .dr-node.is-active {
@@ -1556,20 +1434,6 @@ html.dark .dr-graph-host.is-tree {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-}
-
-.dr-toast {
-  position: fixed;
-  bottom: 16px;
-  right: 16px;
-  padding: 7px 12px;
-  border-radius: 8px;
-  background: var(--dr-tooltip-bg);
-  color: var(--dr-tooltip-text);
-  font-size: 12px;
-  font-weight: 500;
-  z-index: 50;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
 }
 
 .dr-empty {
