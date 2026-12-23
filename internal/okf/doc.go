@@ -43,7 +43,10 @@ func ParseFrontmatter(text string) (CardMeta, string, error) {
 // ParseFrontmatterInto splits OKF YAML frontmatter and unmarshals it into out.
 // It returns the remaining Markdown body and whether frontmatter was present.
 func ParseFrontmatterInto(text string, out any) (string, bool, error) {
-	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	norm := text
+	if strings.ContainsRune(text, '\r') {
+		norm = strings.ReplaceAll(text, "\r\n", "\n")
+	}
 	if !strings.HasPrefix(norm, "---\n") {
 		return text, false, nil
 	}

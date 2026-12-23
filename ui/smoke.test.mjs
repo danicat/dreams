@@ -373,8 +373,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         schedule_needs_repair: true,
         schedule_health_detail:
           "macOS launchd job exited with status 78 (EX_CONFIG). Reinstall the schedule plist to restore nightly consolidation.",
-        legacy_schedule_warning:
-          "Legacy scheduler entry detected alongside current plist; select Repair schedule to clean it up.",
         last_run_at: hoursAgo(11),
         last_run_status: "ok",
         last_run_step: "consolidate",
@@ -416,6 +414,60 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         prompt: "",
         default_prompt: "Default skill prompt",
       },
+      memoryGraph: {
+        projects_dir: "/Users/demo/projects",
+        projects: [
+          {
+            slug: "dreams",
+            title: "Dreams",
+            description: "Memory consolidation engine and Global MCP App.",
+            rel_path: "atlas/dreams.md",
+            episode_count: 2,
+            adr_count: 3,
+          },
+        ],
+        episodes: [
+          {
+            id: "2026-12-19-shadow-dialog-audit",
+            rel_path: "episodes/2026-12-19-shadow-dialog-audit.md",
+            title: "Fixed collapsed padding in Shadow-DOM Settings modal",
+            date: "2026-12-19",
+            salience: "landmark",
+            territories: ["dreams"],
+          },
+          {
+            id: "2026-12-17-lazy-auth-ux",
+            rel_path: "episodes/2026-12-17-lazy-auth-ux.md",
+            title: "Removed blocking auth wall on first launch",
+            date: "2026-12-17",
+            salience: "notable",
+            territories: ["dreams"],
+          },
+        ],
+        schemas: [
+          {
+            slug: "mcp-app-shadow-isolation",
+            title: "Shadow-DOM Isolation for MCP App Modals",
+            description: "Mount modals inside open Shadow Roots.",
+            rel_path: "insights/mcp-app-shadow-isolation.md",
+            score: 118,
+            promotion_eligible: true,
+            territories: ["dreams"],
+            episode_ids: ["2026-12-19-shadow-dialog-audit", "2026-12-17-lazy-auth-ux"],
+          },
+        ],
+        discoveries: [],
+        skills: [
+          {
+            slug: "mcp-app-shadow-isolation",
+            schema_slug: "mcp-app-shadow-isolation",
+            skill_name: "mcp-app-shadow-isolation",
+            summary: "Isolate MCP App modals in Shadow Roots.",
+            is_draft: true,
+          },
+        ],
+        graveyard: [],
+      },
     };
 
     const hostHtml = (theme) => `<!DOCTYPE html>
@@ -432,6 +484,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
     <script>
       const FIXTURE = ${JSON.stringify(fixtureData)};
       const HOST_THEME = ${JSON.stringify(theme)};
+      window.__graphToolCalls = 0;
 
       function reply(source, id, payload) {
         source.postMessage({
@@ -489,6 +542,9 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           } else if (name === "app_list_memory") {
             const kind = args.kind || "insights";
             reply(source, msg.id, { cards: FIXTURE[kind] || [] });
+          } else if (name === "app_get_memory_graph") {
+            window.__graphToolCalls += 1;
+            reply(source, msg.id, FIXTURE.memoryGraph);
           } else if (name === "app_get_stats") {
             reply(source, msg.id, FIXTURE.stats);
           } else if (name === "app_list_skill_drafts") {
@@ -563,6 +619,30 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
     try {
       for (const theme of ["light", "dark"]) {
         const page = await browser.newPage({ viewport: { width: 1120, height: 820 } });
+        await page.addInitScript(() => {
+          window.__rafTotal = 0;
+          window.__rafPending = 0;
+          const origRaf = window.requestAnimationFrame.bind(window);
+          const origCancel = window.cancelAnimationFrame.bind(window);
+          const active = new Set();
+          window.requestAnimationFrame = (cb) => {
+            window.__rafTotal += 1;
+            let id = 0;
+            id = origRaf((ts) => {
+              active.delete(id);
+              window.__rafPending = active.size;
+              cb(ts);
+            });
+            active.add(id);
+            window.__rafPending = active.size;
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => {
+            active.delete(id);
+            window.__rafPending = active.size;
+            origCancel(id);
+          };
+        });
         const runtimeErrors = [];
         page.on("pageerror", (err) => runtimeErrors.push(`pageerror: ${String(err)}`));
         page.on("console", (msg) => {
@@ -641,20 +721,92 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             `Expected return to Insight card, got: ${returnedTitle}`,
           );
 
-          // 4. Episodes & Atlas tabs show freshness badges
+          // 4. Episodes & Atlas tabs show freshness badges; Tree & Cosmos are strictly confined to Atlas
+          // Verify Insights never renders Tree/Cosmos controls or fetches graph data
+          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Insights must NOT render Tree/Cosmos view switcher");
+          assert.equal(await frame.locator("#dr-graph-host").count(), 0);
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Insights must NOT call app_get_memory_graph");
+
           await frame.locator('button[data-action="tab-episodes"]').click();
           await frame.locator('.dr-list-item[data-rel="episodes/2026-12-19-shadow-dialog-audit.md"]').waitFor({
             state: "visible",
             timeout: 5000,
           });
           assert.equal(await frame.locator(".dr-list-item .dr-freshness").count(), 2);
+          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Episodes must NOT render Tree/Cosmos view switcher");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Episodes must NOT call app_get_memory_graph");
 
+          await frame.locator('button[data-action="tab-skills"]').click();
+          await frame.locator("main.dr-canvas").waitFor({ state: "visible", timeout: 5000 });
+          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Skills must NOT render Tree/Cosmos view switcher");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Skills must NOT call app_get_memory_graph");
+
+          const appFrame = page.frame({ url: /\/app\.html$/ });
+          assert.ok(appFrame, "Expected #app-frame iframe");
+          assert.equal(
+            await appFrame.evaluate(() => window.__rafTotal),
+            0,
+            "Non-Atlas tabs must trigger zero Tree/Cosmos requestAnimationFrame calls",
+          );
+
+          // Open Atlas: defaults to List (still zero graph calls until Tree/Cosmos clicked)
           await frame.locator('button[data-action="tab-atlas"]').click();
           await frame.locator('.dr-list-item[data-rel="atlas/dreams.md"]').waitFor({
             state: "visible",
             timeout: 5000,
           });
           assert.equal(await frame.locator(".dr-list-item .dr-freshness").count(), 1);
+          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 3, "Atlas must render List/Tree/Cosmos switcher");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Atlas List view must NOT fetch graph eagerly");
+
+          // Demand-load Tree on Atlas
+          await frame.locator('[data-action="view-mode"][data-mode="garden"]').click();
+          await frame.locator("#dr-graph-host.is-tree svg.dr-graph-svg").waitFor({ state: "visible", timeout: 5000 });
+          const callsAfterTree = await page.evaluate(() => window.__graphToolCalls);
+          assert.equal(callsAfterTree, 1, "Clicking Tree on Atlas should fetch app_get_memory_graph once");
+          if (SCREENSHOTS_DIR) {
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-atlas-tree.png`),
+              fullPage: false,
+            });
+          }
+
+          // Demand-load Cosmos on Atlas
+          await frame.locator('[data-action="view-mode"][data-mode="cosmos"]').click();
+          const cosmosCanvas = frame.locator("#dr-graph-host.is-cosmos canvas[data-cosmos-canvas]");
+          await cosmosCanvas.waitFor({ state: "visible", timeout: 5000 });
+          const canvasDims = await cosmosCanvas.evaluate((c) => ({ width: c.width, height: c.height }));
+          assert.ok(canvasDims.width > 0 && canvasDims.height > 0, `Expected rendered Cosmos canvas, got ${JSON.stringify(canvasDims)}`);
+          if (SCREENSHOTS_DIR) {
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-atlas-cosmos.png`),
+              fullPage: false,
+            });
+          }
+
+          // Switch away from Atlas (while in Cosmos) -> must immediately unmount graph, cancel rAF, and trigger zero graph calls on non-Atlas tabs
+          const callsBeforeLeave = await page.evaluate(() => window.__graphToolCalls);
+          await frame.locator('button[data-action="tab-insights"]').click();
+          await frame.locator('.dr-list-item[data-rel="insights/mcp-app-shadow-isolation.md"]').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          assert.equal(await frame.locator("#dr-graph-host").count(), 0, "Switching off Atlas must unmount #dr-graph-host");
+          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Insights must stay free of Tree/Cosmos controls after leaving Atlas");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), callsBeforeLeave, "Switching to Insights must NOT fetch graph data");
+          assert.equal(await appFrame.evaluate(() => window.__rafPending), 0, "Cosmos rAF must be canceled immediately upon leaving Atlas");
+          const rafSnapshot = await appFrame.evaluate(() => window.__rafTotal);
+          await page.waitForTimeout(160);
+          assert.equal(await appFrame.evaluate(() => window.__rafTotal), rafSnapshot, "Zero background rAF frames may fire after leaving Atlas");
+          await page.keyboard.press("Escape");
+
+          // Switching back to Atlas restores Cosmos cleanly on demand, then switch back to List
+          await frame.locator('button[data-action="tab-atlas"]').click();
+          await frame.locator("#dr-graph-host.is-cosmos canvas[data-cosmos-canvas]").waitFor({ state: "visible", timeout: 5000 });
+          await frame.locator('[data-action="view-mode"][data-mode="list"]').click();
+          await frame.locator('.dr-list-item[data-rel="atlas/dreams.md"]').waitFor({ state: "visible", timeout: 5000 });
+          assert.equal(await frame.locator("#dr-graph-host").count(), 0);
+          assert.equal(await appFrame.evaluate(() => window.__rafPending), 0);
 
           // 5. Settings -> App AI Model picker (preset, Save + Shadow-DOM toast, live Test success + 404 zero-fallback error)
           await frame.locator('button[aria-label="Settings"]').click();
@@ -730,7 +882,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             });
           }
 
-          // 6. Routine tab shows kit InlineNoticeBanner alerts for Exit 78 + Repair schedule + Legacy warning + Last run
+          // 6. Routine tab shows kit InlineNoticeBanner alert for Exit 78 + Repair schedule + Last run
           await frame.locator('button[data-action="tab-routine"]').click();
           const dangerBanner = frame.locator('.kit-notice-banner[data-kit-notice-tone="danger"]');
           await dangerBanner.waitFor({ state: "visible", timeout: 5000 });
@@ -743,9 +895,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           await dangerBanner.locator("button").first().waitFor({ state: "visible" });
 
           await frame.locator(".dr-last-run-badge").waitFor({ state: "visible", timeout: 5000 });
-
-          const warnBanner = frame.locator('.kit-notice-banner[data-kit-notice-tone="warning"]');
-          await warnBanner.waitFor({ state: "visible", timeout: 5000 });
 
           if (SCREENSHOTS_DIR) {
             await page.screenshot({

@@ -82,7 +82,6 @@ func isolateCLIEnv(t *testing.T) {
 	for _, k := range []string{
 		"PLUGIN_DATA",
 		"PLUGIN_ROOT",
-		"DREAMS_PLUGIN_ROOT",
 		"DREAMS_APP_HTML",
 		"DREAM_OKF_DIR",
 		"DREAM_BRAIN_DIR",

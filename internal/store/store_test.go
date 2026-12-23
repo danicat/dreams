@@ -518,3 +518,75 @@ func TestCardTimestampsAndSupportingEpisodes(t *testing.T) {
 		t.Errorf("ReadCard SupportingEpisodes = %+v", detail.SupportingEpisodes)
 	}
 }
+
+func TestListDocsCacheInvalidationAndEpisodesLimit(t *testing.T) {
+	root := t.TempDir()
+	if err := store.EnsureBundle(root); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	epDir := filepath.Join(root, "episodes")
+	for _, ep := range []struct {
+		slug  string
+		title string
+	}{
+		{"20261201_first", "First Episode"},
+		{"20261202_second", "Second Episode"},
+		{"20261203_third", "Third Episode"},
+	} {
+		if err := okf.WriteDoc(root, "episodes/"+ep.slug+".md", okf.CardMeta{
+			Type:        "episode",
+			Title:       ep.title,
+			Description: "Desc " + ep.slug,
+			Status:      "active",
+			Territories: []string{"dreams"},
+		}, "Body "+ep.slug); err != nil {
+			t.Fatalf("write %s: %v", ep.slug, err)
+		}
+	}
+
+	// First read populates cache; second read hits cache.
+	docs1, err := store.ListDocs(epDir)
+	if err != nil || len(docs1) != 3 {
+		t.Fatalf("ListDocs #1 = (%d, %v), want 3", len(docs1), err)
+	}
+	docs2, err := store.ListDocs(epDir)
+	if err != nil || len(docs2) != 3 {
+		t.Fatalf("ListDocs #2 = (%d, %v), want 3", len(docs2), err)
+	}
+
+	// Update a file in place: cache must immediately return updated title.
+	if err := okf.WriteDoc(root, "episodes/20261202_second.md", okf.CardMeta{
+		Type:        "episode",
+		Title:       "Second Episode Updated",
+		Description: "Updated description with different length",
+		Status:      "active",
+		Territories: []string{"dreams"},
+	}, "Updated body content"); err != nil {
+		t.Fatalf("update episode: %v", err)
+	}
+	docs3, err := store.ListDocs(epDir)
+	if err != nil || len(docs3) != 3 {
+		t.Fatalf("ListDocs #3 = (%d, %v), want 3", len(docs3), err)
+	}
+	if docs3[1].Meta.Title != "Second Episode Updated" {
+		t.Fatalf("cache served stale title %q, want %q", docs3[1].Meta.Title, "Second Episode Updated")
+	}
+
+	// Limit on episodes returns newest first.
+	limited, err := store.ListCards(root, "episodes", "", 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("ListCards(episodes, limit=2) = (%d, %v), want 2", len(limited), err)
+	}
+	if limited[0].Slug != "20261203_third" || limited[1].Slug != "20261202_second" {
+		t.Fatalf("unexpected episodes order: %+v", limited)
+	}
+
+	// Remove a file: cache must drop it immediately.
+	if err := os.Remove(filepath.Join(epDir, "20261201_first.md")); err != nil {
+		t.Fatalf("remove episode: %v", err)
+	}
+	docs4, err := store.ListDocs(epDir)
+	if err != nil || len(docs4) != 2 {
+		t.Fatalf("ListDocs #4 after remove = (%d, %v), want 2", len(docs4), err)
+	}
+}

@@ -19,10 +19,13 @@ package store
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danicat/dreams/internal/fsutil"
@@ -45,8 +48,68 @@ func EnsureBundle(root string) error {
 	return fsutil.EnsureBundleDirs(root, okf.Layers)
 }
 
+const (
+	docReadWorkers   = 8
+	maxCachedDocDirs = 64
+)
+
+type cachedDocEntry struct {
+	size        int64
+	modTimeNano int64
+	doc         Doc
+}
+
+var (
+	docCacheMu sync.RWMutex
+	docCache   = make(map[string]map[string]cachedDocEntry)
+)
+
+func cloneDoc(d Doc) Doc {
+	m := d.Meta
+	if m.Territories != nil {
+		m.Territories = slices.Clone(m.Territories)
+	}
+	if m.Tags != nil {
+		m.Tags = slices.Clone(m.Tags)
+	}
+	if m.Motifs != nil {
+		m.Motifs = slices.Clone(m.Motifs)
+	}
+	if m.WorkspaceMarkers != nil {
+		m.WorkspaceMarkers = slices.Clone(m.WorkspaceMarkers)
+	}
+	if m.ADRTitles != nil {
+		m.ADRTitles = slices.Clone(m.ADRTitles)
+	}
+	if m.Sources != nil {
+		m.Sources = slices.Clone(m.Sources)
+	}
+	if m.EpisodeSources != nil {
+		m.EpisodeSources = slices.Clone(m.EpisodeSources)
+	}
+	if m.EvidenceEvents != nil {
+		m.EvidenceEvents = slices.Clone(m.EvidenceEvents)
+	}
+	if m.ExternalSources != nil {
+		m.ExternalSources = slices.Clone(m.ExternalSources)
+	}
+	if m.Promotion != nil {
+		cp := *m.Promotion
+		m.Promotion = &cp
+	}
+	if m.Generated != nil {
+		cp := *m.Generated
+		m.Generated = &cp
+	}
+	d.Meta = m
+	return d
+}
+
 // ListDocs reads and parses every *.md file in dir (excluding index.md) sorted by filename.
 // If dir does not exist, ListDocs returns an empty slice and a nil error.
+// Parsed documents are validated per-file against live (size, modTime) metadata
+// so unchanged files return immediately without re-opening on disk, while any
+// added, edited, deleted, or symlinked file is re-read via *os.Root.
 func ListDocs(dir string) ([]Doc, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -56,13 +119,11 @@ func ListDocs(dir string) ([]Doc, error) {
 		return nil, fmt.Errorf("read layer dir %q: %w", dir, err)
 	}
 
-	r, err := fsutil.OpenRoot(dir)
-	if err != nil {
-		return nil, err
+	type fileCandidate struct {
+		name  string
+		entry os.DirEntry
 	}
-	defer func() { _ = r.Close() }()
-
-	names := make([]string, 0, len(entries))
+	candidates := make([]fileCandidate, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -71,35 +132,316 @@ func ListDocs(dir string) ([]Doc, error) {
 		if !strings.HasSuffix(name, ".md") || name == "index.md" {
 			continue
 		}
-		names = append(names, name)
+		candidates = append(candidates, fileCandidate{name: name, entry: e})
 	}
-	sort.Strings(names)
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].name < candidates[j].name
+	})
 
-	docs := make([]Doc, 0, len(names))
-	for _, name := range names {
-		p := filepath.Join(dir, name)
-		data, err := r.ReadFile(name)
-		if err != nil {
-			return nil, fmt.Errorf("read doc %q: %w", p, err)
-		}
-		meta, body, err := okf.ParseFrontmatter(string(data))
-		if err != nil {
-			return nil, fmt.Errorf("parse doc %q: %w", p, err)
-		}
-		var modTime time.Time
-		if info, statErr := r.Stat(name); statErr == nil {
-			modTime = info.ModTime().UTC()
-		}
-		docs = append(docs, Doc{
-			Path:    p,
-			Name:    name,
-			Slug:    strings.TrimSuffix(name, ".md"),
-			Meta:    meta,
-			Body:    body,
-			ModTime: modTime,
-		})
+	if len(candidates) == 0 {
+		return []Doc{}, nil
 	}
+
+	cacheKey, err := filepath.Abs(dir)
+	if err != nil {
+		cacheKey = filepath.Clean(dir)
+	}
+
+	docs := make([]Doc, len(candidates))
+	type missJob struct {
+		idx  int
+		name string
+	}
+	var misses []missJob
+	seenNames := make(map[string]struct{}, len(candidates))
+
+	docCacheMu.RLock()
+	dirEntries := docCache[cacheKey]
+	for i, c := range candidates {
+		seenNames[c.name] = struct{}{}
+		// Always route symlinks through os.Root to enforce confinement.
+		if c.entry.Type()&os.ModeSymlink != 0 {
+			misses = append(misses, missJob{idx: i, name: c.name})
+			continue
+		}
+		info, infoErr := c.entry.Info()
+		if infoErr != nil || info.Mode()&os.ModeSymlink != 0 {
+			misses = append(misses, missJob{idx: i, name: c.name})
+			continue
+		}
+		if dirEntries != nil {
+			if cached, ok := dirEntries[c.name]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+				docs[i] = cloneDoc(cached.doc)
+				continue
+			}
+		}
+		misses = append(misses, missJob{idx: i, name: c.name})
+	}
+	docCacheMu.RUnlock()
+
+	if len(misses) == 0 {
+		return docs, nil
+	}
+
+	r, err := fsutil.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+
+	type loadedMiss struct {
+		idx         int
+		name        string
+		size        int64
+		modTimeNano int64
+		doc         Doc
+		err         error
+	}
+	results := make([]loadedMiss, len(misses))
+	workers := min(docReadWorkers, len(misses))
+	if workers <= 1 {
+		for i, job := range misses {
+			doc, sz, mt, readErr := readDocInRoot(r, dir, job.name)
+			results[i] = loadedMiss{idx: job.idx, name: job.name, size: sz, modTimeNano: mt, doc: doc, err: readErr}
+		}
+	} else {
+		jobsCh := make(chan int, len(misses))
+		for i := range misses {
+			jobsCh <- i
+		}
+		close(jobsCh)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobsCh {
+					job := misses[i]
+					doc, sz, mt, readErr := readDocInRoot(r, dir, job.name)
+					results[i] = loadedMiss{idx: job.idx, name: job.name, size: sz, modTimeNano: mt, doc: doc, err: readErr}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+		docs[res.idx] = cloneDoc(res.doc)
+	}
+
+	docCacheMu.Lock()
+	if len(docCache) >= maxCachedDocDirs {
+		if _, exists := docCache[cacheKey]; !exists {
+			docCache = make(map[string]map[string]cachedDocEntry)
+		}
+	}
+	bucket := docCache[cacheKey]
+	if bucket == nil {
+		bucket = make(map[string]cachedDocEntry, len(candidates))
+		docCache[cacheKey] = bucket
+	}
+	for k := range bucket {
+		if _, stillPresent := seenNames[k]; !stillPresent {
+			delete(bucket, k)
+		}
+	}
+	for _, res := range results {
+		bucket[res.name] = cachedDocEntry{
+			size:        res.size,
+			modTimeNano: res.modTimeNano,
+			doc:         res.doc,
+		}
+	}
+	docCacheMu.Unlock()
+
 	return docs, nil
+}
+
+// loadDocsByNames reads and parses only the specified *.md filenames inside dir,
+// leveraging the per-file (size, modTime) validated doc cache and bounded
+// parallel *os.Root reads. Missing files are skipped cleanly when ignoreMissing
+// is true.
+func loadDocsByNames(dir string, names []string, ignoreMissing bool) ([]Doc, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	cacheKey, err := filepath.Abs(dir)
+	if err != nil {
+		cacheKey = filepath.Clean(dir)
+	}
+
+	type slot struct {
+		name string
+		hit  bool
+		doc  Doc
+	}
+	slots := make([]slot, len(names))
+	type missJob struct {
+		idx  int
+		name string
+	}
+	var misses []missJob
+
+	docCacheMu.RLock()
+	dirEntries := docCache[cacheKey]
+	for i, name := range names {
+		slots[i].name = name
+		full := filepath.Join(dir, name)
+		info, statErr := os.Lstat(full)
+		if statErr != nil {
+			if ignoreMissing && errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			misses = append(misses, missJob{idx: i, name: name})
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			misses = append(misses, missJob{idx: i, name: name})
+			continue
+		}
+		if dirEntries != nil {
+			if cached, ok := dirEntries[name]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+				slots[i].hit = true
+				slots[i].doc = cloneDoc(cached.doc)
+				continue
+			}
+		}
+		misses = append(misses, missJob{idx: i, name: name})
+	}
+	docCacheMu.RUnlock()
+
+	if len(misses) > 0 {
+		r, err := fsutil.OpenRoot(dir)
+		if err != nil {
+			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer func() { _ = r.Close() }()
+
+		type loadedMiss struct {
+			idx         int
+			name        string
+			size        int64
+			modTimeNano int64
+			doc         Doc
+			missing     bool
+			err         error
+		}
+		results := make([]loadedMiss, len(misses))
+		workers := min(docReadWorkers, len(misses))
+		if workers <= 1 {
+			for i, job := range misses {
+				doc, sz, mt, readErr := readDocInRoot(r, dir, job.name)
+				if readErr != nil && ignoreMissing && errors.Is(readErr, os.ErrNotExist) {
+					results[i] = loadedMiss{idx: job.idx, name: job.name, missing: true}
+					continue
+				}
+				results[i] = loadedMiss{idx: job.idx, name: job.name, size: sz, modTimeNano: mt, doc: doc, err: readErr}
+			}
+		} else {
+			jobsCh := make(chan int, len(misses))
+			for i := range misses {
+				jobsCh <- i
+			}
+			close(jobsCh)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range jobsCh {
+						job := misses[i]
+						doc, sz, mt, readErr := readDocInRoot(r, dir, job.name)
+						if readErr != nil && ignoreMissing && errors.Is(readErr, os.ErrNotExist) {
+							results[i] = loadedMiss{idx: job.idx, name: job.name, missing: true}
+							continue
+						}
+						results[i] = loadedMiss{idx: job.idx, name: job.name, size: sz, modTimeNano: mt, doc: doc, err: readErr}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		for _, res := range results {
+			if res.err != nil {
+				return nil, res.err
+			}
+			if !res.missing {
+				slots[res.idx].hit = true
+				slots[res.idx].doc = cloneDoc(res.doc)
+			}
+		}
+
+		docCacheMu.Lock()
+		if len(docCache) >= maxCachedDocDirs {
+			if _, exists := docCache[cacheKey]; !exists {
+				docCache = make(map[string]map[string]cachedDocEntry)
+			}
+		}
+		bucket := docCache[cacheKey]
+		if bucket == nil {
+			bucket = make(map[string]cachedDocEntry, len(results))
+			docCache[cacheKey] = bucket
+		}
+		for _, res := range results {
+			if !res.missing {
+				bucket[res.name] = cachedDocEntry{
+					size:        res.size,
+					modTimeNano: res.modTimeNano,
+					doc:         res.doc,
+				}
+			}
+		}
+		docCacheMu.Unlock()
+	}
+
+	out := make([]Doc, 0, len(slots))
+	for _, s := range slots {
+		if s.hit {
+			out = append(out, s.doc)
+		}
+	}
+	return out, nil
+}
+
+func readDocInRoot(r *os.Root, dir, name string) (Doc, int64, int64, error) {
+	p := filepath.Join(dir, name)
+	f, err := r.Open(name)
+	if err != nil {
+		return Doc{}, 0, 0, fmt.Errorf("read doc %q: %w", p, err)
+	}
+	info, statErr := f.Stat()
+	data, readErr := io.ReadAll(f)
+	_ = f.Close()
+	if readErr != nil {
+		return Doc{}, 0, 0, fmt.Errorf("read doc %q: %w", p, readErr)
+	}
+	meta, body, err := okf.ParseFrontmatter(string(data))
+	if err != nil {
+		return Doc{}, 0, 0, fmt.Errorf("parse doc %q: %w", p, err)
+	}
+	var modTime time.Time
+	var size int64 = int64(len(data))
+	var modTimeNano int64
+	if statErr == nil && info != nil {
+		modTime = info.ModTime().UTC()
+		size = info.Size()
+		modTimeNano = info.ModTime().UnixNano()
+	}
+	return Doc{
+		Path:    p,
+		Name:    name,
+		Slug:    strings.TrimSuffix(name, ".md"),
+		Meta:    meta,
+		Body:    body,
+		ModTime: modTime,
+	}, size, modTimeNano, nil
 }
 
 // MoveToGraveyard retires an active/draft insight card from insights/ into graveyard/

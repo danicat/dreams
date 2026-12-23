@@ -441,31 +441,104 @@ func ListCards(root, kind, territory string, limit int) ([]CardSummary, error) {
 		epDocs       []Doc
 		epIndex      map[string]Doc
 	)
-	needsEpIndex := slices.Contains(targetKinds, "insights") || slices.Contains(targetKinds, "atlas") || slices.Contains(targetKinds, "graveyard")
-	if needsEpIndex {
-		loaded, err := ListDocs(filepath.Join(root, "episodes"))
+
+	// Load target layer docs first. For episodes with no territory filter and a
+	// positive limit, sort filenames descending (newest first) and read only the
+	// top `limit` files instead of scanning the entire episodes/ archive.
+	layerDocs := make(map[string][]Doc, len(targetKinds))
+	for _, k := range targetKinds {
+		if k == "episodes" && canonTerr == "" && limit > 0 {
+			epDir := filepath.Join(root, "episodes")
+			entries, err := os.ReadDir(epDir)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					layerDocs[k] = nil
+					continue
+				}
+				return nil, fmt.Errorf("read layer dir %q: %w", epDir, err)
+			}
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				if strings.HasSuffix(name, ".md") && name != "index.md" {
+					names = append(names, name)
+				}
+			}
+			sort.Slice(names, func(i, j int) bool {
+				return strings.TrimSuffix(names[i], ".md") > strings.TrimSuffix(names[j], ".md")
+			})
+			if len(names) > limit {
+				names = names[:limit]
+			}
+			loaded, err := loadDocsByNames(epDir, names, false)
+			if err != nil {
+				return nil, err
+			}
+			layerDocs[k] = loaded
+			continue
+		}
+		loaded, err := ListDocs(filepath.Join(root, k))
 		if err != nil {
 			return nil, err
 		}
-		epDocsLoaded = true
-		epDocs = loaded
-		epIndex = make(map[string]Doc, len(loaded))
-		for _, ep := range loaded {
-			epIndex[ep.Slug] = ep
+		layerDocs[k] = loaded
+		if k == "episodes" {
+			epDocsLoaded = true
+			epDocs = loaded
+			epIndex = make(map[string]Doc, len(loaded))
+			for _, ep := range loaded {
+				epIndex[ep.Slug] = ep
+			}
+		}
+	}
+
+	// For non-episode layers, collect only the episode slugs actually referenced
+	// by the matched cards and load just those specific episode files instead of
+	// scanning every episode on disk.
+	if !epDocsLoaded {
+		neededSet := make(map[string]struct{})
+		var neededNames []string
+		for _, k := range targetKinds {
+			if k == "episodes" {
+				continue
+			}
+			for _, doc := range layerDocs[k] {
+				if canonTerr != "" {
+					if k == "atlas" {
+						if okf.CanonicalizeTerritory(doc.Slug) != canonTerr {
+							continue
+						}
+					} else if !hasTerritory(doc.Meta.Territories, canonTerr) {
+						continue
+					}
+				}
+				for _, slug := range referencedEpisodeSlugs(doc.Meta) {
+					if _, seen := neededSet[slug]; !seen {
+						neededSet[slug] = struct{}{}
+						neededNames = append(neededNames, slug+".md")
+					}
+				}
+			}
+		}
+		epIndex = make(map[string]Doc, len(neededNames))
+		if len(neededNames) > 0 {
+			loaded, err := loadDocsByNames(filepath.Join(root, "episodes"), neededNames, true)
+			if err == nil {
+				for _, ep := range loaded {
+					epIndex[ep.Slug] = ep
+				}
+			}
 		}
 	}
 
 	var out []CardSummary
 	for _, k := range targetKinds {
-		var docs []Doc
+		docs := layerDocs[k]
 		if k == "episodes" && epDocsLoaded {
 			docs = epDocs
-		} else {
-			var err error
-			docs, err = ListDocs(filepath.Join(root, k))
-			if err != nil {
-				return nil, err
-			}
 		}
 		var layerCards []CardSummary
 		for _, doc := range docs {
@@ -715,6 +788,33 @@ func episodeSlugFromSource(src string) string {
 	return slug
 }
 
+func referencedEpisodeSlugs(meta okf.CardMeta) []string {
+	var slugs []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		slug := strings.TrimSuffix(strings.TrimSpace(raw), ".md")
+		if !isValidEpisodeSlug(slug) {
+			return
+		}
+		if _, ok := seen[slug]; !ok {
+			seen[slug] = struct{}{}
+			slugs = append(slugs, slug)
+		}
+	}
+	for _, ev := range meta.EvidenceEvents {
+		add(ev.Episode)
+	}
+	for _, src := range meta.Sources {
+		if slug := episodeSlugFromSource(src); slug != "" {
+			add(slug)
+		}
+	}
+	for _, es := range meta.EpisodeSources {
+		add(es.ID)
+	}
+	return slugs
+}
+
 func resolveSupportingEpisodes(root string, meta okf.CardMeta, epIndex map[string]Doc) []SupportingEpisode {
 	type epEntry struct {
 		slug     string
@@ -767,11 +867,16 @@ func resolveSupportingEpisodes(root string, meta okf.CardMeta, epIndex map[strin
 		return nil
 	}
 
-	var r *os.Root
 	if epIndex == nil && strings.TrimSpace(root) != "" {
-		if opened, err := fsutil.OpenRoot(root); err == nil {
-			r = opened
-			defer func() { _ = r.Close() }()
+		names := make([]string, 0, len(ordered))
+		for _, entry := range ordered {
+			names = append(names, entry.slug+".md")
+		}
+		if loaded, err := loadDocsByNames(filepath.Join(root, "episodes"), names, true); err == nil {
+			epIndex = make(map[string]Doc, len(loaded))
+			for _, ep := range loaded {
+				epIndex[ep.Slug] = ep
+			}
 		}
 	}
 
@@ -784,16 +889,6 @@ func resolveSupportingEpisodes(root string, meta okf.CardMeta, epIndex map[strin
 				exists = true
 				if t := strings.TrimSpace(doc.Meta.Title); t != "" {
 					title = t
-				}
-			}
-		} else if r != nil {
-			epRel := filepath.Join("episodes", entry.slug+".md")
-			if data, err := r.ReadFile(epRel); err == nil {
-				exists = true
-				if epMeta, _, parseErr := okf.ParseFrontmatter(string(data)); parseErr == nil {
-					if t := strings.TrimSpace(epMeta.Title); t != "" {
-						title = t
-					}
 				}
 			}
 		}

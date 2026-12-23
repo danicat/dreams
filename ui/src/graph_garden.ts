@@ -1285,15 +1285,19 @@ const activeGraphDisposers = new WeakMap<HTMLElement, () => void>();
 export function attachGraphInteractions(
   container: HTMLElement,
   onSelect: (kind: string, id: string) => void
-): void {
+): () => void {
   const prevDispose = activeGraphDisposers.get(container);
   if (prevDispose) prevDispose();
 
   // Delegate directly to the 60 FPS 3D Interactive Spiral Galaxy engine when Cosmos canvas is mounted!
   if (container.querySelector('[data-cosmos-canvas]')) {
     const disposeCosmos = mountCosmos3D(container, onSelect);
-    activeGraphDisposers.set(container, disposeCosmos);
-    return;
+    const wrappedDispose = (): void => {
+      disposeCosmos();
+      activeGraphDisposers.delete(container);
+    };
+    activeGraphDisposers.set(container, wrappedDispose);
+    return wrappedDispose;
   }
 
   const controller = new AbortController();
@@ -1305,7 +1309,7 @@ export function attachGraphInteractions(
   const tooltip = container.querySelector<HTMLElement>('[data-graph-tooltip]');
   const zoomLabel = container.querySelector<HTMLElement>('[data-graph-zoom-label]');
 
-  if (!viewport || !svg || !stage) return;
+  if (!viewport || !svg || !stage) return () => {};
 
   const baseW = Number(svg.dataset.baseWidth) || 1860;
   const baseH = Number(svg.dataset.baseHeight) || 1180;
@@ -1318,6 +1322,7 @@ export function attachGraphInteractions(
   let targetTx = 0;
   let targetTy = 0;
   let rafId = 0;
+  let dragResetTimer = 0;
   const minScale = 0.5;
   const maxScale = 8.0;
 
@@ -1363,11 +1368,19 @@ export function attachGraphInteractions(
     rafId = window.requestAnimationFrame(tick);
   };
 
-  activeGraphDisposers.set(container, () => {
-    if (rafId) window.cancelAnimationFrame(rafId);
-    rafId = 0;
+  const dispose = (): void => {
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (dragResetTimer) {
+      window.clearTimeout(dragResetTimer);
+      dragResetTimer = 0;
+    }
     controller.abort();
-  });
+    activeGraphDisposers.delete(container);
+  };
+  activeGraphDisposers.set(container, dispose);
 
   const clientToSvgCoords = (clientX: number, clientY: number): Point => {
     const rect = svg.getBoundingClientRect();
@@ -1496,7 +1509,9 @@ export function attachGraphInteractions(
       // Ignore
     }
     if (dragged) {
-      window.setTimeout(() => {
+      if (dragResetTimer) window.clearTimeout(dragResetTimer);
+      dragResetTimer = window.setTimeout(() => {
+        dragResetTimer = 0;
         dragged = false;
       }, 30);
     }
@@ -1696,4 +1711,6 @@ export function attachGraphInteractions(
       { signal }
     );
   }
+
+  return dispose;
 }

@@ -89,7 +89,6 @@ func isolateSetupEnv(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("PLUGIN_DATA", "")
 	t.Setenv("PLUGIN_ROOT", "")
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
 	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
 	t.Setenv("GEMINI_API_KEY", "")
@@ -164,6 +163,21 @@ func TestCheckDiagnostics(t *testing.T) {
 	report := FormatCheckReport(res)
 	if strings.Contains(report, secretKey) || !strings.Contains(report, "1 root session(s)") {
 		t.Fatalf("unexpected report:\n%s", report)
+	}
+
+	// SkipSessionCount skips scanning brainDir transcripts while still checking BrainDirExists.
+	fastRes := Check(context.Background(), Config{
+		OKFDir:           okfDir,
+		BrainDir:         brainDir,
+		BinPath:          "/usr/local/bin/dreams",
+		DataDir:          dataDir,
+		Runner:           runner,
+		GOOS:             "linux",
+		HomeDir:          home,
+		SkipSessionCount: true,
+	})
+	if !fastRes.BrainDirExists || fastRes.RootSessionCount != 0 {
+		t.Fatalf("SkipSessionCount: BrainDirExists=%v RootSessionCount=%d, want true, 0", fastRes.BrainDirExists, fastRes.RootSessionCount)
 	}
 }
 
@@ -380,7 +394,6 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.1.3-darwin-arm64")
 
 	// 1. Standalone binary mode (no env, no launch.mjs near binPath) -> uses binPath directly.
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
 	t.Setenv("PLUGIN_ROOT", "")
 	standaloneBin := filepath.Join(t.TempDir(), "dreams")
 	prog, prefix := ResolveScheduleCommand(standaloneBin)
@@ -394,13 +407,12 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 		t.Fatalf("auto-discovered ResolveScheduleCommand = (%q, %v), want (%q, [%q])", prog, prefix, fakeNode, launchMJS)
 	}
 
-	// 3. Explicit DREAMS_PLUGIN_ROOT resolves launch.mjs even for unrelated binPath.
-	t.Setenv("DREAMS_PLUGIN_ROOT", pluginRoot)
-	t.Setenv("PLUGIN_ROOT", "${PLUGIN_ROOT}")
+	// 3. Explicit PLUGIN_ROOT resolves launch.mjs even for unrelated binPath.
+	t.Setenv("PLUGIN_ROOT", pluginRoot)
 	pluginData := t.TempDir()
 	t.Setenv("PLUGIN_DATA", pluginData)
 
-	// 3a. macOS launchd plist emits [node, launch.mjs, --okf-dir, okfDir, run], WorkingDirectory, PLUGIN_ROOT, and PLUGIN_DATA (without legacy DREAMS_PLUGIN_ROOT).
+	// 3a. macOS launchd plist emits [node, launch.mjs, --okf-dir, okfDir, run], WorkingDirectory, PLUGIN_ROOT, and PLUGIN_DATA.
 	home := t.TempDir()
 	okfDir := filepath.Join(home, ".agents", "dreams")
 	macRunner := &fakeRunner{}
@@ -440,23 +452,8 @@ func TestScheduleViaLaunchMJSAndStandalone(t *testing.T) {
 			t.Errorf("macOS plist missing %q:\n%s", want, plistStr)
 		}
 	}
-	if strings.Contains(plistStr, "DREAMS_PLUGIN_ROOT") {
-		t.Errorf("macOS plist should not emit legacy DREAMS_PLUGIN_ROOT:\n%s", plistStr)
-	}
 	if strings.Contains(plistStr, versionedBin) {
 		t.Errorf("macOS plist should reference launch.mjs instead of versioned binary %q:\n%s", versionedBin, plistStr)
-	}
-	// Custom *dream*.plist using launch.mjs is also discovered by discoverMacOSPlist.
-	customHome := t.TempDir()
-	customPlist := filepath.Join(customHome, "Library", "LaunchAgents", "custom.dreams.plist")
-	if err := os.MkdirAll(filepath.Dir(customPlist), 0o755); err != nil {
-		t.Fatalf("mkdir custom LaunchAgents: %v", err)
-	}
-	if err := os.WriteFile(customPlist, plistRaw, 0o600); err != nil {
-		t.Fatalf("write custom plist: %v", err)
-	}
-	if got := discoverMacOSPlist(customHome, "/nonexistent/new-dreams-v0.2.0"); got != customPlist {
-		t.Errorf("discoverMacOSPlist = %q, want %q", got, customPlist)
 	}
 
 	// 3b. Linux crontab quotes node, launch.mjs, and --data-dir before --okf-dir <okfDir> run.
@@ -533,7 +530,6 @@ func TestResolveScheduleCommandPrefersMCPAppKitNodeBin(t *testing.T) {
 	}
 	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.2.1-darwin-arm64")
 
-	t.Setenv("DREAMS_PLUGIN_ROOT", "")
 	t.Setenv("PLUGIN_ROOT", pluginRoot)
 	t.Setenv("MCP_APP_KIT_NODE_BIN", preferredNode)
 
@@ -565,7 +561,7 @@ func TestScheduleExplicitDataDirPropagation(t *testing.T) {
 	okfDir := filepath.Join(home, ".agents", "dreams")
 	binPath := "/usr/local/bin/dreams"
 
-	// 1. macOS launchd plist sets PLUGIN_DATA to explicit DataDir and omits DREAMS_PLUGIN_ROOT.
+	// 1. macOS launchd plist sets PLUGIN_DATA to explicit DataDir.
 	macRunner := &fakeRunner{}
 	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
 		Hour:    5,
@@ -589,9 +585,6 @@ func TestScheduleExplicitDataDirPropagation(t *testing.T) {
 	wantDataXML := "<key>PLUGIN_DATA</key>\n\t\t<string>" + xmlEscape(explicitDataDir) + "</string>"
 	if !strings.Contains(plistStr, wantDataXML) {
 		t.Errorf("macOS plist missing explicit PLUGIN_DATA %q:\n%s", wantDataXML, plistStr)
-	}
-	if strings.Contains(plistStr, "DREAMS_PLUGIN_ROOT") {
-		t.Errorf("macOS plist must not emit legacy DREAMS_PLUGIN_ROOT:\n%s", plistStr)
 	}
 	if strings.Contains(plistStr, "should-not-win") {
 		t.Errorf("macOS plist should prefer explicit DataDir over env PLUGIN_DATA:\n%s", plistStr)
@@ -712,9 +705,6 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		if !res.ScheduleConfigured || !res.ScheduleHealthy || res.ScheduleNeedsRepair || res.ScheduleExitCode != 0 || res.ScheduleHealthDetail != "Healthy" {
 			t.Errorf("healthy case got %+v", res)
 		}
-		if res.LegacyScheduleWarning != "" {
-			t.Errorf("unexpected legacy warning: %q", res.LegacyScheduleWarning)
-		}
 	}
 
 	// 2. Spawn failed + exit code 78 (EX_CONFIG).
@@ -781,31 +771,6 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 		})
 		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || !strings.Contains(res.ScheduleHealthDetail, "bin/launch.mjs") {
 			t.Errorf("stale direct-binary plist case got %+v", res)
-		}
-	}
-
-	// 5. Legacy dev.danicat.dream.plist warning alongside active managed plist.
-	{
-		home := t.TempDir()
-		writePlist(home, defaultLaunchLabel+".plist", []string{"/opt/homebrew/bin/node", launchMJS, "run"})
-		writePlist(home, "dev.danicat.dream.plist", []string{"/old/bin/dream", "run"})
-		runner := &fakeRunner{
-			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tlast exit code = 0\n}\n",
-		}
-		res := Check(context.Background(), Config{
-			OKFDir:  filepath.Join(home, ".agents", "dreams"),
-			BinPath: versionedBin,
-			DataDir: t.TempDir(),
-			Runner:  runner,
-			GOOS:    "darwin",
-			HomeDir: home,
-			UID:     501,
-		})
-		if !res.ScheduleHealthy {
-			t.Errorf("expected primary schedule healthy, got %+v", res)
-		}
-		if !strings.Contains(res.LegacyScheduleWarning, "dev.danicat.dream.plist") {
-			t.Errorf("expected LegacyScheduleWarning for dev.danicat.dream.plist, got %q", res.LegacyScheduleWarning)
 		}
 	}
 }

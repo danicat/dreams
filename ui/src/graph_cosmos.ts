@@ -1964,6 +1964,10 @@ export function mountCosmos3D(
     }
     resizeObserver.disconnect();
     controller.abort();
+    cosmosPayloadRegistry.delete(cosmosId);
+    sprites.clear();
+    canvas.width = 0;
+    canvas.height = 0;
   };
 
   const resizeObserver = new ResizeObserver(() => resize());

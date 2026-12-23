@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +38,6 @@ import (
 const (
 	scheduleTimeout        = 30 * time.Second
 	defaultLaunchLabel     = "com.antigravity.dreams"
-	legacyLaunchPlistName  = "dev.danicat.dream.plist"
 	defaultWindowsTaskName = "AntigravityDreams"
 	crontabMarker          = "# antigravity-dreams"
 )
@@ -68,15 +66,16 @@ func (execRunner) Run(ctx context.Context, stdin string, name string, args ...st
 
 // Config configures a setup diagnostic check.
 type Config struct {
-	OKFDir    string
-	BrainDir  string
-	BinPath   string
-	DataDir   string
-	AuthStore *auth.Store
-	Runner    CmdRunner
-	GOOS      string
-	HomeDir   string
-	UID       int
+	OKFDir           string
+	BrainDir         string
+	BinPath          string
+	DataDir          string
+	AuthStore        *auth.Store
+	Runner           CmdRunner
+	GOOS             string
+	HomeDir          string
+	UID              int
+	SkipSessionCount bool
 }
 
 // CheckResult holds structured setup diagnostics shared by `dreams setup --check`
@@ -99,9 +98,8 @@ type CheckResult struct {
 	ScheduleBackend       string      `json:"schedule_backend"`
 	ScheduleHealthy       bool        `json:"schedule_healthy"`
 	ScheduleExitCode      int         `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair   bool        `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail  string      `json:"schedule_health_detail,omitempty"`
-	LegacyScheduleWarning string      `json:"legacy_schedule_warning,omitempty"`
+	ScheduleNeedsRepair  bool   `json:"schedule_needs_repair,omitempty"`
+	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
 }
 
 // ScheduleOptions configures InstallScheduleWith / UninstallScheduleWith.
@@ -157,8 +155,10 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	if cfg.BrainDir != "" {
 		if st, err := os.Stat(cfg.BrainDir); err == nil && st.IsDir() {
 			brainExists = true
-			if found, err := transcript.DiscoverRootTranscripts(cfg.BrainDir, nil, nil); err == nil {
-				rootSessions = len(found)
+			if !cfg.SkipSessionCount {
+				if found, err := transcript.DiscoverRootTranscripts(cfg.BrainDir, nil, nil); err == nil {
+					rootSessions = len(found)
+				}
 			}
 		}
 	}
@@ -180,7 +180,6 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	schedExitCode := 0
 	schedNeedsRepair := false
 	schedHealthDetail := ""
-	legacyWarning := ""
 
 	uid := cfg.UID
 	if uid <= 0 {
@@ -190,20 +189,14 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 	switch goos {
 	case "darwin":
 		backend = "launchd"
-		if found := discoverMacOSPlist(home, binPath); found != "" {
+		if plistPath := managedMacOSPlistPath(home); isRegularFile(plistPath) {
 			schedConfigured = true
-			schedStatus = fmt.Sprintf("configured (%s)", filepath.Base(found))
-			schedPath = found
-			if h, m, ok := parsePlistScheduleTime(found); ok {
+			schedStatus = fmt.Sprintf("configured (%s)", filepath.Base(plistPath))
+			schedPath = plistPath
+			if h, m, ok := parsePlistScheduleTime(plistPath); ok {
 				schedHour, schedMinute = h, m
 			}
-			schedHealthy, schedExitCode, schedNeedsRepair, schedHealthDetail = checkMacOSScheduleHealth(ctx, runner, uid, found, binPath)
-		}
-		if home != "" {
-			legacyPlist := filepath.Join(home, "Library", "LaunchAgents", legacyLaunchPlistName)
-			if isRegularFile(legacyPlist) && (schedPath == "" || filepath.Clean(legacyPlist) != filepath.Clean(schedPath)) {
-				legacyWarning = "Legacy schedule dev.danicat.dream.plist is still present in ~/Library/LaunchAgents and may log errors nightly."
-			}
+			schedHealthy, schedExitCode, schedNeedsRepair, schedHealthDetail = checkMacOSScheduleHealth(ctx, runner, uid, plistPath, binPath)
 		}
 	case "windows":
 		backend = "schtasks"
@@ -259,9 +252,8 @@ func Check(ctx context.Context, cfg Config) CheckResult {
 		ScheduleBackend:       backend,
 		ScheduleHealthy:       schedHealthy,
 		ScheduleExitCode:      schedExitCode,
-		ScheduleNeedsRepair:   schedNeedsRepair,
-		ScheduleHealthDetail:  schedHealthDetail,
-		LegacyScheduleWarning: legacyWarning,
+		ScheduleNeedsRepair:  schedNeedsRepair,
+		ScheduleHealthDetail: schedHealthDetail,
 	}
 }
 
@@ -289,9 +281,6 @@ func FormatCheckReport(res CheckResult) string {
 	}
 	if res.ScheduleConfigured && !res.ScheduleHealthy && res.ScheduleHealthDetail != "" {
 		lines = append(lines, fmt.Sprintf("  Schedule health:  NEEDS REPAIR (%s)", res.ScheduleHealthDetail))
-	}
-	if res.LegacyScheduleWarning != "" {
-		lines = append(lines, fmt.Sprintf("  Legacy schedule:  WARNING (%s)", res.LegacyScheduleWarning))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -400,7 +389,7 @@ func UninstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, e
 
 	switch goos {
 	case "darwin":
-		return uninstallMacOSSchedule(ctx, runner, home, opts.UID, opts.BinPath)
+		return uninstallMacOSSchedule(ctx, runner, home, opts.UID)
 	case "windows":
 		return uninstallWindowsSchedule(ctx, runner)
 	default:
@@ -416,11 +405,8 @@ func installMacOSSchedule(
 	hour, minute int,
 	okfDir, binPath, dataDir string,
 ) (string, error) {
-	plistPath := discoverMacOSPlist(home, binPath)
-	if plistPath == "" {
-		plistPath = filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
-	}
-	label := strings.TrimSuffix(filepath.Base(plistPath), ".plist")
+	plistPath := managedMacOSPlistPath(home)
+	label := defaultLaunchLabel
 
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return "", fmt.Errorf("create LaunchAgents directory: %w", err)
@@ -454,11 +440,8 @@ func installMacOSSchedule(
 	return fmt.Sprintf("Installed launchd schedule `%s` at %02d:%02d -> %s", label, hour, minute, plistPath), nil
 }
 
-func uninstallMacOSSchedule(ctx context.Context, runner CmdRunner, home string, uid int, binPath string) (string, error) {
-	plistPath := discoverMacOSPlist(home, binPath)
-	if plistPath == "" {
-		plistPath = filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
-	}
+func uninstallMacOSSchedule(ctx context.Context, runner CmdRunner, home string, uid int) (string, error) {
+	plistPath := managedMacOSPlistPath(home)
 	if _, err := os.Stat(plistPath); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Sprintf("No managed launchd plist found at %s", plistPath), nil
@@ -486,12 +469,10 @@ func isRegularFile(p string) bool {
 }
 
 func resolveLaunchMJS(binPath string) (launchMJS, pluginRoot string) {
-	for _, envName := range []string{"DREAMS_PLUGIN_ROOT", "PLUGIN_ROOT"} {
-		if root := cleanEnv(envName); root != "" {
-			cand := filepath.Join(root, "bin", "launch.mjs")
-			if isRegularFile(cand) {
-				return cand, root
-			}
+	if root := cleanEnv("PLUGIN_ROOT"); root != "" {
+		cand := filepath.Join(root, "bin", "launch.mjs")
+		if isRegularFile(cand) {
+			return cand, root
 		}
 	}
 	if strings.TrimSpace(binPath) != "" {
@@ -592,35 +573,11 @@ func uninstallCrontabSchedule(ctx context.Context, runner CmdRunner) (string, er
 	return "Removed antigravity-dreams entry from user crontab.", nil
 }
 
-func discoverMacOSPlist(home, binPath string) string {
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	st, err := os.Stat(agentsDir)
-	if err != nil || !st.IsDir() {
+func managedMacOSPlistPath(home string) string {
+	if strings.TrimSpace(home) == "" {
 		return ""
 	}
-	defaultPlist := filepath.Join(agentsDir, defaultLaunchLabel+".plist")
-	if info, err := os.Stat(defaultPlist); err == nil && !info.IsDir() {
-		return defaultPlist
-	}
-	matches, err := filepath.Glob(filepath.Join(agentsDir, "*dream*.plist"))
-	if err != nil {
-		return ""
-	}
-	sort.Strings(matches)
-	launchMJS, _ := resolveLaunchMJS(binPath)
-	for _, p := range matches {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		content := string(data)
-		if (binPath != "" && strings.Contains(content, binPath)) ||
-			(launchMJS != "" && strings.Contains(content, launchMJS)) ||
-			strings.Contains(content, "launch.mjs") {
-			return p
-		}
-	}
-	return ""
+	return filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
 }
 
 func renderLaunchdPlist(label, binPath, okfDir, dataDir, home string, hour, minute int) ([]byte, error) {

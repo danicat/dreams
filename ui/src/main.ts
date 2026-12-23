@@ -272,7 +272,6 @@ interface AppConfigInfo {
   schedule_exit_code?: number;
   schedule_needs_repair?: boolean;
   schedule_health_detail?: string;
-  legacy_schedule_warning?: string;
   last_run_at?: string;
   last_run_status?: string;
   last_run_step?: string;
@@ -297,7 +296,6 @@ interface SetScheduleResult {
   schedule_exit_code?: number;
   schedule_needs_repair?: boolean;
   schedule_health_detail?: string;
-  legacy_schedule_warning?: string;
   last_run_at?: string;
   last_run_status?: string;
   last_run_step?: string;
@@ -465,6 +463,10 @@ const state = {
   territoryFilter: '',
   pendingCard: '',
   cards: [] as CardSummary[],
+  cardsByKind: {} as Partial<Record<MemoryKind, CardSummary[]>>,
+  cardsTerritoryKey: '',
+  statsLoaded: false,
+  skillDraftsLoaded: false,
   selectedCard: null as CardDetail | null,
   selectedRelPath: '',
   detailReturnStack: [] as DetailReturnEntry[],
@@ -503,7 +505,6 @@ const state = {
   scheduleHour: 3,
   scheduleMinute: 0,
   scheduleBusy: false,
-  dismissedLegacyWarning: '',
   loading: false,
   pollTimer: 0 as number | undefined,
   lastViewKey: '',
@@ -877,7 +878,6 @@ settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
 
 const schedHealthBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
-const legacySchedBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
 
 function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
   if (!payload || typeof payload !== 'object') {
@@ -1047,17 +1047,58 @@ async function loadLiveModels(): Promise<void> {
   }
 }
 
-async function loadMemoryGraph(): Promise<void> {
+let activeGraphDispose: (() => void) | null = null;
+let graphLoadSeq = 0;
+let memoryLoadSeq = 0;
+
+function invalidateMemoryCaches(): void {
+  state.cardsByKind = {};
+  state.memoryGraph = null;
+  state.statsLoaded = false;
+}
+
+function disposeActiveGraph(): void {
+  if (activeGraphDispose) {
+    const dispose = activeGraphDispose;
+    activeGraphDispose = null;
+    dispose();
+  }
+}
+
+function isAtlasGraphView(): boolean {
+  return (
+    state.tab === 'atlas' &&
+    !state.graveyardMode &&
+    !state.selectedRelPath &&
+    state.memoryViewMode !== 'list'
+  );
+}
+
+async function loadMemoryGraph(opts?: { force?: boolean }): Promise<void> {
+  if (!connected || !isAtlasGraphView()) return;
+  if (!opts?.force && state.memoryGraph) {
+    state.graphLoading = false;
+    render();
+    return;
+  }
+  const reqSeq = ++graphLoadSeq;
   state.graphLoading = true;
   render();
   try {
     const data = await callTool<MemoryGraphData>('app_get_memory_graph');
+    if (reqSeq !== graphLoadSeq || !isAtlasGraphView()) return;
     state.memoryGraph = data;
   } catch (err) {
-    showToast(`Failed to load memory graph: ${errorText(err)}`);
+    if (reqSeq === graphLoadSeq && isAtlasGraphView()) {
+      showToast(`Failed to load memory graph: ${errorText(err)}`);
+    }
   } finally {
-    state.graphLoading = false;
-    render();
+    if (reqSeq === graphLoadSeq) {
+      state.graphLoading = false;
+      if (isAtlasGraphView()) {
+        render();
+      }
+    }
   }
 }
 
@@ -1208,7 +1249,6 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
       if (res?.schedule_exit_code !== undefined) state.appConfig.schedule_exit_code = res.schedule_exit_code;
       if (res?.schedule_needs_repair !== undefined) state.appConfig.schedule_needs_repair = res.schedule_needs_repair;
       if (res?.schedule_health_detail !== undefined) state.appConfig.schedule_health_detail = res.schedule_health_detail;
-      if (res?.legacy_schedule_warning !== undefined) state.appConfig.legacy_schedule_warning = res.legacy_schedule_warning;
     }
     await loadAppConfig();
     showToast(
@@ -1268,24 +1308,28 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-async function loadRoutine(): Promise<void> {
+async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
   if (!connected) return;
+  const background = Boolean(opts?.background);
   try {
+    const needDrafts = !background && !state.skillDraftsLoaded;
     const [routineData, appCfgData, draftsData] = await Promise.all([
       callTool<{
         pipeline?: PipelineConfig;
         run_state?: RunState;
         default_prompts?: Record<string, string>;
       }>('app_get_routine').catch((err) => {
-        showToast(`Failed to load routine: ${errorText(err)}`);
+        if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
         return null;
       }),
       callTool<AppConfigInfo>('app_get_app_config').catch((err) => {
-        showToast(`Failed to load app config: ${errorText(err)}`);
+        if (!background) showToast(`Failed to load app config: ${errorText(err)}`);
         return null;
       }),
-      callTool<SkillDraftsPayload>('app_list_skill_drafts').catch(() => null),
-      isAuthGreen() ? loadLiveModels() : Promise.resolve(),
+      needDrafts
+        ? callTool<SkillDraftsPayload>('app_list_skill_drafts').catch(() => null)
+        : Promise.resolve(null),
+      pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running'),
     ]);
     if (routineData?.pipeline) {
       state.pipeline = routineData.pipeline;
@@ -1303,46 +1347,46 @@ async function loadRoutine(): Promise<void> {
     if (draftsData) {
       applySkillDraftsPayload(draftsData);
     }
-    await pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running');
   } catch (err) {
-    showToast(`Failed to load routine: ${errorText(err)}`);
+    if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
   }
-  render();
+  if (state.tab === 'routine') {
+    render();
+  } else {
+    renderHeader();
+    syncScheduleBanners(appMainEl);
+  }
 }
 
 async function hydrateWorkspaceData(): Promise<void> {
   if (!connected) return;
-  await loadRoutine();
   if (isMemoryTab(state.tab)) {
-    await loadMemoryAndStats();
+    const primary = isAtlasGraphView() ? loadMemoryGraph() : loadMemoryAndStats();
+    const bgDrafts = loadSkillDrafts();
+    const bgRoutine = loadRoutine({ background: true });
+    await primary;
     if (state.pendingCard) {
       const cardPath = state.pendingCard;
       state.pendingCard = '';
       await openCard(cardPath);
     }
+    void Promise.all([bgDrafts, bgRoutine]);
   } else if (state.tab === 'skills') {
-    await loadSkillDrafts();
+    const primary = loadSkillDrafts();
+    void loadRoutine({ background: true });
+    await primary;
+  } else {
+    await loadRoutine();
   }
 }
 
 async function bootHydration(): Promise<void> {
   if (!connected) return;
-  try {
-    const res = await callAppTool('app_get_settings');
-    if (!res.isError) {
-      const payload = extractPayload<ServerSettingsPayload>(res);
-      if (payload) {
-        applyServerSettings(payload);
-      }
-    }
-  } catch {
-    // Non-blocking: read-only workspace data still hydrates cleanly.
-  }
   if (!state.bootstrapped) {
     state.bootstrapped = true;
     state.lastOpenSignature = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.territoryFilter}|${state.pendingCard}`;
   }
-  await hydrateWorkspaceData();
+  await Promise.all([refreshAuthSettingsSilent(), hydrateWorkspaceData()]);
 }
 
 function applySkillDraftsPayload(data: SkillDraftsPayload): void {
@@ -1351,6 +1395,7 @@ function applySkillDraftsPayload(data: SkillDraftsPayload): void {
   state.skillPromptCustom = data.prompt || '';
   state.skillPromptDefault = data.default_prompt || '';
   state.skillPromptEditor = state.skillPromptCustom || state.skillPromptDefault;
+  state.skillDraftsLoaded = true;
 }
 
 async function loadSkillDrafts(): Promise<void> {
@@ -1362,7 +1407,11 @@ async function loadSkillDrafts(): Promise<void> {
   } catch (err) {
     showToast(`Failed to load skill drafts: ${errorText(err)}`);
   }
-  render();
+  if (state.tab === 'skills') {
+    render();
+  } else {
+    renderHeader();
+  }
 }
 
 async function saveRoutineEager(): Promise<void> {
@@ -1535,9 +1584,10 @@ async function pollRunStatusOnce(discover = false): Promise<void> {
     if (st.status !== 'running') {
       stopRunPolling();
       if (wasRunning) {
+        invalidateMemoryCaches();
         await loadRoutine();
         if (isMemoryTab(state.tab)) {
-          await loadMemoryAndStats();
+          await loadMemoryAndStats({ forceStats: true });
         }
       } else {
         render();
@@ -1623,29 +1673,55 @@ function patchLiveRunDOM(): void {
   });
 }
 
-async function loadMemoryAndStats(): Promise<void> {
+async function loadMemoryAndStats(opts?: {
+  silent?: boolean;
+  forceStats?: boolean;
+}): Promise<void> {
   if (!connected) return;
   const kind = activeMemoryKind();
-  state.loading = true;
-  render();
+  const territory = state.territoryFilter;
+  if (state.cardsTerritoryKey !== territory) {
+    state.cardsByKind = {};
+    state.cardsTerritoryKey = territory;
+  }
+  const reqSeq = ++memoryLoadSeq;
+  const silent = Boolean(opts?.silent);
+  if (!silent) {
+    state.loading = true;
+    render();
+  }
   try {
+    const needStats = !state.statsLoaded || Boolean(opts?.forceStats);
     const [memRes, statsRes] = await Promise.all([
       callTool<{ cards?: CardSummary[] }>('app_list_memory', {
         kind,
-        territory: state.territoryFilter,
+        territory,
         limit: 100,
       }),
-      callTool<StatsSummary>('app_get_stats', { days: 30, harvest: false }),
+      needStats
+        ? callTool<StatsSummary>('app_get_stats', { days: 30, harvest: false })
+        : Promise.resolve(null),
     ]);
-    if (activeMemoryKind() === kind) {
-      state.cards = memRes?.cards || [];
+    const loadedCards = memRes?.cards || [];
+    if (state.cardsTerritoryKey === territory) {
+      state.cardsByKind[kind] = loadedCards;
     }
-    state.stats = statsRes || null;
+    if (needStats && statsRes) {
+      state.stats = statsRes;
+      state.statsLoaded = true;
+    }
+    if (reqSeq === memoryLoadSeq && activeMemoryKind() === kind) {
+      state.cards = loadedCards;
+    }
   } catch (err) {
-    showToast(`Failed to load memory: ${errorText(err)}`);
+    if (reqSeq === memoryLoadSeq) {
+      showToast(`Failed to load memory: ${errorText(err)}`);
+    }
   } finally {
-    state.loading = false;
-    render();
+    if (reqSeq === memoryLoadSeq) {
+      state.loading = false;
+      render();
+    }
   }
 }
 
@@ -1691,7 +1767,8 @@ async function combineSelectedInsights(): Promise<void> {
     showToast(
       `Combined into "${res?.title || res?.slug || 'new insight'}" (${archivedCount} moved to Graveyard)`,
     );
-    await loadMemoryAndStats();
+    invalidateMemoryCaches();
+    await loadMemoryAndStats({ forceStats: true });
     if (res?.rel_path) {
       await openCard(res.rel_path);
     }
@@ -1782,7 +1859,8 @@ async function reviveCard(slug: string): Promise<void> {
     state.selectedCard = null;
     state.selectedRelPath = '';
     state.confirmDeleteRel = '';
-    await loadMemoryAndStats();
+    invalidateMemoryCaches();
+    await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
     showToast(`Revive failed: ${errorText(err)}`);
   }
@@ -1799,7 +1877,8 @@ async function deleteCard(relPath: string): Promise<void> {
     }
     state.confirmDeleteRel = '';
     showToast(isGraveyard ? 'Deleted forever' : 'Moved to graveyard');
-    await loadMemoryAndStats();
+    invalidateMemoryCaches();
+    await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
     showToast(`Delete failed: ${errorText(err)}`);
   }
@@ -1814,7 +1893,8 @@ async function deleteAllInCurrentLayer(): Promise<void> {
     state.detailReturnStack = [];
     state.confirmDeleteAllKind = '';
     showToast(kind === 'graveyard' ? 'Graveyard emptied' : `Moved all ${kind} to graveyard`);
-    await loadMemoryAndStats();
+    invalidateMemoryCaches();
+    await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
     showToast(`Delete all failed: ${errorText(err)}`);
   }
@@ -2053,6 +2133,11 @@ let skillsBadgeEl: HTMLSpanElement | null = null;
 
 function switchTab(nextTab: ActiveTab): void {
   const wasSame = state.tab === nextTab;
+  if (nextTab !== 'atlas' || !wasSame) {
+    graphLoadSeq++;
+    state.graphLoading = false;
+    disposeActiveGraph();
+  }
   if (isMemoryTab(nextTab)) {
     state.graveyardMode = false;
     state.selectedRelPath = '';
@@ -2071,15 +2156,29 @@ function switchTab(nextTab: ActiveTab): void {
     state.digDeeperResultPath = '';
   }
   state.tab = nextTab;
+  const cachedMemory =
+    isMemoryTab(nextTab) &&
+    !isAtlasGraphView() &&
+    state.cardsTerritoryKey === state.territoryFilter
+      ? state.cardsByKind[activeMemoryKind()]
+      : undefined;
+  if (cachedMemory) {
+    state.cards = cachedMemory;
+    state.loading = false;
+  } else if (isMemoryTab(nextTab) && !isAtlasGraphView()) {
+    state.cards = [];
+  }
   render();
   if (!connected) return;
   if (isMemoryTab(nextTab)) {
-    if (state.memoryViewMode !== 'list') {
+    if (isAtlasGraphView()) {
       void loadMemoryGraph();
     } else {
-      void loadMemoryAndStats();
+      void loadMemoryAndStats({ silent: Boolean(cachedMemory) });
     }
-    void loadSkillDrafts();
+    if (!state.skillDraftsLoaded) {
+      void loadSkillDrafts();
+    }
   } else if (nextTab === 'skills') {
     void loadSkillDrafts();
   } else {
@@ -2128,11 +2227,12 @@ function initHeader(): void {
       render();
       return;
     }
+    invalidateMemoryCaches();
     if (state.tab === 'routine') {
       void loadRoutine();
     } else if (isMemoryTab(state.tab)) {
-      if (state.memoryViewMode !== 'list') void loadMemoryGraph();
-      else void loadMemoryAndStats();
+      if (isAtlasGraphView()) void loadMemoryGraph({ force: true });
+      else void loadMemoryAndStats({ forceStats: true });
       void loadSkillDrafts();
     } else {
       void loadSkillDrafts();
@@ -2175,19 +2275,20 @@ function render(): void {
 }
 
 function renderMain(): void {
-  const viewKey = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.memoryViewMode}`;
+  disposeActiveGraph();
+  const atlasGraph = isAtlasGraphView();
+  const viewKey = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.tab === 'atlas' ? state.memoryViewMode : 'list'}`;
   const prevCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
   const prevScrollTop = prevCanvas ? prevCanvas.scrollTop : 0;
   const sameView = state.lastViewKey === viewKey;
   state.lastViewKey = viewKey;
 
   const isRunning = state.runState?.status === 'running';
-  const memTab = isMemoryTab(state.tab);
 
   appMainEl.innerHTML = `
     ${renderStrip(isRunning)}
 
-    <main class="dr-canvas ${memTab && !state.selectedRelPath && state.memoryViewMode !== 'list' ? 'is-graph' : ''}">
+    <main class="dr-canvas ${atlasGraph ? 'is-graph' : ''}">
       ${
         state.tab === 'routine'
           ? renderRoutineTab(isRunning)
@@ -2245,15 +2346,18 @@ function renderStrip(isRunning: boolean): string {
       ? 'Confirm move all?'
       : 'Move all to graveyard';
 
-  const viewSwitcher = `
-    <div class="dr-tabs" role="group" aria-label="Memory view mode">
-      <button type="button" class="dr-tab" data-action="view-mode" data-mode="list" aria-pressed="${state.memoryViewMode === 'list'}">List</button>
-      <button type="button" class="dr-tab" data-action="view-mode" data-mode="garden" aria-pressed="${state.memoryViewMode === 'garden'}">Tree</button>
-      <button type="button" class="dr-tab" data-action="view-mode" data-mode="cosmos" aria-pressed="${state.memoryViewMode === 'cosmos'}">Cosmos</button>
+  const isAtlasTab = state.tab === 'atlas';
+  const viewSwitcher = isAtlasTab
+    ? `
+    <div class="dr-tabs" role="group" aria-label="Atlas view mode">
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="list" aria-pressed="${!isGraveyard && state.memoryViewMode === 'list'}">List</button>
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="garden" aria-pressed="${!isGraveyard && state.memoryViewMode === 'garden'}">Tree</button>
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="cosmos" aria-pressed="${!isGraveyard && state.memoryViewMode === 'cosmos'}">Cosmos</button>
     </div>
-  `;
+  `
+    : '';
 
-  if (state.memoryViewMode !== 'list') {
+  if (isAtlasGraphView()) {
     return `
       <div class="dr-strip">
         ${viewSwitcher}
@@ -2330,11 +2434,9 @@ function syncScheduleBanners(root: HTMLElement): void {
   const slot = root.querySelector<HTMLElement>('#dr-sched-banners-slot');
   if (!slot) {
     schedHealthBanner.hide();
-    legacySchedBanner.hide();
     return;
   }
   slot.appendChild(schedHealthBanner.element);
-  slot.appendChild(legacySchedBanner.element);
 
   const cfg = state.appConfig;
   const scheduled = isScheduleEnabled(cfg);
@@ -2371,22 +2473,7 @@ function syncScheduleBanners(root: HTMLElement): void {
     schedHealthBanner.hide();
   }
 
-  const legacyWarning = cfg?.legacy_schedule_warning?.trim() || '';
-  if (legacyWarning && legacyWarning !== state.dismissedLegacyWarning) {
-    legacySchedBanner.show({
-      tone: 'warning',
-      dismissible: true,
-      message: legacyWarning,
-      onDismiss: () => {
-        state.dismissedLegacyWarning = legacyWarning;
-        slot.hidden = !schedHealthBanner.isVisible() && !legacySchedBanner.isVisible();
-      },
-    });
-  } else {
-    legacySchedBanner.hide();
-  }
-
-  slot.hidden = !schedHealthBanner.isVisible() && !legacySchedBanner.isVisible();
+  slot.hidden = !schedHealthBanner.isVisible();
 }
 
 function renderNightlyScheduleBar(isRunning: boolean): string {
@@ -2869,7 +2956,7 @@ function renderMemoryTab(): string {
     return renderCardDetailScreen();
   }
 
-  if (state.memoryViewMode !== 'list') {
+  if (isAtlasGraphView()) {
     if (state.graphLoading || !state.memoryGraph) {
       const label = state.memoryViewMode === 'garden' ? 'tree' : 'cosmos';
       return `<div class="dr-empty">${connected ? `Loading ${label} view...` : `Open Dreams inside an MCP host to view the memory ${label}.`}</div>`;
@@ -3406,7 +3493,7 @@ function renderSelectionBar(): string {
     !isMemoryTab(state.tab) ||
     state.graveyardMode ||
     state.selectedRelPath ||
-    state.memoryViewMode !== 'list' ||
+    isAtlasGraphView() ||
     state.selectedCardPaths.length === 0
   ) {
     return '';
@@ -3568,24 +3655,39 @@ function bindEvents(root: HTMLElement): void {
 
   root.querySelectorAll<HTMLButtonElement>('[data-action="view-mode"]').forEach((el) => {
     el.addEventListener('click', () => {
+      if (state.tab !== 'atlas') return;
       const mode = (el.dataset.mode as MemoryViewMode) || 'list';
+      state.graveyardMode = false;
       state.memoryViewMode = mode;
       state.selectedRelPath = '';
       state.selectedCard = null;
       state.detailReturnStack = [];
+      graphLoadSeq++;
+      state.graphLoading = false;
+      disposeActiveGraph();
+      const cachedAtlas =
+        mode === 'list' && state.cardsTerritoryKey === state.territoryFilter
+          ? state.cardsByKind.atlas
+          : undefined;
+      if (cachedAtlas) {
+        state.cards = cachedAtlas;
+        state.loading = false;
+      }
       render();
       if (!connected) return;
       if (mode !== 'list') {
-        void loadMemoryGraph();
+        if (!state.memoryGraph) {
+          void loadMemoryGraph();
+        }
       } else {
-        void loadMemoryAndStats();
+        void loadMemoryAndStats({ silent: Boolean(cachedAtlas) });
       }
     });
   });
 
   const graphHost = root.querySelector<HTMLElement>('#dr-graph-host');
-  if (graphHost) {
-    attachGraphInteractions(graphHost, (kind, id) => {
+  if (graphHost && isAtlasGraphView()) {
+    activeGraphDispose = attachGraphInteractions(graphHost, (kind, id) => {
       state.detailReturnStack = [];
       if (kind === 'skill') {
         const draft = state.skillDrafts.find((d) => d.slug === id || d.schema_slug === id);
@@ -3700,6 +3802,9 @@ function bindEvents(root: HTMLElement): void {
       const step = stepById(id);
       state.editingStepId = id;
       state.stagePromptDraft = step?.prompt || state.defaultPrompts[id] || '';
+      if (connected && isAuthGreen() && state.liveModels.length === 0) {
+        void loadLiveModels();
+      }
       render();
     });
   });
@@ -4037,11 +4142,13 @@ function bindEvents(root: HTMLElement): void {
 
 app.onteardown = async () => {
   stopRunPolling();
+  disposeActiveGraph();
   return {};
 };
 
 window.addEventListener('beforeunload', () => {
   stopRunPolling();
+  disposeActiveGraph();
 });
 
 async function boot(): Promise<void> {

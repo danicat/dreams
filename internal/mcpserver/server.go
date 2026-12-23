@@ -495,9 +495,8 @@ type SetScheduleOutput struct {
 	SchedulePath          string `json:"schedule_path,omitempty"`
 	ScheduleHealthy       bool   `json:"schedule_healthy"`
 	ScheduleExitCode      int    `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair   bool   `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail  string `json:"schedule_health_detail,omitempty"`
-	LegacyScheduleWarning string `json:"legacy_schedule_warning,omitempty"`
+	ScheduleNeedsRepair  bool   `json:"schedule_needs_repair,omitempty"`
+	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
 }
 
 // SaveSettingsInput updates non-secret app preferences in ${PLUGIN_DATA}/settings.json
@@ -609,10 +608,9 @@ type AppConfigOutput struct {
 	ScheduleBackend       string              `json:"schedule_backend"`
 	ScheduleHealthy       bool                `json:"schedule_healthy"`
 	ScheduleExitCode      int                 `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair   bool                `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail  string              `json:"schedule_health_detail,omitempty"`
-	LegacyScheduleWarning string              `json:"legacy_schedule_warning,omitempty"`
-	LastRunAt             string              `json:"last_run_at,omitempty"`
+	ScheduleNeedsRepair  bool                `json:"schedule_needs_repair,omitempty"`
+	ScheduleHealthDetail string              `json:"schedule_health_detail,omitempty"`
+	LastRunAt            string              `json:"last_run_at,omitempty"`
 	LastRunStatus         string              `json:"last_run_status,omitempty"`
 	LastRunStep           string              `json:"last_run_step,omitempty"`
 	LastRunSummary        string              `json:"last_run_summary,omitempty"`
@@ -1404,12 +1402,13 @@ func (s *Server) resolveLastRunFreshness() (at, status, step, summary string) {
 
 func (s *Server) buildAppConfigOutput(ctx context.Context) (AppConfigOutput, error) {
 	res := setup.Check(ctx, setup.Config{
-		OKFDir:    s.cfg.OKFDir,
-		BrainDir:  s.cfg.BrainDir,
-		BinPath:   s.cfg.BinPath,
-		DataDir:   s.cfg.DataDir,
-		AuthStore: s.authStore,
-		Runner:    s.cfg.CmdRunner,
+		OKFDir:           s.cfg.OKFDir,
+		BrainDir:         s.cfg.BrainDir,
+		BinPath:          s.cfg.BinPath,
+		DataDir:          s.cfg.DataDir,
+		AuthStore:        s.authStore,
+		Runner:           s.cfg.CmdRunner,
+		SkipSessionCount: true,
 	})
 	rc, err := s.loadEffectiveConfig()
 	if err != nil {
@@ -1437,10 +1436,9 @@ func (s *Server) buildAppConfigOutput(ctx context.Context) (AppConfigOutput, err
 		ScheduleBackend:       res.ScheduleBackend,
 		ScheduleHealthy:       res.ScheduleHealthy,
 		ScheduleExitCode:      res.ScheduleExitCode,
-		ScheduleNeedsRepair:   res.ScheduleNeedsRepair,
-		ScheduleHealthDetail:  res.ScheduleHealthDetail,
-		LegacyScheduleWarning: res.LegacyScheduleWarning,
-		LastRunAt:             lastRunAt,
+		ScheduleNeedsRepair:  res.ScheduleNeedsRepair,
+		ScheduleHealthDetail: res.ScheduleHealthDetail,
+		LastRunAt:            lastRunAt,
 		LastRunStatus:         lastRunStatus,
 		LastRunStep:           lastRunStep,
 		LastRunSummary:        lastRunSummary,
@@ -1917,12 +1915,13 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 
 	res := setup.Check(ctx, setup.Config{
-		OKFDir:    s.cfg.OKFDir,
-		BrainDir:  s.cfg.BrainDir,
-		BinPath:   binPath,
-		DataDir:   s.cfg.DataDir,
-		AuthStore: s.authStore,
-		Runner:    s.cfg.CmdRunner,
+		OKFDir:           s.cfg.OKFDir,
+		BrainDir:         s.cfg.BrainDir,
+		BinPath:          binPath,
+		DataDir:          s.cfg.DataDir,
+		AuthStore:        s.authStore,
+		Runner:           s.cfg.CmdRunner,
+		SkipSessionCount: true,
 	})
 	configured := res.ScheduleConfigured
 	schedHour := res.ScheduleHour
@@ -1948,9 +1947,8 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 		SchedulePath:          res.SchedulePath,
 		ScheduleHealthy:       schedHealthy,
 		ScheduleExitCode:      res.ScheduleExitCode,
-		ScheduleNeedsRepair:   res.ScheduleNeedsRepair,
-		ScheduleHealthDetail:  schedHealthDetail,
-		LegacyScheduleWarning: res.LegacyScheduleWarning,
+		ScheduleNeedsRepair:  res.ScheduleNeedsRepair,
+		ScheduleHealthDetail: schedHealthDetail,
 	}, nil
 }
 
