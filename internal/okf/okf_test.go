@@ -253,4 +253,111 @@ func TestEpisodeDateFromIDAndNormalizeEvidence(t *testing.T) {
 			t.Errorf("NormalizeEvidence(%q) = %q, want %q", in, got, want)
 		}
 	}
+	if got := okf.NormalizeEvidence("unknown", ""); got != "direct" {
+		t.Errorf("NormalizeEvidence(unknown, '') = %q, want direct", got)
+	}
+	if got := okf.NormalizeEvidence("unknown", "secondary"); got != "secondary" {
+		t.Errorf("NormalizeEvidence(unknown, secondary) = %q, want secondary", got)
+	}
+	// Zero fallback returns today's UTC midnight.
+	today := time.Now().UTC()
+	wantToday := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.UTC)
+	if got := okf.EpisodeDateFromID("no_prefix", time.Time{}); !got.Equal(wantToday) {
+		t.Errorf("EpisodeDateFromID(no_prefix, zero) = %v, want %v", got, wantToday)
+	}
+}
+
+func TestFrontmatterAndHelpersSecurityBoundaries(t *testing.T) {
+	// CRLF frontmatter, empty frontmatter, EOF fence without trailing newline, and unclosed fence.
+	crlf := "---\r\ntype: insight\r\ntitle: CRLF Card\r\n---\r\nLine 1\r\nLine 2\r\n"
+	meta, body, err := okf.ParseFrontmatter(crlf)
+	if err != nil || meta.Title != "CRLF Card" || body != "Line 1\nLine 2\n" {
+		t.Errorf("CRLF parse = (%+v, %q, %v)", meta, body, err)
+	}
+	emptyMeta, emptyBody, err := okf.ParseFrontmatter("---\n---\n\nJust body\n")
+	if err != nil || emptyMeta.Title != "" || emptyBody != "Just body\n" {
+		t.Errorf("empty frontmatter = (%+v, %q, %v)", emptyMeta, emptyBody, err)
+	}
+	eofMeta, eofBody, err := okf.ParseFrontmatter("---\ntitle: EOF Only\n---")
+	if err != nil || eofMeta.Title != "EOF Only" || eofBody != "" {
+		t.Errorf("EOF fence = (%+v, %q, %v)", eofMeta, eofBody, err)
+	}
+	unclosed := "---\ntitle: Unclosed\nbody"
+	uMeta, uBody, err := okf.ParseFrontmatter(unclosed)
+	if err != nil || uMeta.Title != "" || uBody != unclosed {
+		t.Errorf("unclosed fence = (%+v, %q, %v)", uMeta, uBody, err)
+	}
+	if _, _, err := okf.ReadDoc(filepath.Join(t.TempDir(), "missing.md")); err == nil {
+		t.Error("expected ReadDoc on missing file to fail")
+	}
+	// Invalid score scalar fails YAML parse.
+	if _, _, err := okf.ParseFrontmatter("---\nscore: not-a-number\n---\n"); err == nil {
+		t.Error("expected invalid score scalar to return error")
+	}
+	// MarshalDoc with empty body ends cleanly with closing fence.
+	marshaled, err := okf.MarshalDoc(okf.CardMeta{Type: "insight", Title: "Empty Body"}, "   ")
+	if err != nil || !strings.HasSuffix(string(marshaled), "---\n") {
+		t.Errorf("MarshalDoc empty body = %q, err=%v", string(marshaled), err)
+	}
+
+	// Slugify / SafeInline / ClipProse / CleanTrigger / CleanSummary boundaries.
+	if got := okf.Slugify(strings.Repeat("a", 80), 0); len(got) != 64 {
+		t.Errorf("Slugify default maxLen len = %d, want 64", len(got))
+	}
+	if got := okf.Slugify("alpha-beta", 6); got != "alpha" {
+		t.Errorf("Slugify trim trailing hyphen = %q, want alpha", got)
+	}
+	if got := okf.SafeInline("hello world", 0); got != "hello world" {
+		t.Errorf("SafeInline(max=0) = %q", got)
+	}
+	if got := okf.ClipProse("Short.", 0); got != "Short." {
+		t.Errorf("ClipProse(max=0) = %q", got)
+	}
+	if got := okf.ClipProse("First sentence is fairly long. Second sentence pushes past the window limit here.", 40); got != "First sentence is fairly long." {
+		t.Errorf("ClipProse sentence boundary = %q", got)
+	}
+	if got := okf.ClipProse("UnbrokenSuperLongIdentifierWithoutAnySpacesAtAll", 12); got != "UnbrokenSupe." {
+		t.Errorf("ClipProse hard cut = %q", got)
+	}
+	if got := okf.CleanTrigger("Read when: debugging lock contention", 0); got != "Debugging lock contention" {
+		t.Errorf("CleanTrigger(max=0) = %q", got)
+	}
+	if got := okf.CleanSummary("Documents: caching invariants", 0); got != "Caching invariants" {
+		t.Errorf("CleanSummary(max=0) = %q", got)
+	}
+	if got := okf.SanitizeProse(""); got != "" {
+		t.Errorf("SanitizeProse('') = %q", got)
+	}
+
+	// Exhaustive IsValidWorkspaceMarker security checks.
+	slugs := map[string]struct{}{"chibiten": {}, "speedgrapher": {}}
+	badMarkers := []string{
+		"",
+		"   ",
+		"/",
+		"///",
+		"bad\x00marker",
+		`dir\file.go`,
+		"C:file.go",
+		`D:\repo\file.go`,
+		"a/../b",
+		"a/.hidden/file.go",
+		".env",
+		"~user/file",
+		"src",
+		"makefile",
+		"chibiten",
+	}
+	for _, m := range badMarkers {
+		if okf.IsValidWorkspaceMarker(m, "speedgrapher", slugs) {
+			t.Errorf("expected IsValidWorkspaceMarker(%q) = false", m)
+		}
+	}
+	// Own slug is allowed; nested non-generic relative paths are allowed.
+	if !okf.IsValidWorkspaceMarker("speedgrapher", "speedgrapher", slugs) {
+		t.Error("expected own slug to be allowed as workspace marker")
+	}
+	if !okf.IsValidWorkspaceMarker("cmd/dreams/main.go", "dreams", slugs) {
+		t.Error("expected cmd/dreams/main.go to be allowed")
+	}
 }

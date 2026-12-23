@@ -156,3 +156,96 @@ func TestTerritoryAliasDeduplicationAndOKFConversion(t *testing.T) {
 		t.Errorf("ToOKFEvents = %+v", back)
 	}
 }
+
+func TestScoreBoundariesAndLifecycleThresholds(t *testing.T) {
+	// DecayLossForDays exact boundaries around 0 and 12.
+	if got := score.DecayLossForDays(-1); got != 0 {
+		t.Errorf("DecayLossForDays(-1) = %d, want 0", got)
+	}
+	if got := score.DecayLossForDays(11); got != (1<<11)-1 {
+		t.Errorf("DecayLossForDays(11) = %d, want %d", got, (1<<11)-1)
+	}
+	if got := score.EvidencePoints("secondary"); got != score.Secondary {
+		t.Errorf("EvidencePoints(secondary) = %d, want %d", got, score.Secondary)
+	}
+	if got := score.EvidencePoints("direct"); got != score.Direct {
+		t.Errorf("EvidencePoints(direct) = %d, want %d", got, score.Direct)
+	}
+
+	// Future events after asOf are ignored; secondary-only keeps HighestEvidence="secondary".
+	secOnly := score.Compute([]score.Event{
+		{EpisodeID: "20261101_s1", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261105_future", ObservedDate: d(2026, 11, 5), Evidence: "direct", Territory: "beta"},
+	}, d(2026, 11, 1))
+	if secOnly.Score != 15 || secOnly.Lifecycle != score.LifecycleDraft || secOnly.HighestEvidence != "secondary" || secOnly.DistinctTerritories != 1 {
+		t.Errorf("secOnly = %+v, want score=15 draft secondary terr=1", secOnly)
+	}
+
+	// Exact ActiveThreshold boundary: 49 -> draft, 50 -> active.
+	// 49: Day 1 alpha direct (35), Day 2 (-1 -> 34) + alpha secondary (15) = 49.
+	res49 := score.Compute([]score.Event{
+		{EpisodeID: "20261102_b", ObservedDate: d(2026, 11, 2), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
+	}, d(2026, 11, 2))
+	if res49.Score != 49 || res49.Lifecycle != score.LifecycleDraft {
+		t.Errorf("res49 = %+v, want score=49 draft", res49)
+	}
+	// 50: Day 1 unscoped direct (35) + first named territory alpha secondary (15, no cross bonus) = 50.
+	res50 := score.Compute([]score.Event{
+		{EpisodeID: "20261101_u", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: ""},
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
+	}, d(2026, 11, 1))
+	if res50.Score != 50 || res50.Lifecycle != score.LifecycleActive || res50.DistinctTerritories != 1 {
+		t.Errorf("res50 = %+v, want score=50 active terr=1", res50)
+	}
+
+	// Exact PromotionThreshold boundary: 99 -> active, 100 -> promotion_ready.
+	// 99: Day 1 unscoped direct (35) + alpha secondary (15) = 50; Day 2 (-1 -> 49) + unscoped direct (35) + alpha secondary (15) = 99.
+	res99 := score.Compute([]score.Event{
+		{EpisodeID: "20261101_u", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: ""},
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261102_u", ObservedDate: d(2026, 11, 2), Evidence: "direct", Territory: ""},
+		{EpisodeID: "20261102_a", ObservedDate: d(2026, 11, 2), Evidence: "secondary", Territory: "alpha"},
+	}, d(2026, 11, 2))
+	if res99.Score != 99 || res99.Lifecycle != score.LifecycleActive {
+		t.Errorf("res99 = %+v, want score=99 active", res99)
+	}
+	// 100: Day 1 alpha direct (35) + beta direct (35) -> capped at 60;
+	// Day 5 (+4 idle days, -15 -> 45) + alpha secondary (15) + beta secondary (15) + gamma secondary (15) + bonus (10) = 100.
+	res100 := score.Compute([]score.Event{
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
+		{EpisodeID: "20261101_b", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "beta"},
+		{EpisodeID: "20261105_a", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261105_b", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "beta"},
+		{EpisodeID: "20261105_c", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "gamma"},
+	}, d(2026, 11, 5))
+	if res100.Score != 100 || res100.Lifecycle != score.LifecyclePromotionReady || res100.DistinctTerritories != 3 {
+		t.Errorf("res100 = %+v, want score=100 promotion_ready terr=3", res100)
+	}
+
+	// Disconfirmation clamps score at 0 rather than negative.
+	clamped := score.Compute([]score.Event{
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261101_d", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha", Disconfirmed: true},
+	}, d(2026, 11, 1))
+	if clamped.Score != 0 || clamped.Lifecycle != score.LifecycleGraveyard {
+		t.Errorf("clamped = %+v, want score=0 graveyard", clamped)
+	}
+
+	// EventsFromOKF skips empty episodes and falls back to EpisodeDateFromID on short/bad dates;
+	// ToOKFEvents sorts chronologically and breaks same-day ties by EpisodeID.
+	fb := d(2026, 12, 1)
+	converted := score.EventsFromOKF([]okf.EvidenceEvent{
+		{Episode: "  ", Date: "2026-11-01", Evidence: "direct"},
+		{Episode: "20261103_ep_z", Date: "bad", Evidence: "secondary", Territory: "alpha"},
+		{Episode: "20261103_ep_a", Date: "2026-11-03T12:00:00Z", Evidence: "direct", Territory: "alpha"},
+		{Episode: "no_date_ep", Date: "short", Evidence: "direct", Territory: "beta"},
+	}, fb)
+	if len(converted) != 3 {
+		t.Fatalf("EventsFromOKF len = %d, want 3", len(converted))
+	}
+	okfBack := score.ToOKFEvents(converted)
+	if len(okfBack) != 3 || okfBack[0].Episode != "20261103_ep_a" || okfBack[1].Episode != "20261103_ep_z" || okfBack[2].Episode != "no_date_ep" || okfBack[2].Date != "2026-12-01" {
+		t.Errorf("ToOKFEvents order/dates = %+v", okfBack)
+	}
+}

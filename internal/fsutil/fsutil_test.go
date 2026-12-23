@@ -391,3 +391,70 @@ func TestAtomicWriteInRootRejectsPluginRoot(t *testing.T) {
 		t.Fatalf("expected AtomicWriteInRoot outside PLUGIN_ROOT to succeed, got: %v", err)
 	}
 }
+
+func TestFsutilEdgeCasesAndSymlinkedRootVerify(t *testing.T) {
+	base := t.TempDir()
+
+	// Empty path validations fail fast.
+	if err := fsutil.EnsureBundleDirs("", []string{"atlas"}); err == nil {
+		t.Error("expected EnsureBundleDirs('') to fail")
+	}
+	if err := fsutil.AtomicWrite("", []byte("x"), 0o600); err == nil {
+		t.Error("expected AtomicWrite('') to fail")
+	}
+	if err := fsutil.AppendJSONL("", []string{"a"}); err == nil {
+		t.Error("expected AppendJSONL('') to fail")
+	}
+	if _, err := fsutil.Lock(""); err == nil {
+		t.Error("expected Lock('') to fail")
+	}
+	if _, err := fsutil.OpenRoot(""); err == nil {
+		t.Error("expected OpenRoot('') to fail")
+	}
+
+	// EnsureBundleDirs skips empty layer names cleanly.
+	bundle := filepath.Join(base, "b")
+	if err := fsutil.EnsureBundleDirs(bundle, []string{"", "atlas", ""}); err != nil {
+		t.Fatalf("EnsureBundleDirs with empty layer: %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(bundle, "atlas")); err != nil || !st.IsDir() {
+		t.Fatalf("expected atlas dir created, err=%v", err)
+	}
+
+	// AppendJSONL with empty lines is a no-op and does not create the file.
+	noopLog := filepath.Join(base, "noop.jsonl")
+	if err := fsutil.AppendJSONL(noopLog, nil); err != nil {
+		t.Fatalf("AppendJSONL(nil): %v", err)
+	}
+	if _, err := os.Stat(noopLog); !os.IsNotExist(err) {
+		t.Fatalf("expected noop.jsonl not to be created")
+	}
+
+	// AtomicWriteInRoot defaults perm==0 to 0600 and supports top-level files (dir==".").
+	if err := fsutil.AtomicWriteInRoot(bundle, "index.md", []byte("root doc\n"), 0); err != nil {
+		t.Fatalf("AtomicWriteInRoot top-level perm=0: %v", err)
+	}
+	topFile := filepath.Join(bundle, "index.md")
+	st, err := os.Stat(topFile)
+	if err != nil {
+		t.Fatalf("stat index.md: %v", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Errorf("index.md perm = %04o, want 0600", st.Mode().Perm())
+	}
+
+	// VerifyFileInRoot succeeds when rootDir is accessed via a symlink (absRoot != r.Name()).
+	linkBundle := filepath.Join(base, "bundle-link")
+	if err := os.Symlink(bundle, linkBundle); err != nil {
+		t.Fatalf("symlink bundle: %v", err)
+	}
+	if err := fsutil.VerifyFileInRoot(linkBundle, filepath.Join(linkBundle, "index.md")); err != nil {
+		t.Errorf("VerifyFileInRoot(linkBundle, linkBundle/index.md): %v", err)
+	}
+	if err := fsutil.VerifyFileInRoot(linkBundle, topFile); err != nil {
+		t.Errorf("VerifyFileInRoot(linkBundle, realBundle/index.md): %v", err)
+	}
+	if err := fsutil.VerifyFileInRoot(bundle, filepath.Join(linkBundle, "index.md")); err != nil {
+		t.Errorf("VerifyFileInRoot(realBundle, linkBundle/index.md): %v", err)
+	}
+}
