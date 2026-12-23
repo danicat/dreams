@@ -1245,10 +1245,10 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
       if (res?.schedule_status !== undefined) state.appConfig.schedule_status = res.schedule_status;
       if (res?.schedule_backend !== undefined) state.appConfig.schedule_backend = res.schedule_backend;
       if (res?.schedule_path !== undefined) state.appConfig.schedule_path = res.schedule_path;
-      if (res?.schedule_healthy !== undefined) state.appConfig.schedule_healthy = res.schedule_healthy;
-      if (res?.schedule_exit_code !== undefined) state.appConfig.schedule_exit_code = res.schedule_exit_code;
-      if (res?.schedule_needs_repair !== undefined) state.appConfig.schedule_needs_repair = res.schedule_needs_repair;
-      if (res?.schedule_health_detail !== undefined) state.appConfig.schedule_health_detail = res.schedule_health_detail;
+      state.appConfig.schedule_healthy = res?.schedule_healthy ?? nextConfigured;
+      state.appConfig.schedule_exit_code = res?.schedule_exit_code ?? 0;
+      state.appConfig.schedule_needs_repair = Boolean(res?.schedule_needs_repair);
+      state.appConfig.schedule_health_detail = res?.schedule_health_detail ?? '';
     }
     await loadAppConfig();
     showToast(

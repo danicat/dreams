@@ -773,4 +773,172 @@ func TestMacOSScheduleHealthDiagnostics(t *testing.T) {
 			t.Errorf("stale direct-binary plist case got %+v", res)
 		}
 	}
+
+	// 5. Missing ProgramArguments (unparseable/corrupt plist) reports parse issue instead of direct binary.
+	{
+		home := t.TempDir()
+		dir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir LaunchAgents: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, defaultLaunchLabel+".plist"), []byte("bplist00corrupt"), 0o600); err != nil {
+			t.Fatalf("write corrupt plist: %v", err)
+		}
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tstate = not running\n\tlast exit code = 0\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			DataDir: t.TempDir(),
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || !strings.Contains(res.ScheduleHealthDetail, "missing ProgramArguments") {
+			t.Errorf("corrupt plist case got %+v", res)
+		}
+	}
+
+	// 6. Removed Homebrew Cellar node path is flagged proactively before 3 AM Exit 78.
+	{
+		home := t.TempDir()
+		removedCellarNode := filepath.Join(t.TempDir(), "homebrew", "Cellar", "node", "25.0.0", "bin", "node")
+		writePlist(home, defaultLaunchLabel+".plist", []string{removedCellarNode, launchMJS, "run"})
+		runner := &fakeRunner{
+			launchctlOut: "gui/501/com.antigravity.dreams = {\n\tstate = not running\n\tlast exit code = 0\n}\n",
+		}
+		res := Check(context.Background(), Config{
+			OKFDir:  filepath.Join(home, ".agents", "dreams"),
+			BinPath: versionedBin,
+			DataDir: t.TempDir(),
+			Runner:  runner,
+			GOOS:    "darwin",
+			HomeDir: home,
+			UID:     501,
+		})
+		if res.ScheduleHealthy || !res.ScheduleNeedsRepair || !strings.Contains(res.ScheduleHealthDetail, "removed Homebrew Node") {
+			t.Errorf("removed Cellar node case got %+v", res)
+		}
+	}
+}
+
+func TestNormalizeNodePathAndStrictLaunchMJSResolution(t *testing.T) {
+	isolateSetupEnv(t)
+
+	// 1. Homebrew Cellar node path normalizes to stable <prefix>/bin/node symlink.
+	brewPrefix := t.TempDir()
+	cellarNode := filepath.Join(brewPrefix, "Cellar", "node", "25.2.0", "bin", "node")
+	if err := os.MkdirAll(filepath.Dir(cellarNode), 0o755); err != nil {
+		t.Fatalf("mkdir cellar node: %v", err)
+	}
+	if err := os.WriteFile(cellarNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write cellar node: %v", err)
+	}
+	stableNode := filepath.Join(brewPrefix, "bin", "node")
+	if err := os.MkdirAll(filepath.Dir(stableNode), 0o755); err != nil {
+		t.Fatalf("mkdir brew bin: %v", err)
+	}
+	if err := os.Symlink(cellarNode, stableNode); err != nil {
+		t.Fatalf("symlink stable node: %v", err)
+	}
+	if got := normalizeNodePath(cellarNode); got != stableNode {
+		t.Fatalf("normalizeNodePath(%q) = %q, want %q", cellarNode, got, stableNode)
+	}
+
+	// 2. Keg-only Homebrew Cellar formula normalizes to <prefix>/opt/<formula>/bin/node.
+	kegPrefix := t.TempDir()
+	kegCellarNode := filepath.Join(kegPrefix, "Cellar", "node@22", "22.14.0", "bin", "node")
+	if err := os.MkdirAll(filepath.Dir(kegCellarNode), 0o755); err != nil {
+		t.Fatalf("mkdir keg cellar: %v", err)
+	}
+	if err := os.WriteFile(kegCellarNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write keg cellar node: %v", err)
+	}
+	kegOptNode := filepath.Join(kegPrefix, "opt", "node@22", "bin", "node")
+	if err := os.MkdirAll(filepath.Dir(kegOptNode), 0o755); err != nil {
+		t.Fatalf("mkdir keg opt: %v", err)
+	}
+	if err := os.Symlink(kegCellarNode, kegOptNode); err != nil {
+		t.Fatalf("symlink keg opt node: %v", err)
+	}
+	if got := normalizeNodePath(kegCellarNode); got != kegOptNode {
+		t.Fatalf("normalizeNodePath(%q) = %q, want %q", kegCellarNode, got, kegOptNode)
+	}
+
+	// 3. When PATH is empty and MCP_APP_KIT_NODE_BIN is unset, macOS/Unix installer
+	// locates Node from standard dirs (e.g. ~/homebrew/bin/node) instead of falling
+	// back to a direct compiled binary.
+	pluginRoot := t.TempDir()
+	launchMJS := filepath.Join(pluginRoot, "bin", "launch.mjs")
+	if err := os.MkdirAll(filepath.Dir(launchMJS), 0o755); err != nil {
+		t.Fatalf("mkdir plugin bin: %v", err)
+	}
+	if err := os.WriteFile(launchMJS, []byte("// launcher\n"), 0o755); err != nil {
+		t.Fatalf("write launch.mjs: %v", err)
+	}
+	versionedBin := filepath.Join(pluginRoot, "bin", "dreams-v0.3.1-darwin-arm64")
+
+	home := t.TempDir()
+	homeBrewNode := filepath.Join(home, "homebrew", "bin", "node")
+	if err := os.MkdirAll(filepath.Dir(homeBrewNode), 0o755); err != nil {
+		t.Fatalf("mkdir home brew bin: %v", err)
+	}
+	if err := os.WriteFile(homeBrewNode, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write home brew node: %v", err)
+	}
+
+	t.Setenv("PLUGIN_ROOT", pluginRoot)
+	t.Setenv("MCP_APP_KIT_NODE_BIN", "")
+	t.Setenv("PATH", "")
+
+	runner := &fakeRunner{}
+	if _, err := InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    3,
+		Minute:  30,
+		OKFDir:  filepath.Join(home, ".agents", "dreams"),
+		BinPath: versionedBin,
+		DataDir: t.TempDir(),
+		Runner:  runner,
+		GOOS:    "darwin",
+		HomeDir: home,
+		UID:     501,
+	}); err != nil {
+		t.Fatalf("InstallScheduleWith with standard-dir node failed: %v", err)
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", defaultLaunchLabel+".plist")
+	plistBytes, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	plistStr := string(plistBytes)
+	if !strings.Contains(plistStr, "<string>"+homeBrewNode+"</string>") || !strings.Contains(plistStr, "<string>"+launchMJS+"</string>") {
+		t.Fatalf("expected plist to invoke %q and %q:\n%s", homeBrewNode, launchMJS, plistStr)
+	}
+
+	// 4. When bin/launch.mjs exists and Node.js is absent everywhere, InstallScheduleWith
+	// fails fast instead of silently writing a direct-binary plist.
+	origSearchDirs := standardNodeSearchDirs
+	standardNodeSearchDirs = func(string) []string { return nil }
+	t.Cleanup(func() { standardNodeSearchDirs = origSearchDirs })
+
+	emptyHome := t.TempDir()
+	_, err = InstallScheduleWith(context.Background(), ScheduleOptions{
+		Hour:    3,
+		Minute:  30,
+		OKFDir:  filepath.Join(emptyHome, ".agents", "dreams"),
+		BinPath: versionedBin,
+		DataDir: t.TempDir(),
+		Runner:  &fakeRunner{},
+		GOOS:    "darwin",
+		HomeDir: emptyHome,
+		UID:     501,
+	})
+	if err == nil || !strings.Contains(err.Error(), "could not locate Node.js") {
+		t.Fatalf("expected fail-fast Node.js error when launch.mjs exists, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(emptyHome, "Library", "LaunchAgents", defaultLaunchLabel+".plist")); !os.IsNotExist(statErr) {
+		t.Fatalf("plist should not be written when Node.js resolution fails")
+	}
 }

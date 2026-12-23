@@ -494,9 +494,9 @@ type SetScheduleOutput struct {
 	ScheduleBackend       string `json:"schedule_backend"`
 	SchedulePath          string `json:"schedule_path,omitempty"`
 	ScheduleHealthy       bool   `json:"schedule_healthy"`
-	ScheduleExitCode      int    `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair  bool   `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
+	ScheduleExitCode      int    `json:"schedule_exit_code"`
+	ScheduleNeedsRepair   bool   `json:"schedule_needs_repair"`
+	ScheduleHealthDetail  string `json:"schedule_health_detail,omitempty"`
 }
 
 // SaveSettingsInput updates non-secret app preferences in ${PLUGIN_DATA}/settings.json
@@ -607,9 +607,9 @@ type AppConfigOutput struct {
 	SchedulePath          string              `json:"schedule_path,omitempty"`
 	ScheduleBackend       string              `json:"schedule_backend"`
 	ScheduleHealthy       bool                `json:"schedule_healthy"`
-	ScheduleExitCode      int                 `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair  bool                `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail string              `json:"schedule_health_detail,omitempty"`
+	ScheduleExitCode      int                 `json:"schedule_exit_code"`
+	ScheduleNeedsRepair   bool                `json:"schedule_needs_repair"`
+	ScheduleHealthDetail  string              `json:"schedule_health_detail,omitempty"`
 	LastRunAt            string              `json:"last_run_at,omitempty"`
 	LastRunStatus         string              `json:"last_run_status,omitempty"`
 	LastRunStep           string              `json:"last_run_step,omitempty"`

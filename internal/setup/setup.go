@@ -97,9 +97,9 @@ type CheckResult struct {
 	SchedulePath          string      `json:"schedule_path,omitempty"`
 	ScheduleBackend       string      `json:"schedule_backend"`
 	ScheduleHealthy       bool        `json:"schedule_healthy"`
-	ScheduleExitCode      int         `json:"schedule_exit_code,omitempty"`
-	ScheduleNeedsRepair  bool   `json:"schedule_needs_repair,omitempty"`
-	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
+	ScheduleExitCode      int         `json:"schedule_exit_code"`
+	ScheduleNeedsRepair   bool        `json:"schedule_needs_repair"`
+	ScheduleHealthDetail  string      `json:"schedule_health_detail,omitempty"`
 }
 
 // ScheduleOptions configures InstallScheduleWith / UninstallScheduleWith.
@@ -348,7 +348,7 @@ func InstallScheduleWith(ctx context.Context, opts ScheduleOptions) (string, err
 	case "windows":
 		return installWindowsSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
 	default:
-		return installCrontabSchedule(ctx, runner, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
+		return installCrontabSchedule(ctx, runner, home, hour, minute, opts.OKFDir, opts.BinPath, dataDir)
 	}
 }
 
@@ -488,26 +488,116 @@ func resolveLaunchMJS(binPath string) (launchMJS, pluginRoot string) {
 	return "", ""
 }
 
-// ResolveScheduleCommand resolves the command executed by nightly OS schedulers.
-// When Dreams is installed as a plugin with bin/launch.mjs, it prefers
-// MCP_APP_KIT_NODE_BIN (when set to an existing regular file) before falling
-// back to Node.js on PATH, returning (nodePath, [launchMJS]) so scheduled jobs
-// survive versioned binary upgrades; otherwise it returns (binPath, nil).
-func ResolveScheduleCommand(binPath string) (program string, prefixArgs []string) {
+// standardNodeSearchDirs returns standard Unix/macOS directories where Node.js
+// may live outside a minimal GUI PATH. Injectable for deterministic unit tests.
+var standardNodeSearchDirs = func(home string) []string {
+	var dirs []string
+	if strings.TrimSpace(home) != "" {
+		dirs = append(dirs,
+			filepath.Join(home, "homebrew", "bin"),
+			filepath.Join(home, ".local", "bin"),
+		)
+	}
+	dirs = append(dirs,
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+	)
+	return dirs
+}
+
+// normalizeNodePath replaces a versioned Homebrew Cellar path
+// (e.g. <prefix>/Cellar/node/25.2.0/bin/node) with the stable Homebrew symlink
+// (<prefix>/bin/node or <prefix>/opt/<formula>/bin/node) when present so
+// scheduled jobs survive `brew upgrade node`.
+func normalizeNodePath(nodePath string) string {
+	trimmed := strings.TrimSpace(nodePath)
+	if trimmed == "" {
+		return ""
+	}
+	slashed := filepath.ToSlash(filepath.Clean(trimmed))
+	const marker = "/Cellar/"
+	idx := strings.Index(slashed, marker)
+	if idx <= 0 {
+		return trimmed
+	}
+	prefix := slashed[:idx]
+	rest := strings.Split(slashed[idx+len(marker):], "/")
+	// Expected: <formula>/<version>/bin/<binary>
+	if len(rest) < 4 || rest[len(rest)-2] != "bin" {
+		return trimmed
+	}
+	formula := rest[0]
+	base := rest[len(rest)-1]
+	if base != "node" && base != "node.exe" {
+		return trimmed
+	}
+	candidates := []string{
+		filepath.FromSlash(prefix + "/bin/" + base),
+		filepath.FromSlash(prefix + "/opt/" + formula + "/bin/" + base),
+	}
+	for _, cand := range candidates {
+		if isRegularFile(cand) {
+			return cand
+		}
+	}
+	return trimmed
+}
+
+func resolveNodeBinary(home, goos string) string {
+	if nodePath := cleanEnv("MCP_APP_KIT_NODE_BIN"); nodePath != "" && isRegularFile(nodePath) {
+		return normalizeNodePath(nodePath)
+	}
+	if nodePath, err := exec.LookPath("node"); err == nil && strings.TrimSpace(nodePath) != "" {
+		return normalizeNodePath(nodePath)
+	}
+	if goos != "windows" {
+		for _, dir := range standardNodeSearchDirs(home) {
+			cand := filepath.Join(dir, "node")
+			if isRegularFile(cand) {
+				return normalizeNodePath(cand)
+			}
+		}
+	}
+	return ""
+}
+
+func resolveScheduleCommandStrict(binPath, home, goos string) (program string, prefixArgs []string, err error) {
 	launchMJS, _ := resolveLaunchMJS(binPath)
 	if launchMJS != "" {
-		if nodePath := cleanEnv("MCP_APP_KIT_NODE_BIN"); nodePath != "" && isRegularFile(nodePath) {
-			return nodePath, []string{launchMJS}
+		if nodePath := resolveNodeBinary(home, goos); nodePath != "" {
+			return nodePath, []string{launchMJS}, nil
 		}
-		if nodePath, err := exec.LookPath("node"); err == nil && strings.TrimSpace(nodePath) != "" {
+		return "", nil, fmt.Errorf(
+			"found %s but could not locate Node.js; install Node.js or run schedule setup via node bin/launch.mjs",
+			launchMJS,
+		)
+	}
+	return binPath, nil, nil
+}
+
+// ResolveScheduleCommand resolves the command executed by nightly OS schedulers.
+// When Dreams is installed as a plugin with bin/launch.mjs, it prefers
+// MCP_APP_KIT_NODE_BIN (when set to an existing regular file), then Node.js on
+// PATH, then standard Homebrew/system locations, normalizing Homebrew Cellar
+// paths to stable symlinks so scheduled jobs survive upgrades; otherwise it
+// returns (binPath, nil).
+func ResolveScheduleCommand(binPath string) (program string, prefixArgs []string) {
+	home, _ := os.UserHomeDir()
+	launchMJS, _ := resolveLaunchMJS(binPath)
+	if launchMJS != "" {
+		if nodePath := resolveNodeBinary(home, runtime.GOOS); nodePath != "" {
 			return nodePath, []string{launchMJS}
 		}
 	}
 	return binPath, nil
 }
 
-func installCrontabSchedule(ctx context.Context, runner CmdRunner, hour, minute int, okfDir, binPath, dataDir string) (string, error) {
-	program, prefixArgs := ResolveScheduleCommand(binPath)
+func installCrontabSchedule(ctx context.Context, runner CmdRunner, home string, hour, minute int, okfDir, binPath, dataDir string) (string, error) {
+	program, prefixArgs, err := resolveScheduleCommandStrict(binPath, home, "linux")
+	if err != nil {
+		return "", err
+	}
 	if hasNewline(program) {
 		return "", fmt.Errorf("invalid newline in schedule program path")
 	}
@@ -581,7 +671,10 @@ func managedMacOSPlistPath(home string) string {
 }
 
 func renderLaunchdPlist(label, binPath, okfDir, dataDir, home string, hour, minute int) ([]byte, error) {
-	program, prefixArgs := ResolveScheduleCommand(binPath)
+	program, prefixArgs, err := resolveScheduleCommandStrict(binPath, home, "darwin")
+	if err != nil {
+		return nil, err
+	}
 	if hasNewline(program) {
 		return nil, fmt.Errorf("invalid newline in schedule program path")
 	}
@@ -774,17 +867,23 @@ func checkMacOSScheduleHealth(
 		label = strings.TrimSuffix(filepath.Base(plistPath), ".plist")
 	}
 
+	missingProgArgs := len(progArgs) == 0
+	missingCellarNode := len(progArgs) > 0 &&
+		strings.Contains(filepath.ToSlash(progArgs[0]), "/Cellar/") &&
+		!isRegularFile(progArgs[0])
 	staleDirectBin := false
-	if launchMJS, _ := resolveLaunchMJS(binPath); launchMJS != "" {
-		hasLaunchMJS := false
-		for _, arg := range progArgs {
-			if strings.Contains(arg, "launch.mjs") {
-				hasLaunchMJS = true
-				break
+	if !missingProgArgs {
+		if launchMJS, _ := resolveLaunchMJS(binPath); launchMJS != "" {
+			hasLaunchMJS := false
+			for _, arg := range progArgs {
+				if strings.Contains(arg, "launch.mjs") {
+					hasLaunchMJS = true
+					break
+				}
 			}
-		}
-		if !hasLaunchMJS {
-			staleDirectBin = true
+			if !hasLaunchMJS {
+				staleDirectBin = true
+			}
 		}
 	}
 
@@ -819,6 +918,12 @@ func checkMacOSScheduleHealth(
 	}
 	if printErr != nil {
 		return false, 0, true, "Nightly schedule file exists but is not loaded in macOS launchd. Click Repair schedule to reload it."
+	}
+	if missingProgArgs {
+		return false, 0, true, "Nightly schedule plist could not be parsed (missing ProgramArguments). Click Repair schedule to rewrite it."
+	}
+	if missingCellarNode {
+		return false, 0, true, fmt.Sprintf("Nightly schedule points to a removed Homebrew Node binary (%s). Click Repair schedule to update it.", progArgs[0])
 	}
 	if staleDirectBin {
 		return false, 0, true, "Nightly schedule points directly to a compiled binary instead of bin/launch.mjs and can fail after rebuilds. Click Repair schedule to migrate it."
@@ -908,7 +1013,10 @@ func installWindowsSchedule(
 	hour, minute int,
 	okfDir, binPath, dataDir string,
 ) (string, error) {
-	program, prefixArgs := ResolveScheduleCommand(binPath)
+	program, prefixArgs, err := resolveScheduleCommandStrict(binPath, "", "windows")
+	if err != nil {
+		return "", err
+	}
 	if strings.Contains(program, `"`) || strings.Contains(okfDir, `"`) || hasNewline(program) {
 		return "", fmt.Errorf("invalid double quote or newline in schedule path")
 	}

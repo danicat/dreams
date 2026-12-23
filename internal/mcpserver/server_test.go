@@ -539,7 +539,10 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	if err != nil || schedOn.IsError {
 		t.Fatalf("app_set_schedule(enable) failed: err=%v res=%+v", err, schedOn)
 	}
-	if schedRaw, _ := json.Marshal(schedOn.StructuredContent); !strings.Contains(string(schedRaw), `"schedule_configured":true`) || strings.Contains(string(schedRaw), `"configured":`) {
+	if schedRaw, _ := json.Marshal(schedOn.StructuredContent); !strings.Contains(string(schedRaw), `"schedule_configured":true`) ||
+		!strings.Contains(string(schedRaw), `"schedule_needs_repair":false`) ||
+		!strings.Contains(string(schedRaw), `"schedule_exit_code":0`) ||
+		strings.Contains(string(schedRaw), `"configured":`) {
 		t.Fatalf("app_set_schedule unexpected JSON keys: %s", string(schedRaw))
 	}
 	schedOff, err := cs.CallTool(ctx, &mcp.CallToolParams{
