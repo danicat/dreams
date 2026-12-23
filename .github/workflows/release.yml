@@ -24,11 +24,15 @@ permissions:
 
 jobs:
   release:
-    uses: danicat/mcp-app-kit/.github/workflows/release-go.yml@v0.3.2
+    uses: danicat/mcp-app-kit/.github/workflows/release-go.yml@20899330d2f39bc2bed5fe01f0bbf10779791a11
     with:
       go-version: '1.27'
+      go-dir: '.'
       node-version: '22'
       cmd-path: './cmd/dreams'
+      binary-name: 'dreams'
+      ldflags: '-s -w'
       ui-dir: 'ui'
       ui-build-cmd: 'npm ci && npm test'
       required-files: 'plugin.json,mcp_config.json,hooks.json,rules/AGENTS.md,bin/launch.mjs'
+      smoke-args: '--version'
