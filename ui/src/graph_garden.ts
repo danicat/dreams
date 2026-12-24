@@ -86,10 +86,10 @@ function treeCSS(): string {
   return `
 ${sharedGraphBaseCSS()}
 .dr-graph-tree {
-  --tr-hud-bg: rgba(251, 248, 241, 0.82);
-  --tr-hud-border: rgba(78, 42, 20, 0.14);
-  --tr-hud-text: #442c1e;
-  --tr-hud-btn-hover: rgba(120, 68, 34, 0.1);
+  --tr-hud-bg: var(--dr-surface, #fbf8f1);
+  --tr-hud-border: var(--dr-border, #d8d0c3);
+  --tr-hud-text: var(--dr-text, #221d1a);
+  --tr-hud-btn-hover: var(--dr-surface-alt, #efe9dc);
   --tr-trunk-dark: #432210;
   --tr-trunk-mid: #653619;
   --tr-trunk-light: #874c27;
@@ -114,10 +114,10 @@ ${sharedGraphBaseCSS()}
 
 :root[data-theme="dark"] .dr-graph-tree,
 html.dark .dr-graph-tree {
-  --tr-hud-bg: rgba(19, 24, 34, 0.8);
-  --tr-hud-border: rgba(226, 232, 240, 0.12);
-  --tr-hud-text: #e8e2d5;
-  --tr-hud-btn-hover: rgba(255, 255, 255, 0.1);
+  --tr-hud-bg: var(--dr-surface, #242832);
+  --tr-hud-border: var(--dr-border, #363c4a);
+  --tr-hud-text: var(--dr-text, #e8e2d5);
+  --tr-hud-btn-hover: var(--dr-surface-alt, #1c2028);
   --tr-trunk-dark: #381e10;
   --tr-trunk-mid: #5a321a;
   --tr-trunk-light: #7c4828;

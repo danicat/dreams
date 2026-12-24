@@ -43,13 +43,13 @@ type RuntimeConfig struct {
 }
 
 // NormalizeThemePreference validates and normalizes a UI theme preference.
-// Valid values are "", "host", "light", and "dark".
+// Valid values are "", "system", "light", and "dark".
 func NormalizeThemePreference(raw string) (string, error) {
 	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-	case "", "host", "light", "dark":
+	case "", "system", "light", "dark":
 		return v, nil
 	default:
-		return "", fmt.Errorf("invalid theme_preference %q (allowed: \"host\", \"light\", \"dark\", or empty)", raw)
+		return "", fmt.Errorf("invalid theme_preference %q (allowed: \"system\", \"light\", \"dark\", or empty)", raw)
 	}
 }
 

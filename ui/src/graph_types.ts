@@ -378,7 +378,7 @@ export function sharedGraphBaseCSS(): string {
   transform-origin: 0 0;
 }
 
-/* Floating translucent glass overlays (top-left legend, top-right controls) */
+/* Floating opaque overlays (top-left legend, top-right controls) */
 .dr-graph-hud-left,
 .dr-graph-hud-right {
   position: absolute;
@@ -389,9 +389,7 @@ export function sharedGraphBaseCSS(): string {
   gap: 6px;
   padding: 5px 9px;
   border-radius: 10px;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
 }
 
 .dr-graph-hud-left {

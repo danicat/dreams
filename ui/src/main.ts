@@ -18,7 +18,7 @@ import './styles.css';
 import { App } from '@modelcontextprotocol/ext-apps';
 import {
   AuthSetupController,
-  applyTheme,
+  applyThemePreference as applyKitThemePreference,
   connectAndBindTheme,
   createConfigureAISupportDialog,
   createInlineNoticeBanner,
@@ -29,9 +29,12 @@ import {
   showToast as showKitToast,
   type AuthBackend,
   type AuthStatusSnapshot,
+  type HostContextLike,
   type InlineNoticeBannerHandle,
   type ModelTestResult,
+  type ThemeBindingHandle,
   type ThemeMode,
+  type ThemePreference,
   type ToastTone,
 } from '@danicat/mcp-app-kit-ui';
 import {
@@ -276,7 +279,7 @@ interface AppConfigInfo {
   last_run_status?: string;
   last_run_step?: string;
   last_run_summary?: string;
-  theme_preference?: 'host' | 'light' | 'dark' | '';
+  theme_preference?: ThemePreference | '';
   settings_path?: string;
   config?: RuntimeConfigInfo;
   go_version?: string;
@@ -300,14 +303,13 @@ interface SetScheduleResult {
   last_run_status?: string;
   last_run_step?: string;
   last_run_summary?: string;
-  theme_preference?: 'host' | 'light' | 'dark' | '';
+  theme_preference?: ThemePreference | '';
   settings_path?: string;
 }
 
 type ActiveTab = 'insights' | 'episodes' | 'atlas' | 'skills' | 'routine';
 type MemoryKind = 'insights' | 'episodes' | 'atlas' | 'graveyard';
 type MemoryViewMode = 'list' | 'garden' | 'cosmos';
-type ThemePreference = 'host' | 'light' | 'dark';
 
 interface DetailReturnEntry {
   relPath: string;
@@ -490,8 +492,9 @@ const state = {
   skillPromptSaving: false,
   stats: null as StatsSummary | null,
   appConfig: null as AppConfigInfo | null,
-  themePreference: 'host' as ThemePreference,
+  themePreference: 'system' as ThemePreference,
   hostTheme: undefined as ThemeMode | undefined,
+  lastHostContext: undefined as HostContextLike | undefined,
   settingsDirty: false,
   settingsForm: {
     default_model: '',
@@ -878,6 +881,8 @@ settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
 
 const schedHealthBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
+const standaloneBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
+let themeBinding: ThemeBindingHandle | null = null;
 
 function applyServerSettings(payload: ServerSettingsPayload | undefined): void {
   if (!payload || typeof payload !== 'object') {
@@ -906,16 +911,13 @@ authController.subscribe(() => {
 
 function applyThemePreference(pref: ThemePreference): void {
   state.themePreference = pref;
-  if (pref === 'light' || pref === 'dark') {
-    applyTheme(pref);
+  if (themeBinding) {
+    themeBinding.setPreference(pref);
     return;
   }
-  if (state.hostTheme) {
-    applyTheme(state.hostTheme);
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-    document.documentElement.style.colorScheme = '';
-  }
+  applyKitThemePreference(pref, {
+    hostContext: state.lastHostContext ?? (state.hostTheme ? { theme: state.hostTheme } : undefined),
+  });
 }
 
 async function setThemePreference(pref: ThemePreference): Promise<void> {
@@ -976,7 +978,7 @@ function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): 
   if (
     cfg.theme_preference === 'light' ||
     cfg.theme_preference === 'dark' ||
-    cfg.theme_preference === 'host'
+    cfg.theme_preference === 'system'
   ) {
     if (cfg.theme_preference !== state.themePreference) {
       applyThemePreference(cfg.theme_preference);
@@ -2308,6 +2310,7 @@ function renderMain(): void {
   const isRunning = state.runState?.status === 'running';
 
   appMainEl.innerHTML = `
+    <div id="dr-standalone-banner-slot" class="dr-standalone-banner-slot" hidden></div>
     ${renderStrip(isRunning)}
 
     <main class="dr-canvas ${atlasGraph ? 'is-graph' : ''}">
@@ -2324,6 +2327,7 @@ function renderMain(): void {
   `;
 
   bindEvents(appMainEl);
+  syncStandaloneBanner(appMainEl);
   syncScheduleBanners(appMainEl);
 
   if (sameView && prevScrollTop > 0) {
@@ -2450,6 +2454,26 @@ function resolveLastRunSummary(cfg: AppConfigInfo | null): {
     }
   }
   return latestAt ? { at: latestAt, status: latestStatus } : {};
+}
+
+function syncStandaloneBanner(root: HTMLElement): void {
+  const slot = root.querySelector<HTMLElement>('#dr-standalone-banner-slot');
+  if (!slot) {
+    standaloneBanner.hide();
+    return;
+  }
+  slot.appendChild(standaloneBanner.element);
+  if (!isHosted) {
+    standaloneBanner.show({
+      tone: 'info',
+      dismissible: false,
+      message:
+        'Standalone preview: open Dreams inside Antigravity to load your memory cards, routine, and skills.',
+    });
+  } else {
+    standaloneBanner.hide();
+  }
+  slot.hidden = !standaloneBanner.isVisible();
 }
 
 function syncScheduleBanners(root: HTMLElement): void {
@@ -3553,10 +3577,10 @@ function renderSettingsPrefs(): void {
       <div class="pref-row">
         <div class="pref-label-stack">
           <span class="pref-label">Theme</span>
-          <p class="pref-hint">Follow the host theme or force Light or Dark mode.</p>
+          <p class="pref-hint">Follow your system theme or force Light or Dark mode.</p>
         </div>
         <div class="pref-segmented" role="group" aria-label="Theme preference">
-          <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="host" aria-pressed="${themePref === 'host'}">Host</button>
+          <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="system" aria-pressed="${themePref === 'system'}">System</button>
           <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="light" aria-pressed="${themePref === 'light'}">Light</button>
           <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="dark" aria-pressed="${themePref === 'dark'}">Dark</button>
         </div>
@@ -3624,7 +3648,7 @@ function renderSettingsPrefs(): void {
     .querySelectorAll<HTMLButtonElement>('[data-action="set-theme-pref"]')
     .forEach((btn) => {
       btn.addEventListener('click', () => {
-        const pref = (btn.dataset.themePref as ThemePreference) || 'host';
+        const pref = (btn.dataset.themePref as ThemePreference) || 'system';
         void setThemePreference(pref);
       });
     });
@@ -4179,14 +4203,13 @@ async function boot(): Promise<void> {
   // Desktop-first zero-wall launch: render the 5-tab workspace immediately on frame 1.
   syncShell();
   try {
-    await connectAndBindTheme(app, {
+    themeBinding = await connectAndBindTheme(app, {
       skipConnect: !isHosted,
+      getThemePreference: () => state.themePreference,
       onChange: (ctx) => {
+        state.lastHostContext = ctx;
         if (ctx.theme === 'light' || ctx.theme === 'dark') {
           state.hostTheme = ctx.theme;
-          if (state.themePreference === 'host') {
-            applyTheme(ctx.theme);
-          }
         }
       },
     });
@@ -4194,8 +4217,11 @@ async function boot(): Promise<void> {
       return;
     }
     const hostCtx = app.getHostContext();
-    if (hostCtx?.theme === 'light' || hostCtx?.theme === 'dark') {
-      state.hostTheme = hostCtx.theme;
+    if (hostCtx) {
+      state.lastHostContext = hostCtx;
+      if (hostCtx.theme === 'light' || hostCtx.theme === 'dark') {
+        state.hostTheme = hostCtx.theme;
+      }
     }
     connected = true;
     await bootHydration();

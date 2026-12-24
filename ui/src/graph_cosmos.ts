@@ -119,10 +119,10 @@ function cosmosCSS(): string {
 ${sharedGraphBaseCSS()}
 .dr-graph-cosmos {
   background: #050711;
-  --cs-hud-bg: rgba(8, 11, 24, 0.76);
-  --cs-hud-border: rgba(148, 163, 184, 0.2);
+  --cs-hud-bg: #181c28;
+  --cs-hud-border: #334155;
   --cs-hud-text: #dbe4f3;
-  --cs-hud-btn-hover: rgba(148, 163, 184, 0.2);
+  --cs-hud-btn-hover: #252c3e;
 }
 
 .dr-graph-cosmos .dr-graph-hud-left,
@@ -138,11 +138,9 @@ ${sharedGraphBaseCSS()}
 }
 
 .dr-graph-cosmos .dr-graph-hint {
-  background: rgba(8, 11, 24, 0.68);
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  color: #94a3b8;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: #141926;
+  border: 1px solid #334155;
+  color: #cbd5e1;
 }
 
 .dr-cosmos-lock-pill {
@@ -157,13 +155,11 @@ ${sharedGraphBaseCSS()}
   max-width: calc(100% - 24px);
   padding: 5px 8px 5px 11px;
   border-radius: 999px;
-  background: rgba(10, 14, 30, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: #181c28;
+  border: 1px solid #334155;
   color: #e2e8f0;
   font-size: 11px;
   line-height: 1.25;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
   pointer-events: auto;
 }

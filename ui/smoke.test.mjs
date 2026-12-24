@@ -20,6 +20,8 @@ import { describe, it } from "node:test";
 import {
   detectChromiumExecutable,
   MAX_BUNDLE_BYTES,
+  parseCssColor,
+  runContrastAudit,
   runSmokeChecks,
 } from "@danicat/mcp-app-kit-ui/smoke";
 
@@ -46,8 +48,9 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         {
           name: "frame-1-insights-default-no-auth-wall",
           click: 'button[data-action="tab-insights"]',
-          expectVisible: 'button[data-action="tab-insights"][aria-selected="true"]',
+          expectVisible: '#dr-standalone-banner-slot .kit-notice-banner',
           expectHidden: "dialog.kit-auth-dialog",
+          expectText: "Standalone preview",
         },
         {
           name: "switch-to-episodes",
@@ -903,6 +906,48 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             });
           }
 
+          // 7. Atlas Tree view uses opaque HUD surfaces (alpha === 1) in both Light and Dark mode
+          await frame.locator('button[data-action="tab-atlas"]').click();
+          await frame.locator('button[data-action="view-mode"][data-mode="garden"]').click();
+          await frame.locator(".dr-graph-tree .dr-graph-hud-left").waitFor({ state: "visible", timeout: 5000 });
+          const leftHudBg = await frame
+            .locator(".dr-graph-tree .dr-graph-hud-left")
+            .evaluate((el) => getComputedStyle(el).backgroundColor);
+          const rightHudBg = await frame
+            .locator(".dr-graph-tree .dr-graph-hud-right")
+            .evaluate((el) => getComputedStyle(el).backgroundColor);
+          assert.equal(
+            parseCssColor(leftHudBg).a,
+            1,
+            `Expected opaque Tree left HUD in ${theme} mode, got ${leftHudBg}`,
+          );
+          assert.equal(
+            parseCssColor(rightHudBg).a,
+            1,
+            `Expected opaque Tree right HUD in ${theme} mode, got ${rightHudBg}`,
+          );
+
+          if (SCREENSHOTS_DIR) {
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-atlas-tree-hud.png`),
+              fullPage: false,
+            });
+          }
+
+          // Verify Settings Appearance buttons read "System | Light | Dark"
+          await frame.locator('button[aria-label="Settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          const themeLabels = await frame
+            .locator('button[data-action="set-theme-pref"]')
+            .allTextContents();
+          assert.deepEqual(
+            themeLabels.map((s) => s.trim()),
+            ["System", "Light", "Dark"],
+            `Expected theme buttons ["System", "Light", "Dark"], got ${JSON.stringify(themeLabels)}`,
+          );
+          await frame.locator('button[aria-label="Close settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
+
           assert.deepEqual(runtimeErrors, [], `Runtime errors in hosted ${theme} run: ${runtimeErrors.join("; ")}`);
         } finally {
           await page.close();
@@ -912,5 +957,167 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
       await browser.close();
       await new Promise((resolveClose) => server.close(resolveClose));
     }
+  });
+
+  it("passes fail-closed WCAG 2.2 AA contrast audit across opposite-theme host overrides and Settings dialog", async (t) => {
+    const execPath = await detectChromiumExecutable().catch(() => null);
+    if (!execPath && !REQUIRE_BROWSER) {
+      t.skip("Chromium unavailable and REQUIRE_BROWSER != 1");
+      return;
+    }
+
+    const contrastMockHost = {
+      toolHandlers: {
+        app_get_settings: {
+          auth: {
+            configured: true,
+            backend: "gemini_enterprise",
+            env_path: "/tmp/dreams/.env",
+            env_exists: true,
+            project: "demo-project",
+            location: "global",
+            detail: "Gemini Enterprise configured",
+          },
+        },
+        app_get_app_config: {
+          ok: true,
+          auth: { configured: true, backend: "gemini_enterprise" },
+          okf_dir: "/tmp/dreams",
+          brain_dir: "/tmp/brain",
+          brain_dir_exists: true,
+          manifest_exists: true,
+          schedule_configured: true,
+          schedule_hour: 3,
+          schedule_minute: 0,
+          schedule_status: "configured (com.antigravity.dreams.plist)",
+          schedule_backend: "launchd",
+          schedule_healthy: true,
+          schedule_needs_repair: false,
+          schedule_exit_code: 0,
+          schedule_health_detail: "Healthy",
+          theme_preference: "system",
+          settings_path: "/tmp/dreams/settings.json",
+          config: {
+            default_model: "gemini-4-neon",
+            nap_model: "gemini-4-hydrogen",
+            projects_dir: "/tmp/projects",
+          },
+        },
+        app_save_settings: (args) => ({
+          ok: true,
+          auth: { configured: true, backend: "gemini_enterprise" },
+          okf_dir: "/tmp/dreams",
+          manifest_exists: true,
+          theme_preference: typeof args?.theme_preference === "string" ? args.theme_preference : "system",
+          config: {
+            default_model: "gemini-4-neon",
+            nap_model: "gemini-4-hydrogen",
+            projects_dir: "/tmp/projects",
+          },
+        }),
+        app_list_memory: {
+          cards: [
+            {
+              slug: "theme-isolation",
+              kind: "insights",
+              origin: "internal",
+              rel_path: "insights/theme-isolation.md",
+              title: "Theme Override Isolation",
+              description: "Strip host inline CSS variables whenever explicit Light or Dark mode is selected.",
+              score: 120,
+              territories: ["dreams"],
+              updated_at: new Date().toISOString(),
+            },
+          ],
+          total: 1,
+        },
+        app_get_stats: {
+          window_days: 30,
+          impressions: { total: 40, unique_sessions: 12 },
+          reads: { total: 14, root: 12, subagent: 2, unique_sessions: 10, pull_rate: 0.35, by_layer: [] },
+          top_cards: [{ card_path: "insights/theme-isolation.md", reads: 6, sessions: 5 }],
+          unpulled_cards: [],
+          recall: { total: 4, misses: 0 },
+        },
+        app_list_skill_drafts: { drafts: [], candidates: [], prompt: "", default_prompt: "" },
+        app_list_models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] },
+        app_get_routine: { pipeline: { version: 1, steps: [] }, run_state: { status: "idle" }, default_prompts: {} },
+        app_list_jobs: { jobs: [] },
+      },
+    };
+
+    const report = await runContrastAudit({
+      htmlPath: APP_HTML_PATH,
+      requireBrowser: REQUIRE_BROWSER,
+      viewport: { width: 1120, height: 820 },
+      mockHost: contrastMockHost,
+      assertNoHostColorBleed: true,
+      screenshotsDir: SCREENSHOTS_DIR,
+      screenshotPrefix: "dreams-contrast",
+      scenarios: [
+        {
+          name: "system-light",
+          hostTheme: "light",
+          appTheme: "system",
+        },
+        {
+          name: "system-dark",
+          hostTheme: "dark",
+          appTheme: "system",
+        },
+        {
+          name: "dark-in-light-host",
+          hostTheme: "light",
+          appTheme: "dark",
+          clicksHandleTheme: true,
+          clicks: [
+            'button[aria-label="Settings"]',
+            'button[data-action="set-theme-pref"][data-theme-pref="dark"]',
+            'button[aria-label="Close settings"]',
+          ],
+        },
+        {
+          name: "light-in-dark-host",
+          hostTheme: "dark",
+          appTheme: "light",
+          clicksHandleTheme: true,
+          clicks: [
+            'button[aria-label="Settings"]',
+            'button[data-action="set-theme-pref"][data-theme-pref="light"]',
+            'button[aria-label="Close settings"]',
+          ],
+        },
+        {
+          name: "settings-dark-in-light-host",
+          hostTheme: "light",
+          appTheme: "dark",
+          clicksHandleTheme: true,
+          clicks: [
+            'button[aria-label="Settings"]',
+            'button[data-action="set-theme-pref"][data-theme-pref="dark"]',
+          ],
+          expectOpenDialog: true,
+        },
+        {
+          name: "settings-light-in-dark-host",
+          hostTheme: "dark",
+          appTheme: "light",
+          clicksHandleTheme: true,
+          clicks: [
+            'button[aria-label="Settings"]',
+            'button[data-action="set-theme-pref"][data-theme-pref="light"]',
+          ],
+          expectOpenDialog: true,
+        },
+      ],
+    });
+
+    assert.equal(
+      report.ok,
+      true,
+      `Contrast audit failed with ${report.violations.length} violation(s):\n${JSON.stringify(report.violations, null, 2)}`,
+    );
+    assert.equal(report.violations.length, 0);
+    assert.ok(report.checkedElements > 0, "Expected contrast audit to check visible elements");
   });
 });

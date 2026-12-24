@@ -136,7 +136,7 @@ type DreamsConfigInput struct {
 	DeepResearchAgent    *string `json:"deep_research_agent,omitempty" jsonschema:"Deep Research agent ID for save"`
 	ProjectsDir          *string `json:"projects_dir,omitempty" jsonschema:"Root projects directory for Atlas Memory Tree"`
 	SkillPreviewPrompt   *string `json:"skill_preview_prompt,omitempty" jsonschema:"Custom default prompt for skill drafting"`
-	ThemePreference      *string `json:"theme_preference,omitempty" jsonschema:"UI theme preference: host, light, or dark"`
+	ThemePreference      *string `json:"theme_preference,omitempty" jsonschema:"UI theme preference: system, light, or dark"`
 	ScheduleEnabled      *bool   `json:"schedule_enabled,omitempty" jsonschema:"Enable or disable the nightly schedule for set_schedule"`
 	Enabled              *bool   `json:"enabled,omitempty" jsonschema:"Alias for schedule_enabled"`
 	ScheduleTime         string  `json:"schedule_time,omitempty" jsonschema:"Optional 24h HH:MM schedule time for set_schedule (e.g. 03:30)"`

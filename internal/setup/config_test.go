@@ -103,8 +103,8 @@ func TestNormalizeThemePreference(t *testing.T) {
 	valid := map[string]string{
 		"":       "",
 		"  ":     "",
-		"host":   "host",
-		"HOST":   "host",
+		"system": "system",
+		"SYSTEM": "system",
 		"light":  "light",
 		" Dark ": "dark",
 	}
@@ -117,7 +117,7 @@ func TestNormalizeThemePreference(t *testing.T) {
 			t.Errorf("NormalizeThemePreference(%q) = %q, want %q", in, got, want)
 		}
 	}
-	for _, bad := range []string{"auto", "system", "neon", "solarized"} {
+	for _, bad := range []string{"auto", "host", "neon", "solarized"} {
 		if _, err := NormalizeThemePreference(bad); err == nil {
 			t.Errorf("NormalizeThemePreference(%q) expected error, got nil", bad)
 		}
