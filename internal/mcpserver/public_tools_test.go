@@ -1,0 +1,795 @@
+// Copyright 2026 Daniela Petruzalek
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/danicat/mcp-app-kit/jobs"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/danicat/dreams/internal/llm"
+	"github.com/danicat/dreams/internal/mcpserver"
+	"github.com/danicat/dreams/internal/store"
+)
+
+type blockingPublicLLM struct {
+	mu      sync.Mutex
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingPublicLLM) GenerateJSON(ctx context.Context, req llm.JSONRequest) (llm.JSONResponse, error) {
+	if req.Grounded {
+		return llm.JSONResponse{
+			Data: map[string]any{
+				"worthy":       true,
+				"title":        "Deep Dive: Compact MCP Parity",
+				"description":  "Grounded deep dive summary for parity test.",
+				"when_to_read": "When designing MCP App tool parity.",
+				"proof_tier":   "T1",
+				"surprise":     "Action-multiplexed tools cut context bloat while preserving 100% parity.",
+				"alternatives": []string{"Use granular CRUD tools for small domains."},
+				"external_sources": []map[string]any{
+					{"url": "https://example.com/docs", "title": "Official Docs", "tier": "T1"},
+				},
+			},
+		}, nil
+	}
+	if strings.Contains(req.Prompt, "Schema slug:") {
+		md := "---\nname: parity-skill\ndescription: Parity test skill\nlicense: Apache-2.0\n---\n\n# Parity Skill\n"
+		if strings.Contains(req.Prompt, "User feedback to apply:") {
+			md += "\n## Revised\nApplied feedback.\n"
+		}
+		return llm.JSONResponse{
+			Data: map[string]any{
+				"skill_name":     "parity-skill",
+				"skill_markdown": md,
+				"summary":        "Drafted via dreams_skills",
+			},
+		}, nil
+	}
+	if strings.Contains(req.SystemInstruction, "Combine") || strings.Contains(req.Prompt, "Source Insight 1") || strings.Contains(req.Prompt, "insights/alpha.md") {
+		return llm.JSONResponse{
+			Data: map[string]any{
+				"slug":          "combined-alpha-beta",
+				"title":         "Combined Alpha Beta",
+				"description":   "Unified playbook synthesized from alpha and beta.",
+				"when_to_read":  "When working on parity tests.",
+				"territories":   []string{"dreams"},
+				"tags":          []string{"parity"},
+				"body_markdown": "## Rule\n\nKeep UI and AI tools aligned.\n",
+			},
+		}, nil
+	}
+	if b.started != nil {
+		b.once.Do(func() { close(b.started) })
+	}
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return llm.JSONResponse{}, ctx.Err()
+		}
+	}
+	return llm.JSONResponse{Data: map[string]any{}}, nil
+}
+
+func (b *blockingPublicLLM) DeepResearch(_ context.Context, _ llm.DeepResearchRequest) (llm.DeepResearchResponse, error) {
+	return llm.DeepResearchResponse{}, nil
+}
+
+func (b *blockingPublicLLM) ListModels(_ context.Context, _ string) ([]llm.ModelInfo, error) {
+	return []llm.ModelInfo{
+		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+		{ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen"},
+	}, nil
+}
+
+func (b *blockingPublicLLM) CheckAuth(_ context.Context) llm.AuthStatus {
+	return llm.AuthStatus{Configured: true, Backend: "fake"}
+}
+
+func connectPublicClient(t *testing.T, okfDir, brainDir, dataDir string, fakeLLM llm.Client) (*mcpserver.Server, *mcp.ClientSession, func()) {
+	t.Helper()
+	isolateTestEnv(t)
+
+	var installedHour, installedMinute int
+	srv, err := mcpserver.New(mcpserver.Config{
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		DataDir:   dataDir,
+		BinPath:   "/usr/local/bin/dreams",
+		LLM:       fakeLLM,
+		CmdRunner: noopCmdRunner{},
+		AppHTML:   "<!doctype html><html><body>Dreams Public Test UI</body></html>",
+		InstallSchedule: func(hour, minute int, okfDir, binPath, dataDir string) (string, error) {
+			installedHour, installedMinute = hour, minute
+			return "installed schedule", nil
+		},
+		UninstallSchedule: func(binPath string) (string, error) {
+			_ = installedHour
+			_ = installedMinute
+			return "removed schedule", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+
+	// Plain MCP client WITHOUT io.modelcontextprotocol/ui extension (Host AI model client).
+	t1, t2 := mcp.NewInMemoryTransports()
+	ctx := context.Background()
+	srvSess, err := srv.MCPServer().Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "host-ai-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	cleanup := func() {
+		_ = cs.Close()
+		_ = srvSess.Close()
+		srv.Close()
+	}
+	return srv, cs, cleanup
+}
+
+func seedPublicBundle(t *testing.T, okfDir string) {
+	t.Helper()
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	files := map[string]string{
+		"index.md": "# Dreams Index\n\n- [Alpha Insight](insights/alpha.md)\n",
+		"atlas/dreams.md": `---
+type: spatial
+territory: dreams
+title: Dreams Architecture
+description: Core architecture rules for Dreams.
+when_to_read: When changing Dreams MCP tools.
+generated_at: "2026-12-20T03:00:00Z"
+---
+# Dreams Architecture
+
+Keep UI and MCP handlers shared.
+`,
+		"insights/alpha.md": `---
+type: schema
+origin: internal
+title: Alpha Insight
+description: Alpha cross-project playbook for parity.
+when_to_read: When designing compact MCP tools.
+score: 120
+territories: [dreams]
+tags: [mcp, parity]
+promotion_eligible: true
+generated_at: "2026-12-20T03:00:00Z"
+---
+# Alpha Insight
+
+Use compact action-multiplexed tools.
+`,
+		"insights/beta.md": `---
+type: schema
+origin: internal
+title: Beta Insight
+description: Beta playbook for safe deletes.
+when_to_read: When adding destructive actions.
+score: 90
+territories: [dreams]
+tags: [safety]
+generated_at: "2026-12-20T03:00:00Z"
+---
+# Beta Insight
+
+Require confirm: true for permanent deletes.
+`,
+		"graveyard/retired-one.md": `---
+type: schema
+origin: internal
+title: Retired One
+description: Archived insight for revive tests.
+score: 0
+territories: [dreams]
+---
+# Retired One
+
+Archived content.
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(okfDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+}
+
+func decodeStructured[T any](t *testing.T, res *mcp.CallToolResult) T {
+	t.Helper()
+	var out T
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal structured content (%s): %v", string(raw), err)
+	}
+	return out
+}
+
+func TestPublicTools_DreamsMemory(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	dataDir := t.TempDir()
+	seedPublicBundle(t, okfDir)
+
+	_, cs, cleanup := connectPublicClient(t, okfDir, brainDir, dataDir, &blockingPublicLLM{})
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. list
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "list", "kind": "insights"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(list) failed: err=%v res=%+v", err, res)
+	}
+	listOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if listOut.List == nil || listOut.List.Total != 2 {
+		t.Fatalf("expected 2 insights, got %+v", listOut.List)
+	}
+
+	// 2. read
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "read", "rel_path": "insights/alpha.md"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(read) failed: err=%v res=%+v", err, res)
+	}
+	readOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if readOut.Card == nil || readOut.Card.Title != "Alpha Insight" {
+		t.Fatalf("unexpected read card: %+v", readOut.Card)
+	}
+
+	// 3. search (query, territory, show_all, and empty error)
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "search", "query": "parity"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(search query) failed: err=%v res=%+v", err, res)
+	}
+	searchOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if searchOut.Search == nil || searchOut.Search.Hits == 0 {
+		t.Fatalf("expected search hits for parity, got %+v", searchOut.Search)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "search", "territory": "dreams"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(search territory) failed: err=%v res=%+v", err, res)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "search", "show_all": true},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(search show_all) failed: err=%v res=%+v", err, res)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "search"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected error on empty dreams_memory(search)")
+	}
+
+	// 4. graph
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "graph"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(graph) failed: err=%v res=%+v", err, res)
+	}
+	graphOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if graphOut.Graph == nil || len(graphOut.Graph.Projects) == 0 {
+		t.Fatalf("expected non-empty memory graph, got %+v", graphOut.Graph)
+	}
+
+	// 5. stats
+	harvestFalse := false
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "stats", "days": 7, "harvest": harvestFalse},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(stats) failed: err=%v res=%+v", err, res)
+	}
+	statsOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if statsOut.Stats == nil || statsOut.Stats.WindowDays != 7 {
+		t.Fatalf("unexpected stats output: %+v", statsOut.Stats)
+	}
+
+	// 6. revive
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "revive", "slug": "retired-one"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(revive) failed: err=%v res=%+v", err, res)
+	}
+	revOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if revOut.Revive == nil || !revOut.Revive.Revived {
+		t.Fatalf("expected revived=true, got %+v", revOut.Revive)
+	}
+
+	// 7. delete active card moves to graveyard without needing confirm
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete", "rel_path": "insights/retired-one.md"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(delete active) failed: err=%v res=%+v", err, res)
+	}
+	delActive := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if delActive.Delete == nil || delActive.Delete.Permanent || !delActive.Delete.Deleted {
+		t.Fatalf("expected reversible move to graveyard, got %+v", delActive.Delete)
+	}
+
+	// 8. permanent delete in graveyard requires confirm: true
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete", "rel_path": "graveyard/retired-one.md"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected permanent graveyard delete without confirm:true to fail")
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete", "rel_path": "graveyard/retired-one.md", "confirm": true},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(delete graveyard confirmed) failed: err=%v res=%+v", err, res)
+	}
+	delPerm := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if delPerm.Delete == nil || !delPerm.Delete.Permanent {
+		t.Fatalf("expected permanent=true, got %+v", delPerm.Delete)
+	}
+
+	// 9. delete_all requires confirm: true
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete_all", "kind": "insights"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected delete_all without confirm:true to fail")
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete_all", "kind": "insights", "confirm": true},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(delete_all confirmed) failed: err=%v res=%+v", err, res)
+	}
+	delAllOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if delAllOut.DeleteAll == nil || delAllOut.DeleteAll.Count != 2 {
+		t.Fatalf("expected delete_all count=2, got %+v", delAllOut.DeleteAll)
+	}
+
+	// 10. unknown action fails fast
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "bogus"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected unknown action error")
+	}
+}
+
+func TestPublicTools_DreamsResearchAndRoutineAndJobSharing(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	dataDir := t.TempDir()
+	seedPublicBundle(t, okfDir)
+
+	fakeLLM := &blockingPublicLLM{}
+	_, cs, cleanup := connectPublicClient(t, okfDir, brainDir, dataDir, fakeLLM)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. dreams_research(combine) merges alpha + beta and archives originals to graveyard
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_research",
+		Arguments: map[string]any{
+			"action":    "combine",
+			"rel_paths": []string{"insights/alpha.md", "insights/beta.md"},
+			"guidance":  "Unify into one compact parity rule.",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_research(combine) failed: err=%v res=%+v", err, res)
+	}
+	combOut := decodeStructured[mcpserver.DreamsResearchOutput](t, res)
+	if combOut.Combine == nil || combOut.Combine.RelPath == "" {
+		t.Fatalf("unexpected combine result: %+v", combOut)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "alpha.md")); err != nil {
+		t.Errorf("expected alpha.md archived to graveyard: %v", err)
+	}
+
+	// 2. dreams_research(dig_deeper) launches tracked job visible via dreams_routine(jobs/job_status)
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_research",
+		Arguments: map[string]any{
+			"action":   "dig_deeper",
+			"rel_path": "atlas/dreams.md",
+			"focus":    "Check MCP tool visibility patterns",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_research(dig_deeper) failed: err=%v res=%+v", err, res)
+	}
+	digOut := decodeStructured[mcpserver.DreamsResearchOutput](t, res)
+	if digOut.DigDeeper == nil || digOut.DigDeeper.RunID == "" {
+		t.Fatalf("expected run_id from dig_deeper: %+v", digOut)
+	}
+
+	// Wait for dig_deeper job to settle via dreams_routine(job_status)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "dreams_routine",
+			Arguments: map[string]any{"action": "job_status", "job_id": digOut.DigDeeper.RunID},
+		})
+		if err != nil || stRes.IsError {
+			t.Fatalf("dreams_routine(job_status) failed: err=%v res=%+v", err, stRes)
+		}
+		stOut := decodeStructured[mcpserver.DreamsRoutineOutput](t, stRes)
+		if stOut.Job != nil && stOut.Job.State != jobs.StateRunning {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 3. dreams_routine(get, save, run, jobs, cancel)
+	getRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "get"},
+	})
+	if err != nil || getRes.IsError {
+		t.Fatalf("dreams_routine(get) failed: err=%v res=%+v", err, getRes)
+	}
+	getOut := decodeStructured[mcpserver.DreamsRoutineOutput](t, getRes)
+	if getOut.Routine == nil || len(getOut.Routine.Pipeline.Steps) == 0 {
+		t.Fatalf("expected pipeline steps: %+v", getOut)
+	}
+
+	saveRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_routine",
+		Arguments: map[string]any{
+			"action":   "save",
+			"pipeline": getOut.Routine.Pipeline,
+		},
+	})
+	if err != nil || saveRes.IsError {
+		t.Fatalf("dreams_routine(save) failed: err=%v res=%+v", err, saveRes)
+	}
+
+	runRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "run", "step": "nap", "dry_run": true},
+	})
+	if err != nil || runRes.IsError {
+		t.Fatalf("dreams_routine(run) failed: err=%v res=%+v", err, runRes)
+	}
+	runOut := decodeStructured[mcpserver.DreamsRoutineOutput](t, runRes)
+	if runOut.Run == nil || runOut.Run.RunID == "" {
+		t.Fatalf("expected run_id from dreams_routine(run): %+v", runOut)
+	}
+
+	jobsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "jobs"},
+	})
+	if err != nil || jobsRes.IsError {
+		t.Fatalf("dreams_routine(jobs) failed: err=%v res=%+v", err, jobsRes)
+	}
+	jobsOut := decodeStructured[mcpserver.DreamsRoutineOutput](t, jobsRes)
+	if jobsOut.Jobs == nil || len(jobsOut.Jobs.Jobs) < 2 {
+		t.Fatalf("expected dig_deeper + nap jobs in canonical jobMgr, got %+v", jobsOut.Jobs)
+	}
+
+	cancelRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "cancel", "job_id": runOut.Run.RunID},
+	})
+	if err != nil || cancelRes.IsError {
+		t.Fatalf("dreams_routine(cancel) failed: err=%v res=%+v", err, cancelRes)
+	}
+
+	// Unknown actions fail fast
+	for _, tc := range []struct{ tool, action string }{
+		{"dreams_research", "bogus"},
+		{"dreams_routine", "bogus"},
+	} {
+		bad, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tc.tool,
+			Arguments: map[string]any{"action": tc.action},
+		})
+		if err == nil && !bad.IsError {
+			t.Errorf("%s(%s) expected error", tc.tool, tc.action)
+		}
+	}
+}
+
+func TestPublicTools_DreamsSkillsAndConfigAndAuthIsolation(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	dataDir := t.TempDir()
+	seedPublicBundle(t, okfDir)
+
+	// Write a secret sentinel into .env to verify dreams_config NEVER leaks it.
+	secretSentinel := "AIzaSyPublicToolSecretSentinel999"
+	if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY="+secretSentinel+"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	_, cs, cleanup := connectPublicClient(t, okfDir, brainDir, dataDir, &blockingPublicLLM{})
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. dreams_skills: list -> draft -> revise -> promote -> set_prompt -> discard
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "list"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(list) failed: err=%v res=%+v", err, res)
+	}
+	skList := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
+	if skList.List == nil || len(skList.List.Candidates) != 1 || skList.List.Candidates[0].Slug != "alpha" {
+		t.Fatalf("expected alpha candidate, got %+v", skList.List)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "draft", "slug": "alpha", "model": "gemini-4-neon", "thinking_level": "low"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(draft) failed: err=%v res=%+v", err, res)
+	}
+	skDraft := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
+	if skDraft.Draft == nil || !strings.Contains(skDraft.Draft.SkillMarkdown, "Parity Skill") {
+		t.Fatalf("unexpected draft: %+v", skDraft.Draft)
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "alpha.json")); err != nil {
+		t.Fatalf("expected draft persisted inside skill_drafts/: %v", err)
+	}
+
+	// revise fails fast without feedback
+	badRev, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "revise", "slug": "alpha"},
+	})
+	if err == nil && !badRev.IsError {
+		t.Fatalf("expected dreams_skills(revise) without feedback to fail")
+	}
+
+	// revise auto-loads saved draft when previous_draft is omitted
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "revise", "slug": "alpha", "feedback": "Add concise checklist"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(revise) failed: err=%v res=%+v", err, res)
+	}
+	skRev := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
+	if skRev.Draft == nil || !strings.Contains(skRev.Draft.SkillMarkdown, "Applied feedback.") {
+		t.Fatalf("expected revised markdown, got %+v", skRev.Draft)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "promote", "slug": "alpha", "installed_path": "~/.gemini/config/skills/parity-skill/SKILL.md"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(promote) failed: err=%v res=%+v", err, res)
+	}
+	skProm := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
+	if skProm.Promote == nil || !skProm.Promote.Promoted || skProm.Promote.Draft.InstalledPath == "" {
+		t.Fatalf("unexpected promote output: %+v", skProm.Promote)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "set_prompt", "prompt": "Keep skills under 100 lines."},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(set_prompt) failed: err=%v res=%+v", err, res)
+	}
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "set_prompt", "prompt": ""},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(set_prompt reset) failed: err=%v res=%+v", err, res)
+	}
+	skReset := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
+	if !skReset.ResetDef {
+		t.Fatalf("expected reset_to_default=true: %+v", skReset)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_skills",
+		Arguments: map[string]any{"action": "discard", "slug": "alpha"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_skills(discard) failed: err=%v res=%+v", err, res)
+	}
+
+	// 2. dreams_config: get (zero secrets, zero root_session_count, secret-free auth readiness)
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "get"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_config(get) failed: err=%v res=%+v", err, res)
+	}
+	cfgRaw, _ := json.Marshal(res.StructuredContent)
+	if strings.Contains(string(cfgRaw), secretSentinel) {
+		t.Fatalf("dreams_config(get) leaked .env secret!")
+	}
+	if strings.Contains(string(cfgRaw), `"root_session_count"`) {
+		t.Fatalf("dreams_config(get) still exposes dead root_session_count field: %s", string(cfgRaw))
+	}
+	cfgOut := decodeStructured[mcpserver.DreamsConfigOutput](t, res)
+	if cfgOut.Config == nil || !cfgOut.Config.Auth.Configured || cfgOut.Config.Auth.Backend != "gemini_api" {
+		t.Fatalf("expected secret-free auth readiness configured/gemini_api, got %+v", cfgOut.Config)
+	}
+
+	// save
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_config",
+		Arguments: map[string]any{
+			"action":           "save",
+			"default_model":    "gemini-4-neon",
+			"theme_preference": "dark",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, res)
+	}
+	savedCfg := decodeStructured[mcpserver.DreamsConfigOutput](t, res)
+	if savedCfg.Config == nil || savedCfg.Config.ThemePreference != "dark" {
+		t.Fatalf("unexpected saved config: %+v", savedCfg.Config)
+	}
+
+	// set_schedule with HH:MM, invalid HH:MM, and missing schedule_enabled
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_config",
+		Arguments: map[string]any{
+			"action":           "set_schedule",
+			"schedule_enabled": true,
+			"schedule_time":    "04:15",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_config(set_schedule) failed: err=%v res=%+v", err, res)
+	}
+	schedOut := decodeStructured[mcpserver.DreamsConfigOutput](t, res)
+	if schedOut.Schedule == nil || !schedOut.Schedule.ScheduleConfigured {
+		t.Fatalf("unexpected schedule output: %+v", schedOut.Schedule)
+	}
+
+	for _, badArgs := range []map[string]any{
+		{"action": "set_schedule"},
+		{"action": "set_schedule", "schedule_enabled": true, "schedule_time": "25:99"},
+		{"action": "bogus"},
+	} {
+		bad, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: badArgs})
+		if err == nil && !bad.IsError {
+			t.Errorf("dreams_config(%v) expected error", badArgs)
+		}
+	}
+
+	// list_models
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "list_models", "family_prefix": "gemini-4"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_config(list_models) failed: err=%v res=%+v", err, res)
+	}
+	modelsOut := decodeStructured[mcpserver.DreamsConfigOutput](t, res)
+	if modelsOut.Models == nil || len(modelsOut.Models.Models) != 2 {
+		t.Fatalf("expected 2 models, got %+v", modelsOut.Models)
+	}
+
+	// 3. Credential tools MUST remain blocked for non-UI clients.
+	for _, authTool := range []string{"app_get_settings", "app_configure_enterprise_auth", "app_refresh_auth"} {
+		authRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: authTool, Arguments: map[string]any{}})
+		if err == nil && !authRes.IsError {
+			t.Errorf("credential tool %q should be blocked without UI capability", authTool)
+		}
+	}
+}
+
+func TestPublicTools_UnconfiguredAppAIFailsFast(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	dataDir := t.TempDir()
+	seedPublicBundle(t, okfDir)
+
+	// Nil LLMClient + empty dataDir (.env missing) -> unconfigured App AI.
+	_, cs, cleanup := connectPublicClient(t, okfDir, brainDir, dataDir, nil)
+	defer cleanup()
+	ctx := context.Background()
+
+	cases := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"dreams_research", map[string]any{"action": "dig_deeper", "rel_path": "atlas/dreams.md"}},
+		{"dreams_research", map[string]any{"action": "combine", "rel_paths": []string{"insights/alpha.md", "insights/beta.md"}}},
+		{"dreams_routine", map[string]any{"action": "run", "step": "nap"}},
+		{"dreams_skills", map[string]any{"action": "draft", "slug": "alpha"}},
+		{"dreams_config", map[string]any{"action": "test_model", "model": "gemini-4-neon"}},
+	}
+	for _, tc := range cases {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+		if err == nil && !res.IsError {
+			t.Errorf("%s(%v) should fail fast when App AI is unconfigured", tc.tool, tc.args)
+			continue
+		}
+		var text string
+		if res != nil {
+			for _, c := range res.Content {
+				if tcContent, ok := c.(*mcp.TextContent); ok {
+					text += tcContent.Text
+				}
+			}
+		}
+		if err != nil {
+			text += err.Error()
+		}
+		if !strings.Contains(text, "Configure App AI") {
+			t.Errorf("%s(%v) error = %q, want pointer to Configure App AI", tc.tool, tc.args, text)
+		}
+	}
+}

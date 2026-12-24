@@ -257,10 +257,10 @@ interface RuntimeConfigInfo {
 
 interface AppConfigInfo {
   ok?: boolean;
+  auth?: { configured?: boolean; backend?: string };
   okf_dir?: string;
   brain_dir?: string;
   brain_dir_exists?: boolean;
-  root_session_count?: number;
   manifest_exists?: boolean;
   schedule_configured?: boolean;
   schedule_hour?: number;
@@ -1906,11 +1906,18 @@ async function deleteAllInCurrentLayer(): Promise<void> {
 
 function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
   const rawTab = typeof args?.tab === 'string' ? args.tab.trim().toLowerCase() : '';
+  const rawView = typeof args?.view === 'string' ? args.view.trim().toLowerCase() : '';
   const territory = typeof args?.territory === 'string' ? args.territory.trim() : '';
   const card = typeof args?.card === 'string' ? args.card.trim() : '';
 
   let tab: ActiveTab = 'insights';
   let graveyard = false;
+  let viewMode: MemoryViewMode | '' =
+    rawView === 'tree' || rawView === 'garden'
+      ? 'garden'
+      : rawView === 'list' || rawView === 'cosmos'
+        ? rawView
+        : '';
 
   if (card) {
     if (card.startsWith('episodes/')) {
@@ -1923,6 +1930,9 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
     } else {
       tab = 'insights';
     }
+  } else if (rawTab === 'graveyard') {
+    tab = 'insights';
+    graveyard = true;
   } else if (
     rawTab === 'insights' ||
     rawTab === 'episodes' ||
@@ -1931,11 +1941,17 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
     rawTab === 'routine'
   ) {
     tab = rawTab;
+  } else if (viewMode === 'garden' || viewMode === 'cosmos') {
+    tab = 'atlas';
   } else if (rawTab === 'memory' || rawTab === 'triage' || Boolean(territory)) {
     tab = 'insights';
   }
 
-  const sig = `${tab}|${graveyard ? 'gy' : ''}|${territory}|${card}`;
+  if (tab !== 'atlas' || graveyard) {
+    viewMode = '';
+  }
+
+  const sig = `${tab}|${viewMode}|${graveyard ? 'gy' : ''}|${territory}|${card}`;
 
   if (state.bootstrapped && sig === state.lastOpenSignature) {
     return;
@@ -1945,6 +1961,12 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
 
   state.tab = tab;
   state.graveyardMode = graveyard;
+  if (tab === 'atlas' && viewMode) {
+    state.memoryViewMode = viewMode;
+  } else if (tab !== 'atlas' || graveyard) {
+    disposeActiveGraph();
+    state.memoryViewMode = 'list';
+  }
   state.detailReturnStack = [];
   if (territory) {
     state.territoryFilter = territory;
@@ -1969,7 +1991,7 @@ app.addEventListener('toolinput', ({ arguments: args }) => {
 
 app.addEventListener('toolresult', (result) => {
   try {
-    const payload = extractPayload<{ tab?: string; territory?: string; card?: string }>(result);
+    const payload = extractPayload<{ tab?: string; view?: string; territory?: string; card?: string }>(result);
     if (payload) {
       applyInitialOpenArgs(payload as Record<string, unknown>);
     } else if (!state.bootstrapped) {

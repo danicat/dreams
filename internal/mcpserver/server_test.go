@@ -198,6 +198,20 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 
+	expectedPublic := map[string]bool{
+		"open_dreams":     true,
+		"dreams_memory":   true,
+		"dreams_research": true,
+		"dreams_routine":  true,
+		"dreams_skills":   true,
+		"dreams_config":   true,
+	}
+	expectedAuthAppOnly := map[string]bool{
+		"app_get_settings":              false,
+		"app_configure_enterprise_auth": false,
+		"app_refresh_auth":              false,
+	}
+
 	var modelVisible []string
 	appOnlyCount := 0
 	for _, tool := range toolsRes.Tools {
@@ -220,19 +234,36 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 			}
 			continue
 		}
+		if expectedPublic[tool.Name] {
+			modelVisible = append(modelVisible, tool.Name)
+			if uiMeta != nil {
+				if vis, ok := uiMeta["visibility"].([]any); ok && len(vis) == 1 && vis[0] == "app" {
+					t.Errorf("public tool %q must be model-visible, not app-only", tool.Name)
+				}
+			}
+			continue
+		}
 		vis, _ := uiMeta["visibility"].([]any)
 		if len(vis) != 1 || vis[0] != "app" {
 			t.Errorf("tool %q must have visibility [\"app\"], got %v", tool.Name, vis)
 		} else {
 			appOnlyCount++
+			if _, isAuth := expectedAuthAppOnly[tool.Name]; isAuth {
+				expectedAuthAppOnly[tool.Name] = true
+			}
 		}
 	}
 
-	if len(modelVisible) != 1 {
-		t.Errorf("model-visible tools = %v, want exactly [open_dreams]", modelVisible)
+	if len(modelVisible) != len(expectedPublic) {
+		t.Errorf("model-visible tools = %v, want %d tools (%v)", modelVisible, len(expectedPublic), expectedPublic)
 	}
-	if appOnlyCount == 0 || appOnlyCount != len(toolsRes.Tools)-1 {
-		t.Errorf("app-only tool count = %d out of %d total tools, want every non-open_dreams tool app-only", appOnlyCount, len(toolsRes.Tools))
+	for authTool, seen := range expectedAuthAppOnly {
+		if !seen {
+			t.Errorf("credential tool %q must be registered with visibility [\"app\"]", authTool)
+		}
+	}
+	if appOnlyCount == 0 || appOnlyCount != len(toolsRes.Tools)-len(expectedPublic) {
+		t.Errorf("app-only tool count = %d out of %d total tools, want %d", appOnlyCount, len(toolsRes.Tools), len(toolsRes.Tools)-len(expectedPublic))
 	}
 
 	// Read embedded UI resource.
@@ -1150,21 +1181,29 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 
 	_, cs, cleanup := startClient()
 
-	// 1. open_dreams tab routing & defaults.
+	// 1. open_dreams tab & Atlas view routing & defaults.
 	openCases := []struct {
-		name    string
-		args    map[string]any
-		wantTab string
+		name     string
+		args     map[string]any
+		wantTab  string
+		wantView string
 	}{
-		{"empty defaults to insights", map[string]any{}, "insights"},
-		{"legacy memory maps to insights", map[string]any{"tab": "memory"}, "insights"},
-		{"explicit routine", map[string]any{"tab": "routine"}, "routine"},
-		{"explicit episodes", map[string]any{"tab": "episodes"}, "episodes"},
-		{"explicit atlas", map[string]any{"tab": "atlas"}, "atlas"},
-		{"explicit skills", map[string]any{"tab": "skills"}, "skills"},
-		{"card episodes routes to episodes", map[string]any{"card": "episodes/20261210_ep1.md"}, "episodes"},
-		{"card atlas routes to atlas", map[string]any{"card": "atlas/dreams.md"}, "atlas"},
-		{"card insights routes to insights", map[string]any{"card": "insights/grounded-card.md"}, "insights"},
+		{"empty defaults to insights", map[string]any{}, "insights", ""},
+		{"legacy memory maps to insights", map[string]any{"tab": "memory"}, "insights", ""},
+		{"explicit routine", map[string]any{"tab": "routine"}, "routine", ""},
+		{"explicit episodes", map[string]any{"tab": "episodes"}, "episodes", ""},
+		{"explicit atlas", map[string]any{"tab": "atlas"}, "atlas", ""},
+		{"explicit atlas tree", map[string]any{"tab": "atlas", "view": "tree"}, "atlas", "tree"},
+		{"explicit atlas cosmos", map[string]any{"tab": "atlas", "view": "cosmos"}, "atlas", "cosmos"},
+		{"explicit atlas list", map[string]any{"tab": "atlas", "view": "list"}, "atlas", "list"},
+		{"view cosmos infers atlas tab", map[string]any{"view": "cosmos"}, "atlas", "cosmos"},
+		{"view ignored on non-atlas tab", map[string]any{"tab": "insights", "view": "tree"}, "insights", ""},
+		{"explicit graveyard", map[string]any{"tab": "graveyard"}, "graveyard", ""},
+		{"explicit skills", map[string]any{"tab": "skills"}, "skills", ""},
+		{"card episodes routes to episodes", map[string]any{"card": "episodes/20261210_ep1.md"}, "episodes", ""},
+		{"card atlas routes to atlas", map[string]any{"card": "atlas/dreams.md"}, "atlas", ""},
+		{"card graveyard routes to graveyard", map[string]any{"card": "graveyard/old-card.md"}, "graveyard", ""},
+		{"card insights routes to insights", map[string]any{"card": "insights/grounded-card.md"}, "insights", ""},
 	}
 	for _, tc := range openCases {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "open_dreams", Arguments: tc.args})
@@ -1176,8 +1215,8 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 		if err := json.Unmarshal(raw, &out); err != nil {
 			t.Fatalf("unmarshal open_dreams (%s): %v", tc.name, err)
 		}
-		if out.Tab != tc.wantTab {
-			t.Errorf("open_dreams (%s) tab = %q, want %q", tc.name, out.Tab, tc.wantTab)
+		if out.Tab != tc.wantTab || out.View != tc.wantView {
+			t.Errorf("open_dreams (%s) = (tab=%q, view=%q), want (%q, %q)", tc.name, out.Tab, out.View, tc.wantTab, tc.wantView)
 		}
 	}
 

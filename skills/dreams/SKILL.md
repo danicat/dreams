@@ -27,16 +27,22 @@ metadata:
 
 ---
 
-## Interactive UI (`open_dreams` Global MCP App)
+## MCP Tools First (`open_dreams` + 5 Programmatic Tools)
 
-Dreams bundles a full-page **Global MCP App** exposed through a single eager tool: `open_dreams`. **Prefer `open_dreams` first** for routine configuration and interactive browsing. Call `open_dreams` (with optional `tab`, `territory`, or `card` arguments) whenever the user wants to:
+Dreams exposes **6 model-visible MCP tools**: 1 eager UI entrypoint (`open_dreams`) and 5 lazy-loaded programmatic tools backed by the same server `jobMgr` and storage layer as the UI. **Prefer these MCP tools over shelling out to the CLI** so edits, schedules, and background runs stay in sync with an open Dreams window:
 
-- Configure the nightly routine (`pipeline.json`): toggle steps on/off, pick weekdays, select models, thinking levels, and caps, and run or cancel individual steps with live logs.
-- Run an initial nap and toggle the nightly schedule (`launchd` on macOS or `crontab` on Linux).
-- Browse and filter `atlas/`, `episodes/`, `insights/`, and `graveyard/` cards in List, Tree, or Cosmos views, run **Dig deeper**, combine related insights, revive graveyard entries, or draft and track skills.
-- Inspect pull-rate telemetry and read-only auth diagnostics.
+| Tool | Actions / Parameters | Purpose |
+| :--- | :--- | :--- |
+| **`open_dreams`** *(eager)* | `tab` (`insights`, `episodes`, `atlas`, `graveyard`, `skills`, `routine`), `view` (`list`, `tree`, `cosmos` for `atlas`), `territory`, `card` | Open or focus the full-page Global MCP App directly on the requested tab, graph view, or card. |
+| **`dreams_memory`** | `list`, `read`, `search`, `graph`, `stats`, `revive`, `delete`, `delete_all` | Browse, search (`recall`), read resolved supporting episodes, inspect the Atlas memory graph, check telemetry stats, revive archived cards, or archive/delete cards (`confirm: true` required for permanent `graveyard/*` deletes and `delete_all`). |
+| **`dreams_research`** | `dig_deeper`, `combine` | Start web-grounded deep research on a card or merge 2+ insights into one unified insight (archiving originals to `graveyard/`). |
+| **`dreams_routine`** | `get`, `save`, `run`, `jobs`, `job_status`, `cancel` | Read or update `pipeline.json`, launch `all`/`nap`/single-step runs with live UI progress, and inspect or cancel background jobs. |
+| **`dreams_skills`** | `list`, `draft`, `revise`, `promote`, `discard`, `set_prompt` | Manage promotion-ready candidates, `SKILL.md` drafts inside `~/.agents/dreams/skill_drafts/`, promoted skill records, and the custom skill prompt. Never edits external skill repos. |
+| **`dreams_config`** | `get`, `save`, `set_schedule`, `list_models`, `test_model` | Read or save non-secret preferences and secret-free `auth` readiness, toggle/update the nightly OS schedule, list Gemini models, or run a zero-fallback model probe. |
 
-> **App AI credentials boundary**: Raw API keys are never accepted in the webview iframe or chat. Dreams opens directly onto **Insights** for read-only browsing without requiring credentials. When you invoke an App AI action without a valid `${PLUGIN_DATA}/.env` (or open **Settings (`⌘,`)** -> **Configure App AI**), the **Configure App AI** dialog lets you save and test Gemini Enterprise (Project ID + Location using Google Cloud ADC) or view the exact `.env` path and click **Refresh** to validate an API key.
+> **App AI credentials boundary**: Raw API keys are never accepted in chat, model tools, or settings JSON. `dreams_config` is strictly non-secret; credential tools remain UI-only (`visibility: ["app"]`). When an App AI action runs without a valid `${PLUGIN_DATA}/.env`, call `open_dreams` and open **Settings (`⌘,`)** -> **Configure App AI** (or run the `setup auth` CLI below).
+
+Reserve the shell CLI subcommands below for headless automation, cron scripts, strict bundle checks (`status --strict`), standalone `setup auth`, and raw transcript tracing (`trace --raw`).
 
 ---
 

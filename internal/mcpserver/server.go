@@ -84,14 +84,14 @@ type Server struct {
 	authStore      *auth.Store
 	geminiProvider *gemini.Provider
 	settingsStore  *settings.Store
-	jobMgr        *jobs.Manager
-	baseCtx       context.Context
-	baseCancel    context.CancelFunc
-	logger        *slog.Logger
-	eng           *engine.Engine
-	llmClient     llm.Client
-	mcpSrv        *mcp.Server
-	appHTML       string
+	jobMgr         *jobs.Manager
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	logger         *slog.Logger
+	eng            *engine.Engine
+	llmClient      llm.Client
+	mcpSrv         *mcp.Server
+	appHTML        string
 
 	mu                 sync.Mutex
 	modelsCache        []llm.ModelInfo
@@ -100,7 +100,7 @@ type Server struct {
 	modelsCacheAuthRev uint64
 }
 
-// New constructs and registers the Dreams MCP server (1 model-visible tool,
+// New constructs and registers the Dreams MCP server (6 model-visible tools,
 // 1 UI resource, and 27 app-only tools).
 func New(cfg Config) (*Server, error) {
 	if cfg.OKFDir == "" {
@@ -289,7 +289,8 @@ func (s *Server) resolveAppHTML() (string, error) {
 
 // OpenDreamsInput contains optional launch arguments for open_dreams.
 type OpenDreamsInput struct {
-	Tab       string `json:"tab,omitempty" jsonschema:"Optional initial tab: insights (default), episodes, atlas, skills, or routine"`
+	Tab       string `json:"tab,omitempty" jsonschema:"Optional initial tab: insights (default), episodes, atlas, graveyard, skills, or routine"`
+	View      string `json:"view,omitempty" jsonschema:"Optional Atlas view mode: list (default), tree, or cosmos"`
 	Territory string `json:"territory,omitempty" jsonschema:"Optional territory slug to filter Memory tab"`
 	Card      string `json:"card,omitempty" jsonschema:"Optional bundle-relative card path to open"`
 }
@@ -297,6 +298,7 @@ type OpenDreamsInput struct {
 // OpenDreamsOutput is the minimal structured payload returned by open_dreams.
 type OpenDreamsOutput struct {
 	Tab       string `json:"tab"`
+	View      string `json:"view,omitempty"`
 	Territory string `json:"territory,omitempty"`
 	Card      string `json:"card,omitempty"`
 	OKFDir    string `json:"okf_dir"`
@@ -485,18 +487,18 @@ type SetScheduleInput struct {
 
 // SetScheduleOutput reports the resulting schedule state after installation or removal.
 type SetScheduleOutput struct {
-	ScheduleConfigured    bool   `json:"schedule_configured"`
-	ScheduleHour          int    `json:"schedule_hour"`
-	ScheduleMinute        int    `json:"schedule_minute"`
-	Detail                string `json:"detail"`
-	Message               string `json:"message"`
-	ScheduleStatus        string `json:"schedule_status"`
-	ScheduleBackend       string `json:"schedule_backend"`
-	SchedulePath          string `json:"schedule_path,omitempty"`
-	ScheduleHealthy       bool   `json:"schedule_healthy"`
-	ScheduleExitCode      int    `json:"schedule_exit_code"`
-	ScheduleNeedsRepair   bool   `json:"schedule_needs_repair"`
-	ScheduleHealthDetail  string `json:"schedule_health_detail,omitempty"`
+	ScheduleConfigured   bool   `json:"schedule_configured"`
+	ScheduleHour         int    `json:"schedule_hour"`
+	ScheduleMinute       int    `json:"schedule_minute"`
+	Detail               string `json:"detail"`
+	Message              string `json:"message"`
+	ScheduleStatus       string `json:"schedule_status"`
+	ScheduleBackend      string `json:"schedule_backend"`
+	SchedulePath         string `json:"schedule_path,omitempty"`
+	ScheduleHealthy      bool   `json:"schedule_healthy"`
+	ScheduleExitCode     int    `json:"schedule_exit_code"`
+	ScheduleNeedsRepair  bool   `json:"schedule_needs_repair"`
+	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
 }
 
 // SaveSettingsInput updates non-secret app preferences in ${PLUGIN_DATA}/settings.json
@@ -557,6 +559,8 @@ type PreviewSkillInput struct {
 	Feedback      string `json:"feedback,omitempty" jsonschema:"Optional user feedback to revise the previous draft"`
 	PreviousDraft string `json:"previous_draft,omitempty" jsonschema:"Previous SKILL.md draft to revise"`
 	CustomPrompt  string `json:"custom_prompt,omitempty" jsonschema:"Optional one-off prompt override for skill synthesis"`
+	Model         string `json:"model,omitempty" jsonschema:"Optional model override"`
+	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (low, medium, high)"`
 }
 
 // PreviewSkillOutput returns the synthesized SKILL.md preview and persistence metadata.
@@ -589,38 +593,45 @@ type DiscardSkillDraftOutput struct {
 	Discarded bool   `json:"discarded"`
 }
 
+// AuthReadiness exposes strictly secret-free App AI readiness so Host AI can
+// check whether credentials are configured before invoking App AI tools.
+type AuthReadiness struct {
+	Configured bool   `json:"configured"`
+	Backend    string `json:"backend"`
+}
+
 // AppConfigOutput returns non-secret runtime diagnostics, schedule state, and
 // app preferences from ${PLUGIN_DATA}/settings.json and <okfDir>/config.json.
 type AppConfigOutput struct {
-	OK                    bool                `json:"ok"`
-	GoVersion             string              `json:"go_version"`
-	BinPath               string              `json:"bin_path"`
-	BrainDir              string              `json:"brain_dir"`
-	BrainDirExists        bool                `json:"brain_dir_exists"`
-	RootSessionCount      int                 `json:"root_session_count"`
-	OKFDir                string              `json:"okf_dir"`
-	ManifestExists        bool                `json:"manifest_exists"`
-	ScheduleConfigured    bool                `json:"schedule_configured"`
-	ScheduleHour          int                 `json:"schedule_hour"`
-	ScheduleMinute        int                 `json:"schedule_minute"`
-	ScheduleStatus        string              `json:"schedule_status"`
-	SchedulePath          string              `json:"schedule_path,omitempty"`
-	ScheduleBackend       string              `json:"schedule_backend"`
-	ScheduleHealthy       bool                `json:"schedule_healthy"`
-	ScheduleExitCode      int                 `json:"schedule_exit_code"`
-	ScheduleNeedsRepair   bool                `json:"schedule_needs_repair"`
-	ScheduleHealthDetail  string              `json:"schedule_health_detail,omitempty"`
+	OK                   bool                `json:"ok"`
+	Auth                 AuthReadiness       `json:"auth"`
+	GoVersion            string              `json:"go_version"`
+	BinPath              string              `json:"bin_path"`
+	BrainDir             string              `json:"brain_dir"`
+	BrainDirExists       bool                `json:"brain_dir_exists"`
+	OKFDir               string              `json:"okf_dir"`
+	ManifestExists       bool                `json:"manifest_exists"`
+	ScheduleConfigured   bool                `json:"schedule_configured"`
+	ScheduleHour         int                 `json:"schedule_hour"`
+	ScheduleMinute       int                 `json:"schedule_minute"`
+	ScheduleStatus       string              `json:"schedule_status"`
+	SchedulePath         string              `json:"schedule_path,omitempty"`
+	ScheduleBackend      string              `json:"schedule_backend"`
+	ScheduleHealthy      bool                `json:"schedule_healthy"`
+	ScheduleExitCode     int                 `json:"schedule_exit_code"`
+	ScheduleNeedsRepair  bool                `json:"schedule_needs_repair"`
+	ScheduleHealthDetail string              `json:"schedule_health_detail,omitempty"`
 	LastRunAt            string              `json:"last_run_at,omitempty"`
-	LastRunStatus         string              `json:"last_run_status,omitempty"`
-	LastRunStep           string              `json:"last_run_step,omitempty"`
-	LastRunSummary        string              `json:"last_run_summary,omitempty"`
-	ThemePreference       string              `json:"theme_preference,omitempty"`
-	SettingsPath          string              `json:"settings_path,omitempty"`
-	Config                setup.RuntimeConfig `json:"config"`
+	LastRunStatus        string              `json:"last_run_status,omitempty"`
+	LastRunStep          string              `json:"last_run_step,omitempty"`
+	LastRunSummary       string              `json:"last_run_summary,omitempty"`
+	ThemePreference      string              `json:"theme_preference,omitempty"`
+	SettingsPath         string              `json:"settings_path,omitempty"`
+	Config               setup.RuntimeConfig `json:"config"`
 }
 
 func (s *Server) registerTools() error {
-	// 1. Model-visible tool: open_dreams
+	// 1. Model-visible entrypoint tool: open_dreams
 	openMeta, err := mcpui.ToolMeta(mcpui.ToolMetaOptions{
 		ResourceURI: AppResourceURI,
 		Entrypoints: []mcpui.Entrypoint{{Type: "global", Title: "Dreams"}},
@@ -635,10 +646,13 @@ func (s *Server) registerTools() error {
 		Meta:        openMeta,
 	}, s.handleOpenDreams)
 
-	// 2. Layer 1 Auth tools via mcp-app-kit/auth (app_get_settings, app_configure_enterprise_auth, app_refresh_auth)
+	// 2. Model-visible programmatic parity tools (5 compact action-multiplexed tools)
+	s.registerPublicTools()
+
+	// 3. Layer 1 Auth tools via mcp-app-kit/auth (app_get_settings, app_configure_enterprise_auth, app_refresh_auth)
 	auth.RegisterAuthTools(s.mcpSrv, s.authStore)
 
-	// 3. App-only tools (hidden from model via visibility: ["app"])
+	// 4. App-only tools (hidden from model via visibility: ["app"])
 	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_get_app_config",
 		Title:       "Get Dreams App Config",
@@ -790,11 +804,18 @@ func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in 
 	card := strings.TrimSpace(in.Card)
 	territory := strings.TrimSpace(in.Territory)
 	tab := strings.ToLower(strings.TrimSpace(in.Tab))
+	view := strings.ToLower(strings.TrimSpace(in.View))
+	switch view {
+	case "list", "tree", "cosmos":
+		// Keep explicit valid Atlas view mode.
+	default:
+		view = ""
+	}
 	if tab == "memory" {
 		tab = "insights"
 	}
 	switch tab {
-	case "insights", "episodes", "atlas", "skills", "routine":
+	case "insights", "episodes", "atlas", "graveyard", "skills", "routine":
 		// Keep explicit valid tab.
 	default:
 		switch {
@@ -802,12 +823,20 @@ func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in 
 			tab = "episodes"
 		case strings.HasPrefix(card, "atlas/"):
 			tab = "atlas"
+		case strings.HasPrefix(card, "graveyard/"):
+			tab = "graveyard"
+		case view == "tree" || view == "cosmos":
+			tab = "atlas"
 		default:
 			tab = "insights"
 		}
 	}
+	if tab != "atlas" {
+		view = ""
+	}
 	out := OpenDreamsOutput{
 		Tab:       tab,
+		View:      view,
 		Territory: territory,
 		Card:      card,
 		OKFDir:    s.cfg.OKFDir,
@@ -815,6 +844,8 @@ func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in 
 	msg := fmt.Sprintf("Opened Dreams (%s tab).", tab)
 	if out.Card != "" {
 		msg = fmt.Sprintf("Opened Dreams on card %s.", out.Card)
+	} else if out.View != "" {
+		msg = fmt.Sprintf("Opened Dreams (atlas %s view).", out.View)
 	} else if out.Territory != "" {
 		msg = fmt.Sprintf("Opened Dreams filtered to territory %s.", out.Territory)
 	}
@@ -1420,31 +1451,34 @@ func (s *Server) buildAppConfigOutput(ctx context.Context) (AppConfigOutput, err
 		settingsPath = s.settingsStore.GlobalPath()
 	}
 	return AppConfigOutput{
-		OK:                    res.OK,
-		GoVersion:             res.GoVersion,
-		BinPath:               res.BinPath,
-		BrainDir:              res.BrainDir,
-		BrainDirExists:        res.BrainDirExists,
-		RootSessionCount:      res.RootSessionCount,
-		OKFDir:                res.OKFDir,
-		ManifestExists:        res.ManifestExists,
-		ScheduleConfigured:    res.ScheduleConfigured,
-		ScheduleHour:          res.ScheduleHour,
-		ScheduleMinute:        res.ScheduleMinute,
-		ScheduleStatus:        res.ScheduleStatus,
-		SchedulePath:          res.SchedulePath,
-		ScheduleBackend:       res.ScheduleBackend,
-		ScheduleHealthy:       res.ScheduleHealthy,
-		ScheduleExitCode:      res.ScheduleExitCode,
+		OK: res.OK,
+		Auth: AuthReadiness{
+			Configured: res.Auth.Configured,
+			Backend:    string(res.Auth.Backend),
+		},
+		GoVersion:            res.GoVersion,
+		BinPath:              res.BinPath,
+		BrainDir:             res.BrainDir,
+		BrainDirExists:       res.BrainDirExists,
+		OKFDir:               res.OKFDir,
+		ManifestExists:       res.ManifestExists,
+		ScheduleConfigured:   res.ScheduleConfigured,
+		ScheduleHour:         res.ScheduleHour,
+		ScheduleMinute:       res.ScheduleMinute,
+		ScheduleStatus:       res.ScheduleStatus,
+		SchedulePath:         res.SchedulePath,
+		ScheduleBackend:      res.ScheduleBackend,
+		ScheduleHealthy:      res.ScheduleHealthy,
+		ScheduleExitCode:     res.ScheduleExitCode,
 		ScheduleNeedsRepair:  res.ScheduleNeedsRepair,
 		ScheduleHealthDetail: res.ScheduleHealthDetail,
 		LastRunAt:            lastRunAt,
-		LastRunStatus:         lastRunStatus,
-		LastRunStep:           lastRunStep,
-		LastRunSummary:        lastRunSummary,
-		ThemePreference:       rc.ThemePreference,
-		SettingsPath:          settingsPath,
-		Config:                rc,
+		LastRunStatus:        lastRunStatus,
+		LastRunStep:          lastRunStep,
+		LastRunSummary:       lastRunSummary,
+		ThemePreference:      rc.ThemePreference,
+		SettingsPath:         settingsPath,
+		Config:               rc,
 	}, nil
 }
 
@@ -1564,9 +1598,19 @@ func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 
 	rc, _ := s.loadEffectiveConfig()
-	model := rc.DefaultModel
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		model = rc.DefaultModel
+	}
 	if model == "" {
 		model = llm.DefaultModel()
+	}
+	thinking := strings.TrimSpace(in.ThinkingLevel)
+	if thinking == "" {
+		thinking = rc.DefaultThinkingLevel
+	}
+	if thinking == "" {
+		thinking = llm.DefaultThinkingLevel
 	}
 
 	sysPrompt := strings.TrimSpace(in.CustomPrompt)
@@ -1602,7 +1646,7 @@ func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest,
 		SystemInstruction: sysPrompt,
 		Prompt:            userPrompt.String(),
 		Schema:            previewSkillSchema(),
-		ThinkingLevel:     llm.DefaultThinkingLevel,
+		ThinkingLevel:     thinking,
 	})
 	if err != nil {
 		return nil, PreviewSkillOutput{}, fmt.Errorf("generate skill preview: %w", err)
@@ -1937,16 +1981,16 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 		schedHealthDetail = "Healthy"
 	}
 	return nil, SetScheduleOutput{
-		ScheduleConfigured:    configured,
-		ScheduleHour:          schedHour,
-		ScheduleMinute:        schedMinute,
-		Detail:                res.ScheduleStatus,
-		Message:               msg,
-		ScheduleStatus:        res.ScheduleStatus,
-		ScheduleBackend:       res.ScheduleBackend,
-		SchedulePath:          res.SchedulePath,
-		ScheduleHealthy:       schedHealthy,
-		ScheduleExitCode:      res.ScheduleExitCode,
+		ScheduleConfigured:   configured,
+		ScheduleHour:         schedHour,
+		ScheduleMinute:       schedMinute,
+		Detail:               res.ScheduleStatus,
+		Message:              msg,
+		ScheduleStatus:       res.ScheduleStatus,
+		ScheduleBackend:      res.ScheduleBackend,
+		SchedulePath:         res.SchedulePath,
+		ScheduleHealthy:      schedHealthy,
+		ScheduleExitCode:     res.ScheduleExitCode,
 		ScheduleNeedsRepair:  res.ScheduleNeedsRepair,
 		ScheduleHealthDetail: schedHealthDetail,
 	}, nil
