@@ -78,8 +78,8 @@ type MemoryGraphData struct {
 	Graveyard   []GraphGraveyard `json:"graveyard"`
 }
 
-func buildMemoryGraph(okfDir string) (MemoryGraphData, error) {
-	rc, _ := setup.LoadRuntimeConfig(okfDir)
+func buildMemoryGraph(okfDir, projectsDir string) (MemoryGraphData, error) {
+	rc := setup.RuntimeConfig{ProjectsDir: projectsDir}
 	data := MemoryGraphData{
 		ProjectsDir: rc.ResolvedProjectsDir(),
 		Projects:    []GraphProject{},

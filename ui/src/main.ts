@@ -26,6 +26,8 @@ import {
   createSettingsDialog,
   getDefaultModalStack,
   initKitTooltips,
+  isValidModelId,
+  normalizeModelId,
   showToast as showKitToast,
   type AuthBackend,
   type AuthStatusSnapshot,
@@ -37,6 +39,7 @@ import {
   type ThemePreference,
   type ToastTone,
 } from '@danicat/mcp-app-kit-ui';
+import { attachDirtyCloseGuard, createUnsavedChangesDialog } from './unsaved_guard';
 import {
   dreamsLogoSVG,
   ICON_GRAVEYARD,
@@ -462,6 +465,7 @@ const state = {
   stats: null as StatsSummary | null,
   appConfig: null as AppConfigInfo | null,
   themePreference: 'system' as ThemePreference,
+  savedThemePreference: 'system' as ThemePreference,
   hostTheme: undefined as ThemeMode | undefined,
   lastHostContext: undefined as HostContextLike | undefined,
   settingsDirty: false,
@@ -737,6 +741,58 @@ async function requireAppAIAuth(reason: string): Promise<boolean> {
 }
 
 const DEFAULT_CONSOLIDATION_MODEL = 'gemini-4-neon';
+const DEFAULT_NAP_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_DEEP_RESEARCH_AGENT = 'deep-research-preview-04-2026';
+
+const unsavedChangesDialog = createUnsavedChangesDialog(document);
+
+function resetSettingsDraftFromSaved(): void {
+  if (state.themePreference !== state.savedThemePreference) {
+    applyThemePreference(state.savedThemePreference);
+  }
+  state.settingsDirty = false;
+  if (state.appConfig) {
+    syncAppConfigToState(state.appConfig, false);
+  } else {
+    consolidationModelCard.syncFromConfig('', '');
+    napModelCard.syncFromConfig('', '');
+    deepResearchModelCard.syncFromConfig('', '');
+  }
+  syncSettingsFooterState();
+}
+
+function isAuthDialogDirty(): boolean {
+  const snap = authController.getSnapshot();
+  if (snap.activeTab !== 'enterprise') {
+    return false;
+  }
+  const savedProject = (snap.status.project ?? '').trim();
+  const savedLocation = (snap.status.location ?? '').trim() || 'global';
+  return (
+    snap.project.trim() !== savedProject ||
+    (snap.location.trim() || 'global') !== savedLocation
+  );
+}
+
+attachDirtyCloseGuard({
+  dialog: authDialog.dialog,
+  shellSelector: '.kit-auth-card',
+  closeButtonSelector: '.kit-auth-header button.kit-btn-ghost',
+  confirmDialog: unsavedChangesDialog,
+  confirmMessage: 'Your App AI settings have not been saved. Discard your changes or keep editing?',
+  isDirty: isAuthDialogDirty,
+  onDiscard: () => {
+    const snap = authController.getSnapshot();
+    authController.resetLocationEdited();
+    authController.setEnterpriseFields({
+      project: (snap.status.project ?? '').trim(),
+      location: (snap.status.location ?? '').trim() || 'global',
+    });
+  },
+  closeNow: () => {
+    authDialog.close();
+  },
+});
 
 const settingsDialog = createSettingsDialog({
   title: 'Settings',
@@ -751,6 +807,7 @@ const settingsDialog = createSettingsDialog({
       syncAppConfigToState(state.appConfig, false);
     }
     renderSettingsPrefs();
+    syncSettingsFooterState();
     if (connected) {
       void Promise.all([
         loadAppConfig(),
@@ -759,13 +816,144 @@ const settingsDialog = createSettingsDialog({
       ]);
     }
   },
+  onClose: () => {
+    resetSettingsDraftFromSaved();
+  },
 });
 
-const modelSelector = createModelSelector({
-  title: 'App AI Model',
+async function runLiveModelTest(modelId: string): Promise<ModelTestResult> {
+  const res = await callAppTool('dreams_config', {
+    action: 'test_model',
+    model: modelId,
+  });
+  if (res.isError) {
+    return {
+      ok: false,
+      message: extractToolText(res) || `Model test failed for ${modelId}.`,
+    };
+  }
+  const env = extractPayload<{
+    test_model?: {
+      ok?: boolean;
+      model?: string;
+      latency_ms?: number;
+      message?: string;
+    };
+  }>(res);
+  const out = env?.test_model;
+  return {
+    ok: Boolean(out?.ok),
+    latencyMs: typeof out?.latency_ms === 'number' ? out.latency_ms : undefined,
+    message: out?.message || extractToolText(res) || `Verified ${modelId}.`,
+  };
+}
+
+interface DreamStepModelCardHandle {
+  selector: ReturnType<typeof createModelSelector>;
+  element: HTMLElement;
+  getModelId: () => string;
+  getThinkingLevel: () => string;
+  syncFromConfig: (modelId: string, thinkingLevel?: string) => void;
+}
+
+function createDreamStepModelCard(opts: {
+  stepKey: 'consolidation' | 'nap' | 'deep_research';
+  title: string;
+  defaultModel: string;
+  description: string;
+  presets: Array<{ id: string; label: string; description: string }>;
+  onModelChange: (modelId: string) => void;
+  thinkingSelectId?: string;
+  onThinkingChange?: (level: string) => void;
+}): DreamStepModelCardHandle {
+  const selector = createModelSelector({
+    title: opts.title,
+    defaultModel: opts.defaultModel,
+    description: opts.description,
+    presets: opts.presets,
+    scope: 'global',
+    onSave: async () => {
+      // Unified Save lives strictly in the sticky bottom Settings modal footer.
+      await saveSettings();
+    },
+    onTest: runLiveModelTest,
+  });
+
+  selector.element.setAttribute('data-dr-step-model', opts.stepKey);
+  // Enforce a single bottom Save button across the whole Settings modal (keep Test inline).
+  selector.element.querySelector('button[data-kit-model-action="save"]')?.remove();
+
+  const inputEl = selector.element.querySelector<HTMLInputElement>('.kit-model-input');
+  if (inputEl) {
+    inputEl.setAttribute('list', 'dr-model-list');
+    inputEl.addEventListener('input', () => {
+      opts.onModelChange(selector.getModelId());
+      syncSettingsFooterState();
+    });
+  }
+  selector.element
+    .querySelectorAll<HTMLButtonElement>('.kit-model-preset-btn')
+    .forEach((btn) => {
+      btn.addEventListener('click', () => {
+        queueMicrotask(() => {
+          opts.onModelChange(selector.getModelId());
+          syncSettingsFooterState();
+        });
+      });
+    });
+
+  let thinkingSelect: HTMLSelectElement | null = null;
+  if (opts.thinkingSelectId && opts.onThinkingChange) {
+    const field = document.createElement('div');
+    field.className = 'kit-field';
+    const label = document.createElement('label');
+    label.className = 'kit-label';
+    label.htmlFor = opts.thinkingSelectId;
+    label.textContent = 'Thinking level';
+    const select = document.createElement('select');
+    select.id = opts.thinkingSelectId;
+    select.className = 'kit-input';
+    select.innerHTML = THINKING_LEVELS.map(
+      (tl) => `<option value="${tl.value}">${tl.label}</option>`,
+    ).join('');
+    select.addEventListener('change', () => {
+      opts.onThinkingChange?.(select.value);
+      syncSettingsFooterState();
+    });
+    field.appendChild(label);
+    field.appendChild(select);
+    const statusNode = selector.element.querySelector('[data-kit-model-status="true"]');
+    if (statusNode && statusNode.parentNode === selector.element) {
+      selector.element.insertBefore(field, statusNode);
+    } else {
+      selector.element.appendChild(field);
+    }
+    thinkingSelect = select;
+  }
+
+  return {
+    selector,
+    element: selector.element,
+    getModelId: () => selector.getModelId(),
+    getThinkingLevel: () => thinkingSelect?.value ?? '',
+    syncFromConfig: (modelId: string, thinkingLevel = '') => {
+      selector.setSnapshot({
+        defaultModel: opts.defaultModel,
+        globalModel: modelId,
+      });
+      if (thinkingSelect) {
+        thinkingSelect.value = thinkingLevel;
+      }
+    },
+  };
+}
+
+const consolidationModelCard = createDreamStepModelCard({
+  stepKey: 'consolidation',
+  title: 'Consolidation Model',
   defaultModel: DEFAULT_CONSOLIDATION_MODEL,
   description:
-    'Select a preset or enter any custom model ID for consolidation. Test checks the exact ID with zero fallback.',
+    'Model used for nightly Dreams consolidation. Test verifies the exact ID live with zero fallback.',
   presets: [
     {
       id: 'gemini-4-neon',
@@ -775,87 +963,209 @@ const modelSelector = createModelSelector({
     {
       id: 'gemini-4-hydrogen',
       label: 'gemini-4-hydrogen',
-      description: 'Fast model for naps and light passes',
+      description: 'Fast lightweight Gemini 4 model',
     },
     {
-      id: 'gemini-2.5-flash',
-      label: 'gemini-2.5-flash',
-      description: 'Fast general-purpose Gemini Flash model',
-    },
-    {
-      id: 'gemini-2.5-pro',
-      label: 'gemini-2.5-pro',
-      description: 'Higher-reasoning Gemini Pro model',
+      id: 'gemini-4-argon',
+      label: 'gemini-4-argon',
+      description: 'Higher-reasoning Gemini 4 model',
     },
   ],
-  scope: 'global',
-  onSave: async (modelId: string) => {
-    const res = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
-      action: 'save',
-      default_model: modelId,
-    });
-    const updated = res?.config;
-    if (updated) {
-      state.appConfig = {
-        ...updated,
-        config: {
-          ...(updated.config ?? {}),
-          default_model: updated.config?.default_model || modelId,
-        },
-      };
-    } else if (state.appConfig) {
-      state.appConfig = {
-        ...state.appConfig,
-        config: {
-          ...(state.appConfig.config ?? {}),
-          default_model: modelId,
-        },
-      };
-    }
-    state.settingsForm.default_model = modelId;
-    modelSelector.setSnapshot({
-      defaultModel: DEFAULT_CONSOLIDATION_MODEL,
-      globalModel: modelId,
-    });
-    showKitToast({
-      id: 'model-saved',
-      tone: 'success',
-      title: 'App AI model saved',
-      message: `Saved ${modelId} for General settings.`,
-    });
+  onModelChange: (id) => {
+    state.settingsForm.default_model = id;
   },
-  onTest: async (modelId: string): Promise<ModelTestResult> => {
-    const res = await callAppTool('dreams_config', {
-      action: 'test_model',
-      model: modelId,
-    });
-    if (res.isError) {
-      return {
-        ok: false,
-        message: extractToolText(res) || `Model test failed for ${modelId}.`,
-      };
-    }
-    const env = extractPayload<{
-      test_model?: {
-        ok?: boolean;
-        model?: string;
-        latency_ms?: number;
-        message?: string;
-      };
-    }>(res);
-    const out = env?.test_model;
-    return {
-      ok: Boolean(out?.ok),
-      latencyMs: typeof out?.latency_ms === 'number' ? out.latency_ms : undefined,
-      message: out?.message || extractToolText(res) || `Verified ${modelId}.`,
-    };
+  thinkingSelectId: 'dr-cfg-default-thinking',
+  onThinkingChange: (level) => {
+    state.settingsForm.default_thinking_level = level;
   },
 });
-settingsDialog.body.appendChild(modelSelector.element);
+
+const napModelCard = createDreamStepModelCard({
+  stepKey: 'nap',
+  title: 'Nap Model',
+  defaultModel: DEFAULT_NAP_MODEL,
+  description:
+    'Model used for fast Nap passes. Test verifies the exact ID live with zero fallback.',
+  presets: [
+    {
+      id: 'gemini-4-hydrogen',
+      label: 'gemini-4-hydrogen',
+      description: 'Default fast model for Nap passes',
+    },
+    {
+      id: 'gemini-4-neon',
+      label: 'gemini-4-neon',
+      description: 'Balanced Dreams consolidation model',
+    },
+    {
+      id: 'gemini-4-argon',
+      label: 'gemini-4-argon',
+      description: 'Higher-reasoning Gemini 4 model',
+    },
+  ],
+  onModelChange: (id) => {
+    state.settingsForm.nap_model = id;
+  },
+  thinkingSelectId: 'dr-cfg-nap-thinking',
+  onThinkingChange: (level) => {
+    state.settingsForm.nap_thinking_level = level;
+  },
+});
+
+const deepResearchModelCard = createDreamStepModelCard({
+  stepKey: 'deep_research',
+  title: 'Deep Research Model',
+  defaultModel: DEFAULT_DEEP_RESEARCH_AGENT,
+  description:
+    'Agent or model used for Deep Research runs. Test verifies the exact ID live with zero fallback.',
+  presets: [
+    {
+      id: 'deep-research-preview-04-2026',
+      label: 'deep-research-preview-04-2026',
+      description: 'Default Deep Research agent',
+    },
+    {
+      id: 'gemini-4-argon',
+      label: 'gemini-4-argon',
+      description: 'Higher-reasoning Gemini 4 model',
+    },
+    {
+      id: 'gemini-4-neon',
+      label: 'gemini-4-neon',
+      description: 'Balanced Gemini 4 model',
+    },
+  ],
+  onModelChange: (id) => {
+    state.settingsForm.deep_research_agent = id;
+  },
+});
+
+settingsDialog.body.appendChild(consolidationModelCard.element);
+settingsDialog.body.appendChild(napModelCard.element);
+settingsDialog.body.appendChild(deepResearchModelCard.element);
 
 const settingsPrefsEl = document.createElement('div');
 settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
+
+// Mount ONE single sticky bottom footer strictly as the LAST element inside .kit-settings-shell
+// (so every Settings card, including Storage, scrolls above Cancel + Save).
+let settingsDirtyBadgeEl: HTMLElement | null = null;
+let settingsSaveBtnEl: HTMLButtonElement | null = null;
+let settingsCancelBtnEl: HTMLButtonElement | null = null;
+
+{
+  const settingsRoot = settingsDialog.shadowRoot ?? settingsDialog.dialog;
+  const footerStyle = document.createElement('style');
+  footerStyle.textContent = `
+    .kit-settings-footer {
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      border-top: var(--ui-border-width) solid var(--ui-border-subtle);
+      background-color: var(--ui-surface-highest);
+      flex-shrink: 0;
+    }
+    .kit-settings-dirty-badge {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ui-text-secondary);
+    }
+    .kit-settings-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+  `;
+  if (settingsDialog.shadowRoot) {
+    settingsDialog.shadowRoot.appendChild(footerStyle);
+  } else {
+    document.head.appendChild(footerStyle);
+  }
+
+  const footer = document.createElement('footer');
+  footer.className = 'kit-settings-footer';
+  footer.setAttribute('data-dr-settings-footer', 'true');
+
+  const dirtyBadge = document.createElement('span');
+  dirtyBadge.id = 'dr-settings-dirty-hint';
+  dirtyBadge.className = 'kit-settings-dirty-badge';
+  dirtyBadge.textContent = 'Unsaved changes';
+  dirtyBadge.hidden = true;
+
+  const actions = document.createElement('div');
+  actions.className = 'kit-settings-footer-actions';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.id = 'dr-cancel-settings-btn';
+  cancelBtn.className = 'kit-btn';
+  cancelBtn.setAttribute('data-action', 'cancel-settings');
+  cancelBtn.textContent = 'Cancel';
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.id = 'dr-save-settings-btn';
+  saveBtn.className = 'kit-btn kit-btn-primary';
+  saveBtn.setAttribute('data-action', 'save-settings');
+  saveBtn.textContent = 'Save';
+
+  actions.appendChild(cancelBtn);
+  actions.appendChild(saveBtn);
+  footer.appendChild(dirtyBadge);
+  footer.appendChild(actions);
+
+  const shell = settingsRoot.querySelector('.kit-settings-shell') ?? settingsDialog.dialog;
+  shell.appendChild(footer);
+
+  settingsDirtyBadgeEl = dirtyBadge;
+  settingsSaveBtnEl = saveBtn;
+  settingsCancelBtnEl = cancelBtn;
+}
+
+const settingsDirtyGuard = attachDirtyCloseGuard({
+  dialog: settingsDialog.dialog,
+  shellSelector: '.kit-settings-shell',
+  closeButtonSelector: 'button[aria-label="Close settings"]',
+  confirmDialog: unsavedChangesDialog,
+  confirmMessage: 'Your settings have not been saved. Discard your changes or keep editing?',
+  isDirty: () => hasUnsavedSettingsChanges(),
+  onDiscard: () => {
+    resetSettingsDraftFromSaved();
+  },
+  closeNow: () => {
+    settingsDialog.close();
+  },
+});
+
+settingsCancelBtnEl?.addEventListener('click', () => {
+  settingsDirtyGuard.requestClose();
+});
+settingsSaveBtnEl?.addEventListener('click', () => {
+  void saveSettings();
+});
+window.addEventListener(
+  'keydown',
+  (ev) => {
+    if (
+      ev.key === ',' &&
+      (ev.metaKey || ev.ctrlKey) &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      settingsDialog.dialog.open &&
+      hasUnsavedSettingsChanges()
+    ) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      settingsDirtyGuard.requestClose();
+    }
+  },
+  true,
+);
 
 const schedHealthBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
 const standaloneBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
@@ -897,21 +1207,55 @@ function applyThemePreference(pref: ThemePreference): void {
   });
 }
 
-async function setThemePreference(pref: ThemePreference): Promise<void> {
+function normalizeThemePref(raw: string | undefined): ThemePreference {
+  if (raw === 'light' || raw === 'dark' || raw === 'system') {
+    return raw;
+  }
+  return 'system';
+}
+
+function hasUnsavedSettingsChanges(): boolean {
+  if (state.themePreference !== state.savedThemePreference) {
+    return true;
+  }
+  const c = state.appConfig?.config;
+  const savedConsolidation = normalizeModelId(c?.default_model || DEFAULT_CONSOLIDATION_MODEL);
+  const savedNap = normalizeModelId(c?.nap_model || DEFAULT_NAP_MODEL);
+  const savedDeepResearch = normalizeModelId(c?.deep_research_agent || DEFAULT_DEEP_RESEARCH_AGENT);
+  if (normalizeModelId(consolidationModelCard.getModelId()) !== savedConsolidation) {
+    return true;
+  }
+  if (normalizeModelId(napModelCard.getModelId()) !== savedNap) {
+    return true;
+  }
+  if (normalizeModelId(deepResearchModelCard.getModelId()) !== savedDeepResearch) {
+    return true;
+  }
+  return (
+    state.settingsForm.default_thinking_level !== (c?.default_thinking_level || '') ||
+    state.settingsForm.nap_thinking_level !== (c?.nap_thinking_level || '') ||
+    state.settingsForm.projects_dir.trim() !== (c?.projects_dir || '').trim()
+  );
+}
+
+function syncSettingsFooterState(): void {
+  state.settingsDirty = hasUnsavedSettingsChanges();
+  if (settingsDirtyBadgeEl) {
+    settingsDirtyBadgeEl.hidden = !state.settingsDirty;
+  }
+  if (settingsSaveBtnEl) {
+    settingsSaveBtnEl.disabled = state.settingsSaving;
+    settingsSaveBtnEl.textContent = state.settingsSaving ? 'Saving...' : 'Save';
+  }
+  if (settingsCancelBtnEl) {
+    settingsCancelBtnEl.disabled = state.settingsSaving;
+  }
+}
+
+function previewThemePreference(pref: ThemePreference): void {
   applyThemePreference(pref);
   renderSettingsPrefs();
-  if (!connected) return;
-  try {
-    const res = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
-      action: 'save',
-      theme_preference: pref,
-    });
-    if (res?.config) {
-      syncAppConfigToState(res.config, true);
-    }
-  } catch (err) {
-    showToast(`Could not save theme preference: ${errorText(err)}`);
-  }
+  syncSettingsFooterState();
 }
 
 // ---------------------------------------------------------------------------
@@ -953,14 +1297,10 @@ function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): 
   ) {
     state.scheduleMinute = cfg.schedule_minute;
   }
-  if (
-    cfg.theme_preference === 'light' ||
-    cfg.theme_preference === 'dark' ||
-    cfg.theme_preference === 'system'
-  ) {
-    if (cfg.theme_preference !== state.themePreference) {
-      applyThemePreference(cfg.theme_preference);
-    }
+  const savedTheme = normalizeThemePref(cfg.theme_preference);
+  state.savedThemePreference = savedTheme;
+  if (!preserveForm && savedTheme !== state.themePreference) {
+    applyThemePreference(savedTheme);
   }
   const c = cfg.config;
   if (!preserveForm) {
@@ -974,10 +1314,12 @@ function syncAppConfigToState(cfg: AppConfigInfo | null, preserveForm = false): 
         projects_dir: c.projects_dir || '',
       };
     }
-    modelSelector.setSnapshot({
-      defaultModel: DEFAULT_CONSOLIDATION_MODEL,
-      globalModel: c?.default_model || '',
-    });
+    consolidationModelCard.syncFromConfig(
+      c?.default_model || '',
+      c?.default_thinking_level || '',
+    );
+    napModelCard.syncFromConfig(c?.nap_model || '', c?.nap_thinking_level || '');
+    deepResearchModelCard.syncFromConfig(c?.deep_research_agent || '');
   }
 }
 
@@ -1257,33 +1599,93 @@ async function repairNightlySchedule(): Promise<void> {
 }
 
 async function saveSettings(): Promise<void> {
+  const chosenConsolidation = normalizeModelId(consolidationModelCard.getModelId());
+  const chosenNap = normalizeModelId(napModelCard.getModelId());
+  const chosenDeepResearch = normalizeModelId(deepResearchModelCard.getModelId());
+  if (!isValidModelId(chosenConsolidation)) {
+    showToast('Enter a valid Consolidation model ID before saving.', 'danger', 'Invalid model ID');
+    return;
+  }
+  if (!isValidModelId(chosenNap)) {
+    showToast('Enter a valid Nap model ID before saving.', 'danger', 'Invalid model ID');
+    return;
+  }
+  if (!isValidModelId(chosenDeepResearch)) {
+    showToast('Enter a valid Deep Research model ID before saving.', 'danger', 'Invalid model ID');
+    return;
+  }
   state.settingsSaving = true;
-  renderSettingsPrefs();
+  syncSettingsFooterState();
   try {
-    const activeDefaultModel =
-      modelSelector.getModelId() || state.settingsForm.default_model.trim();
+    const chosenTheme = state.themePreference;
+    const defaultThinking = consolidationModelCard.getThinkingLevel();
+    const napThinking = napModelCard.getThinkingLevel();
     const env = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
       action: 'save',
-      default_model: activeDefaultModel,
-      nap_model: state.settingsForm.nap_model.trim(),
-      default_thinking_level: state.settingsForm.default_thinking_level,
-      nap_thinking_level: state.settingsForm.nap_thinking_level,
-      deep_research_agent: state.settingsForm.deep_research_agent.trim(),
+      default_model: chosenConsolidation,
+      nap_model: chosenNap,
+      default_thinking_level: defaultThinking,
+      nap_thinking_level: napThinking,
+      deep_research_agent: chosenDeepResearch,
+      theme_preference: chosenTheme,
       projects_dir: state.settingsForm.projects_dir.trim(),
     });
     const updated = env?.config;
+    state.savedThemePreference = chosenTheme;
+    state.settingsForm.default_model = chosenConsolidation;
+    state.settingsForm.nap_model = chosenNap;
+    state.settingsForm.default_thinking_level = defaultThinking;
+    state.settingsForm.nap_thinking_level = napThinking;
+    state.settingsForm.deep_research_agent = chosenDeepResearch;
     state.settingsDirty = false;
     if (updated) {
-      syncAppConfigToState(updated, false);
+      syncAppConfigToState(
+        {
+          ...updated,
+          theme_preference: updated.theme_preference || chosenTheme,
+          config: {
+            ...(updated.config ?? {}),
+            default_model: updated.config?.default_model || chosenConsolidation,
+            nap_model: updated.config?.nap_model || chosenNap,
+            default_thinking_level: updated.config?.default_thinking_level ?? defaultThinking,
+            nap_thinking_level: updated.config?.nap_thinking_level ?? napThinking,
+            deep_research_agent: updated.config?.deep_research_agent || chosenDeepResearch,
+          },
+        },
+        false,
+      );
+    } else if (state.appConfig) {
+      state.appConfig = {
+        ...state.appConfig,
+        theme_preference: chosenTheme,
+        config: {
+          ...(state.appConfig.config ?? {}),
+          default_model: chosenConsolidation,
+          nap_model: chosenNap,
+          default_thinking_level: defaultThinking,
+          nap_thinking_level: napThinking,
+          deep_research_agent: chosenDeepResearch,
+          projects_dir: state.settingsForm.projects_dir.trim(),
+        },
+      };
+      consolidationModelCard.syncFromConfig(chosenConsolidation, defaultThinking);
+      napModelCard.syncFromConfig(chosenNap, napThinking);
+      deepResearchModelCard.syncFromConfig(chosenDeepResearch);
     } else {
       await loadAppConfig();
     }
-    showToast('Settings saved and applied');
+    showKitToast({
+      id: 'settings-saved',
+      tone: 'success',
+      title: 'Settings saved',
+      message: `Saved ${chosenConsolidation} and preferences to settings.json.`,
+    });
   } catch (err) {
-    showToast(`Save settings failed: ${errorText(err)}`);
+    showToast(`Save settings failed: ${errorText(err)}`, 'danger', 'Save failed');
   } finally {
     state.settingsSaving = false;
     renderSettingsPrefs();
+    syncSettingsFooterState();
     render();
   }
 }
@@ -3273,7 +3675,7 @@ function renderSettingsPrefs(): void {
       <div class="pref-row">
         <div class="pref-label-stack">
           <span class="pref-label">Theme</span>
-          <p class="pref-hint">Follow your system theme or force Light or Dark mode.</p>
+          <p class="pref-hint">Follow your system theme or pick Light or Dark mode.</p>
         </div>
         <div class="pref-segmented" role="group" aria-label="Theme preference">
           <button type="button" class="pref-segment-btn" data-action="set-theme-pref" data-theme-pref="system" aria-pressed="${themePref === 'system'}">System</button>
@@ -3283,50 +3685,14 @@ function renderSettingsPrefs(): void {
       </div>
     </section>
 
-    <section class="kit-settings-card" aria-label="Models and paths">
+    <section class="kit-settings-card" aria-label="Projects">
       <div class="kit-settings-card-header">
-        <h3 class="kit-settings-card-title">Models &amp; Paths</h3>
+        <h3 class="kit-settings-card-title">Projects</h3>
       </div>
-
-      <div class="kit-field">
-        <label class="kit-label" for="dr-cfg-default-thinking">Default Thinking Level</label>
-        <select id="dr-cfg-default-thinking" class="kit-input">
-          ${THINKING_LEVELS.map(
-            (tl) => `<option value="${tl.value}" ${f.default_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
-          ).join('')}
-        </select>
-      </div>
-
-      <div class="dr-field-row">
-        <div class="kit-field">
-          <label class="kit-label" for="dr-cfg-nap-model">Nap Model</label>
-          <input id="dr-cfg-nap-model" class="kit-input" type="text" list="dr-model-list" placeholder="gemini-4-hydrogen" value="${esc(f.nap_model)}" />
-        </div>
-        <div class="kit-field">
-          <label class="kit-label" for="dr-cfg-nap-thinking">Nap Thinking Level</label>
-          <select id="dr-cfg-nap-thinking" class="kit-input">
-            ${THINKING_LEVELS.map(
-              (tl) => `<option value="${tl.value}" ${f.nap_thinking_level === tl.value ? 'selected' : ''}>${tl.label}</option>`,
-            ).join('')}
-          </select>
-        </div>
-      </div>
-
-      <div class="kit-field">
-        <label class="kit-label" for="dr-cfg-dr-agent">Deep Research Agent</label>
-        <input id="dr-cfg-dr-agent" class="kit-input" type="text" placeholder="deep-research-preview-04-2026" value="${esc(f.deep_research_agent)}" />
-      </div>
-
       <div class="kit-field">
         <label class="kit-label" for="dr-cfg-projects-dir">Projects folder</label>
         <input id="dr-cfg-projects-dir" class="kit-input" type="text" placeholder="/Users/you/projects" value="${esc(f.projects_dir)}" />
-        <p class="kit-settings-card-detail">Root folder containing your code repositories, e.g. /Users/you/projects. Shown as the trunk in Memory Tree.</p>
-      </div>
-
-      <div class="dr-settings-actions">
-        <button type="button" id="dr-save-settings-btn" class="kit-btn kit-btn-primary" ${state.settingsSaving ? 'disabled' : ''}>
-          ${state.settingsSaving ? 'Saving...' : 'Save'}
-        </button>
+        <p class="kit-settings-card-detail">Root folder containing your code repositories. Shown as the trunk in Memory Tree.</p>
       </div>
     </section>
 
@@ -3345,44 +3711,15 @@ function renderSettingsPrefs(): void {
     .forEach((btn) => {
       btn.addEventListener('click', () => {
         const pref = (btn.dataset.themePref as ThemePreference) || 'system';
-        void setThemePreference(pref);
+        previewThemePreference(pref);
       });
     });
 
   settingsPrefsEl
-    .querySelector<HTMLSelectElement>('#dr-cfg-default-thinking')
-    ?.addEventListener('change', (ev) => {
-      state.settingsDirty = true;
-      state.settingsForm.default_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
-    });
-  settingsPrefsEl
-    .querySelector<HTMLInputElement>('#dr-cfg-nap-model')
-    ?.addEventListener('input', (ev) => {
-      state.settingsDirty = true;
-      state.settingsForm.nap_model = (ev.currentTarget as HTMLInputElement).value;
-    });
-  settingsPrefsEl
-    .querySelector<HTMLSelectElement>('#dr-cfg-nap-thinking')
-    ?.addEventListener('change', (ev) => {
-      state.settingsDirty = true;
-      state.settingsForm.nap_thinking_level = (ev.currentTarget as HTMLSelectElement).value;
-    });
-  settingsPrefsEl
-    .querySelector<HTMLInputElement>('#dr-cfg-dr-agent')
-    ?.addEventListener('input', (ev) => {
-      state.settingsDirty = true;
-      state.settingsForm.deep_research_agent = (ev.currentTarget as HTMLInputElement).value;
-    });
-  settingsPrefsEl
     .querySelector<HTMLInputElement>('#dr-cfg-projects-dir')
     ?.addEventListener('input', (ev) => {
-      state.settingsDirty = true;
       state.settingsForm.projects_dir = (ev.currentTarget as HTMLInputElement).value;
-    });
-  settingsPrefsEl
-    .querySelector<HTMLButtonElement>('#dr-save-settings-btn')
-    ?.addEventListener('click', () => {
-      void saveSettings();
+      syncSettingsFooterState();
     });
 }
 

@@ -123,3 +123,75 @@ func TestNormalizeThemePreference(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsRoundTripAndStrictStorage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("DREAM_PROJECTS_DIR", "")
+
+	dataDir := t.TempDir()
+	okfDir := t.TempDir()
+
+	// Seed a legacy config.json inside okfDir AND dataDir to prove zero fallback.
+	legacyJSON := []byte(`{"default_model":"legacy-model","projects_dir":"/legacy/projects"}`)
+	if err := os.WriteFile(filepath.Join(okfDir, "config.json"), legacyJSON, 0o600); err != nil {
+		t.Fatalf("seed okf legacy config.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "config.json"), legacyJSON, 0o600); err != nil {
+		t.Fatalf("seed dataDir legacy config.json: %v", err)
+	}
+
+	// Before saving settings.json, LoadSettings must return clean defaults and ignore config.json.
+	defaults, err := LoadSettings(dataDir)
+	if err != nil {
+		t.Fatalf("LoadSettings defaults: %v", err)
+	}
+	if defaults.DefaultModel != "" {
+		t.Errorf("expected empty default_model when settings.json is absent, got %q", defaults.DefaultModel)
+	}
+	if defaults.ProjectsDir == "/legacy/projects" {
+		t.Errorf("LoadSettings must not fall back to legacy config.json, got %q", defaults.ProjectsDir)
+	}
+
+	store, err := NewSettingsStore(dataDir, "")
+	if err != nil {
+		t.Fatalf("NewSettingsStore: %v", err)
+	}
+	customProjects := filepath.Join(home, "code")
+	saved, err := SaveSettings(store, RuntimeConfig{
+		DefaultModel:         "gemini-4-argon",
+		NapModel:             "gemini-4-hydrogen",
+		DefaultThinkingLevel: "high",
+		NapThinkingLevel:     "low",
+		DeepResearchAgent:    "deep-research-preview-04-2026",
+		ProjectsDir:          customProjects,
+		ThemePreference:      "dark",
+	})
+	if err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if saved.DefaultModel != "gemini-4-argon" || saved.ProjectsDir != customProjects || saved.ThemePreference != "dark" {
+		t.Fatalf("unexpected saved config: %+v", saved)
+	}
+
+	// Verify strictly <dataDir>/settings.json was written with 0600 permissions.
+	settingsPath := filepath.Join(dataDir, "settings.json")
+	info, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", settingsPath, err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("settings.json perm = %04o, want 0600", perm)
+		}
+	}
+
+	reloaded, err := LoadSettings(dataDir)
+	if err != nil {
+		t.Fatalf("LoadSettings after save: %v", err)
+	}
+	if reloaded != saved {
+		t.Errorf("reloaded = %+v, want %+v", reloaded, saved)
+	}
+}

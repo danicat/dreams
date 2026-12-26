@@ -91,13 +91,14 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         {
           name: "open-settings-general-only-with-model-picker",
           click: 'button[aria-label="Settings"]',
-          expectVisible: ".kit-model-picker",
+          expectVisible: '[data-dr-step-model="consolidation"].kit-model-picker',
           expectHidden: ".kit-settings-scope-bar",
         },
         {
           name: "settings-model-picker-select-preset",
-          click: '.kit-model-preset-btn[data-model-id="gemini-2.5-pro"]',
-          expectVisible: '.kit-model-preset-btn[data-model-id="gemini-2.5-pro"][aria-pressed="true"]',
+          click: '[data-dr-step-model="consolidation"] .kit-model-preset-btn[data-model-id="gemini-4-argon"]',
+          expectVisible:
+            '[data-dr-step-model="consolidation"] .kit-model-preset-btn[data-model-id="gemini-4-argon"][aria-pressed="true"]',
         },
         {
           name: "settings-toggle-dark-appearance",
@@ -106,8 +107,13 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             'button[data-action="set-theme-pref"][data-theme-pref="dark"][aria-pressed="true"]',
         },
         {
-          name: "close-settings-dialog",
+          name: "dirty-close-prompts-unsaved-changes",
           click: 'button[aria-label="Close settings"]',
+          expectVisible: "dialog.dr-confirm-dialog[open]",
+        },
+        {
+          name: "discard-unsaved-changes-closes-settings",
+          click: 'button[data-action="confirm-discard-changes"]',
           expectHidden: "dialog.kit-settings-dialog",
         },
       ],
@@ -359,7 +365,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         ok: true,
         okf_dir: "/Users/demo/.agents/dreams",
         brain_dir: "/Users/demo/.gemini/antigravity/brain",
-        settings_path: "/Users/demo/.agents/dreams/config.json",
+        settings_path: "/Users/demo/.gemini/antigravity/plugin_data/dreams/settings.json",
         manifest_exists: true,
         schedule_configured: true,
         schedule_hour: 3,
@@ -374,7 +380,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         last_run_at: hoursAgo(11),
         last_run_status: "ok",
         last_run_step: "consolidate",
-        theme_preference: "host",
+        theme_preference: "system",
         config: {
           default_model: "gemini-4-neon",
           nap_model: "gemini-4-hydrogen",
@@ -458,6 +464,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
       const FIXTURE = ${JSON.stringify(fixtureData)};
       const HOST_THEME = ${JSON.stringify(theme)};
       window.__graphToolCalls = 0;
+      window.__configSaveCalls = [];
 
       function reply(source, id, payload) {
         source.postMessage({
@@ -508,8 +515,24 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             if (action === "get") {
               reply(source, msg.id, { action, config: FIXTURE.appConfig });
             } else if (action === "save") {
+              window.__configSaveCalls.push(args);
               if (typeof args.default_model === "string" && args.default_model.trim()) {
                 FIXTURE.appConfig.config.default_model = args.default_model.trim();
+              }
+              if (typeof args.nap_model === "string") {
+                FIXTURE.appConfig.config.nap_model = args.nap_model.trim();
+              }
+              if (typeof args.default_thinking_level === "string") {
+                FIXTURE.appConfig.config.default_thinking_level = args.default_thinking_level;
+              }
+              if (typeof args.nap_thinking_level === "string") {
+                FIXTURE.appConfig.config.nap_thinking_level = args.nap_thinking_level;
+              }
+              if (typeof args.deep_research_agent === "string") {
+                FIXTURE.appConfig.config.deep_research_agent = args.deep_research_agent.trim();
+              }
+              if (typeof args.projects_dir === "string") {
+                FIXTURE.appConfig.config.projects_dir = args.projects_dir.trim();
               }
               if (typeof args.theme_preference === "string") {
                 FIXTURE.appConfig.theme_preference = args.theme_preference;
@@ -801,7 +824,8 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           assert.equal(await frame.locator("#dr-graph-host").count(), 0);
           assert.equal(await appFrame.evaluate(() => window.__rafPending), 0);
 
-          // 5. Settings -> App AI Model picker (preset, Save + Shadow-DOM toast, live Test success + 404 zero-fallback error)
+          // 5. Settings -> 3 unified Dream step model selectors (Consolidation, Nap, Deep Research),
+          // single bottom sticky Save footer, zero gemini-2.5-* presets, read-only Test, and atomic Save
           await frame.locator('button[aria-label="Settings"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
           assert.equal(
@@ -809,67 +833,167 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             0,
             "Global Dreams app must NOT render workspace scope switcher",
           );
-          await frame.locator(".kit-model-picker").waitFor({ state: "visible", timeout: 5000 });
+          for (const stepKey of ["consolidation", "nap", "deep_research"]) {
+            const stepCard = frame.locator(`[data-dr-step-model="${stepKey}"].kit-model-picker`);
+            assert.equal(await stepCard.count(), 1, `Expected unified .kit-model-picker for step "${stepKey}"`);
+            assert.equal(await stepCard.locator(".kit-model-input").count(), 1, `Expected free-text input in "${stepKey}"`);
+            assert.equal(
+              await stepCard.locator('button[data-kit-model-action="test"]').count(),
+              1,
+              `Expected inline read-only Test button in "${stepKey}"`,
+            );
+            assert.ok(
+              (await stepCard.locator(".kit-model-preset-btn").count()) >= 3,
+              `Expected preset chips in "${stepKey}"`,
+            );
+          }
 
-          // Click preset pill and verify custom input updates
-          await frame.locator('.kit-model-preset-btn[data-model-id="gemini-2.5-flash"]').click();
-          const selectedModelVal = await frame.locator(".kit-model-input").inputValue();
-          assert.equal(selectedModelVal, "gemini-2.5-flash");
+          // Zero stale gemini-2.5-* presets allowed across all 3 step selectors
+          assert.equal(
+            await frame.locator('.kit-model-preset-btn[data-model-id*="gemini-2.5"]').count(),
+            0,
+            "Must not render stale gemini-2.5-* presets in any Dream model selector",
+          );
 
-          // Click Save -> verify non-clipping Shadow-DOM top-layer toast appears!
-          await frame.locator('button[data-kit-model-action="save"]').click();
-          const toastHost = frame.locator(".kit-toast-host");
-          await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').waitFor({
+          // Strictly ONE Save button in Settings (no per-card model Save button), mounted as LAST child below Storage
+          assert.equal(
+            await frame.locator('button[data-kit-model-action="save"]').count(),
+            0,
+            "Per-card model Save buttons must be removed across all 3 steps",
+          );
+          const settingsFooterCheck = await appFrame.evaluate(() => {
+            const host = document.querySelector(".kit-settings-host");
+            const sr = host?.shadowRoot;
+            const shell = sr?.querySelector(".kit-settings-shell");
+            const body = sr?.querySelector(".kit-settings-body");
+            const footer = sr?.querySelector('footer[data-dr-settings-footer="true"]');
+            if (!shell || !body || !footer) return { ok: false, reason: "missing shell/body/footer" };
+            const isLast = shell.lastElementChild === footer;
+            body.scrollTop = body.scrollHeight;
+            const storageCard = document.querySelector('section[aria-label="Storage"]');
+            const storageRect = storageCard?.getBoundingClientRect();
+            const footerRect = footer.getBoundingClientRect();
+            const saveButtons = [
+              ...Array.from(sr.querySelectorAll("button")),
+              ...Array.from(host.querySelectorAll("button")),
+            ].filter((b) => /^save\b/i.test((b.textContent || "").trim()));
+            return {
+              ok: isLast && Boolean(storageRect) && footerRect.top >= storageRect.bottom - 1 && saveButtons.length === 1,
+              isLast,
+              saveButtonCount: saveButtons.length,
+              storageBottom: storageRect?.bottom ?? -1,
+              footerTop: footerRect.top,
+            };
+          });
+          assert.equal(
+            settingsFooterCheck.ok,
+            true,
+            `Expected single bottom sticky Save footer below Storage, got: ${JSON.stringify(settingsFooterCheck)}`,
+          );
+          // Scroll back to top for model picker verification
+          await appFrame.evaluate(() => {
+            const body = document.querySelector(".kit-settings-host")?.shadowRoot?.querySelector(".kit-settings-body");
+            if (body) body.scrollTop = 0;
+          });
+
+          // Pick Consolidation preset + Nap preset -> updates inputs and marks dirty WITHOUT saving
+          const consolidationCard = frame.locator('[data-dr-step-model="consolidation"]');
+          const napCard = frame.locator('[data-dr-step-model="nap"]');
+          const deepResearchCard = frame.locator('[data-dr-step-model="deep_research"]');
+          const savesBeforeModelPick = await page.evaluate(() => window.__configSaveCalls.length);
+          await consolidationCard.locator('.kit-model-preset-btn[data-model-id="gemini-4-argon"]').click();
+          assert.equal(await consolidationCard.locator(".kit-model-input").inputValue(), "gemini-4-argon");
+          await napCard.locator('.kit-model-preset-btn[data-model-id="gemini-4-neon"]').click();
+          assert.equal(await napCard.locator(".kit-model-input").inputValue(), "gemini-4-neon");
+          await frame.locator("#dr-settings-dirty-hint").waitFor({ state: "visible", timeout: 5000 });
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeModelPick,
+            "Selecting model presets must NOT auto-save",
+          );
+
+          // Click inline read-only Test on Consolidation AND Deep Research -> verifies live without saving
+          await consolidationCard.locator('button[data-kit-model-action="test"]').click();
+          await consolidationCard.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
             state: "visible",
             timeout: 5000,
           });
-          const toastText = (await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').textContent()) || "";
+          const okTestText = (await consolidationCard.locator('[data-kit-model-status="true"]').textContent()) || "";
           assert.ok(
-            toastText.includes("gemini-2.5-flash"),
+            okTestText.includes("gemini-4-argon") && okTestText.includes("accessible"),
+            `Expected live model test success message, got: ${okTestText}`,
+          );
+          await deepResearchCard.locator('button[data-kit-model-action="test"]').click();
+          await deepResearchCard.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeModelPick,
+            "Read-only Test buttons must NOT save settings",
+          );
+
+          // Click single bottom Save -> persists all 3 step models atomically and shows top-layer toast
+          await frame.locator('#dr-save-settings-btn[data-action="save-settings"]').click();
+          const toastHost = frame.locator(".kit-toast-host");
+          await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          const toastText = (await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').textContent()) || "";
+          assert.ok(
+            toastText.includes("gemini-4-argon"),
             `Expected saved model in top-layer toast, got: ${toastText}`,
           );
 
-          // Click Test -> verify live test success
-          await frame.locator('button[data-kit-model-action="test"]').click();
-          await frame.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
-            state: "visible",
-            timeout: 5000,
-          });
-          const okTestText = (await frame.locator('[data-kit-model-status="true"]').textContent()) || "";
-          assert.ok(
-            okTestText.includes("gemini-2.5-flash") && okTestText.includes("accessible"),
-            `Expected live model test success message, got: ${okTestText}`,
-          );
-
           if (SCREENSHOTS_DIR) {
+            await appFrame.evaluate(() => {
+              const body = document.querySelector(".kit-settings-host")?.shadowRoot?.querySelector(".kit-settings-body");
+              if (body) body.scrollTop = 0;
+            });
             await page.screenshot({
               path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-settings-model-picker.png`),
               fullPage: false,
             });
+            await appFrame.evaluate(() => {
+              const body = document.querySelector(".kit-settings-host")?.shadowRoot?.querySelector(".kit-settings-body");
+              if (body) body.scrollTop = body.scrollHeight;
+            });
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-settings-bottom-footer.png`),
+              fullPage: false,
+            });
+            await appFrame.evaluate(() => {
+              const body = document.querySelector(".kit-settings-host")?.shadowRoot?.querySelector(".kit-settings-body");
+              if (body) body.scrollTop = 0;
+            });
           }
 
-          // Enter nonexistent-model-404 and click Test -> verify zero-fallback error!
-          await frame.locator(".kit-model-input").fill("nonexistent-model-404");
-          await frame.locator('button[data-kit-model-action="test"]').click();
-          await frame.locator('[data-kit-model-status="true"].kit-status-error').waitFor({
+          // Enter nonexistent-model-404 in Consolidation and click Test -> verify zero-fallback error!
+          await consolidationCard.locator(".kit-model-input").fill("nonexistent-model-404");
+          await consolidationCard.locator('button[data-kit-model-action="test"]').click();
+          await consolidationCard.locator('[data-kit-model-status="true"].kit-status-error').waitFor({
             state: "visible",
             timeout: 5000,
           });
-          const errTestText = (await frame.locator('[data-kit-model-status="true"]').textContent()) || "";
+          const errTestText = (await consolidationCard.locator('[data-kit-model-status="true"]').textContent()) || "";
           assert.ok(
             errTestText.includes("404") || errTestText.includes("not found"),
             `Expected zero-fallback 404 model test error, got: ${errTestText}`,
           );
 
-          // Close Settings dialog
+          // Closing while dirty (untested invalid model in input) prompts Unsaved changes -> Discard reverts cleanly
           await frame.locator('button[aria-label="Close settings"]').click();
+          await frame.locator("dialog.dr-confirm-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          await frame.locator('button[data-action="confirm-discard-changes"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
 
           // Dismiss top-layer toast cleanly before switching to Routine
           const dismissToastBtn = toastHost.locator('button[aria-label="Dismiss notification"]');
           if ((await dismissToastBtn.count()) > 0) {
             await dismissToastBtn.click();
-            await toastHost.locator('.kit-toast[data-kit-toast-id="model-saved"]').waitFor({
+            await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').waitFor({
               state: "hidden",
               timeout: 5000,
             });
@@ -924,9 +1048,34 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             });
           }
 
-          // Verify Settings Appearance buttons read "System | Light | Dark"
+          // Verify Settings uses single-purpose cards (no "&" or "and" combined headings),
+          // clean close without prompt when pristine, dirty-close Unsaved changes guard (backdrop + Escape + Cancel),
+          // and single bottom Save saving model + preferences atomically.
           await frame.locator('button[aria-label="Settings"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          const cardTitles = (
+            await frame.locator(".kit-settings-card-title").allTextContents()
+          ).map((s) => s.trim());
+          for (const title of cardTitles) {
+            assert.ok(
+              !/(&|\band\b)/i.test(title),
+              `Settings card title must be single-purpose with no "&" or "and", got: ${title}`,
+            );
+          }
+          for (const required of [
+            "Consolidation Model",
+            "Nap Model",
+            "Deep Research Model",
+            "Appearance",
+            "Projects",
+            "Storage",
+          ]) {
+            assert.ok(
+              cardTitles.includes(required),
+              `Expected single-purpose Settings card "${required}", got: ${JSON.stringify(cardTitles)}`,
+            );
+          }
+
           const themeLabels = await frame
             .locator('button[data-action="set-theme-pref"]')
             .allTextContents();
@@ -935,6 +1084,71 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             ["System", "Light", "Dark"],
             `Expected theme buttons ["System", "Light", "Dark"], got ${JSON.stringify(themeLabels)}`,
           );
+
+          // Clean close when pristine triggers ZERO confirmation dialog
+          await frame.locator('button[data-action="cancel-settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
+          assert.equal(await frame.locator("dialog.dr-confirm-dialog[open]").count(), 0);
+
+          // Re-open, toggle opposite theme -> previews live WITHOUT silent auto-save
+          await frame.locator('button[aria-label="Settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          const savesBeforeToggle = await page.evaluate(() => window.__configSaveCalls.length);
+          const oppositeTheme = theme === "dark" ? "light" : "dark";
+          await frame
+            .locator(`button[data-action="set-theme-pref"][data-theme-pref="${oppositeTheme}"]`)
+            .click();
+          await frame.locator("#dr-settings-dirty-hint").waitFor({ state: "visible", timeout: 5000 });
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeToggle,
+            "Theme toggle must NOT silently auto-save via dreams_config(save)",
+          );
+
+          // Clicking backdrop while dirty opens Unsaved changes dialog -> Keep editing keeps Settings open
+          await page.mouse.click(24, 24);
+          await frame.locator("dialog.dr-confirm-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          await frame.locator('button[data-action="confirm-keep-editing"]').click();
+          await frame.locator("dialog.dr-confirm-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+
+          // Pressing Escape while dirty opens Unsaved changes dialog -> Discard changes reverts theme & closes
+          await page.keyboard.press("Escape");
+          await frame.locator("dialog.dr-confirm-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          await frame.locator('button[data-action="confirm-discard-changes"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
+          await appFrame.waitForFunction(
+            (want) => document.documentElement.getAttribute("data-theme") === want,
+            theme,
+            { timeout: 3000 },
+          );
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeToggle,
+            "Discarding unsaved changes must NOT call dreams_config(save)",
+          );
+
+          // Re-open Settings: System must still be selected, then edit theme + Projects folder and click bottom Save
+          await frame.locator('button[aria-label="Settings"]').click();
+          await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
+          await frame
+            .locator('button[data-action="set-theme-pref"][data-theme-pref="system"][aria-pressed="true"]')
+            .waitFor({ state: "visible", timeout: 5000 });
+          await frame
+            .locator(`button[data-action="set-theme-pref"][data-theme-pref="${theme}"]`)
+            .click();
+          await frame.locator("#dr-cfg-projects-dir").fill("/Users/demo/code");
+          await frame.locator('#dr-save-settings-btn[data-action="save-settings"]').click();
+          await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          const saveCalls = await page.evaluate(() => window.__configSaveCalls);
+          const lastSave = saveCalls[saveCalls.length - 1];
+          assert.equal(lastSave?.default_model, "gemini-4-argon");
+          assert.equal(lastSave?.theme_preference, theme);
+          assert.equal(lastSave?.projects_dir, "/Users/demo/code");
+          // Now pristine -> Close settings closes immediately with zero prompt
           await frame.locator('button[aria-label="Close settings"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
 
@@ -1081,6 +1295,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           clicks: [
             'button[aria-label="Settings"]',
             'button[data-action="set-theme-pref"][data-theme-pref="dark"]',
+            'button[data-action="save-settings"]',
             'button[aria-label="Close settings"]',
           ],
         },
@@ -1092,6 +1307,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           clicks: [
             'button[aria-label="Settings"]',
             'button[data-action="set-theme-pref"][data-theme-pref="light"]',
+            'button[data-action="save-settings"]',
             'button[aria-label="Close settings"]',
           ],
         },

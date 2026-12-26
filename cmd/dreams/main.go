@@ -264,9 +264,9 @@ func cmdRun(ctx context.Context, args []string, okfDir, brainDir, dataDir string
 		return 0
 	}
 
-	rc, err := setup.LoadRuntimeConfig(okfDir)
+	rc, err := setup.LoadSettings(dataDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "load runtime config error: %v\n", err)
+		fmt.Fprintf(stderr, "load settings error: %v\n", err)
 		return 1
 	}
 	authStore, err := setup.NewAuthStore(dataDir, nil, nil)

@@ -15,22 +15,18 @@
 package setup
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/danicat/dreams/internal/fsutil"
+	"github.com/danicat/mcp-app-kit/settings"
 )
 
-// ConfigFile is the persisted non-secret app preferences file inside the OKF
-// bundle root (mode 0600). Layer 1 AI credentials live strictly in
+// RuntimeConfig holds non-secret app preferences stored strictly in
+// ${PLUGIN_DATA}/settings.json. Layer 1 AI credentials live separately in
 // ${PLUGIN_DATA}/.env or explicit process environment variables.
-const ConfigFile = "config.json"
-
-// RuntimeConfig holds non-secret app preferences stored at <okfDir>/config.json.
 type RuntimeConfig struct {
 	DefaultModel         string `json:"default_model,omitempty"`
 	NapModel             string `json:"nap_model,omitempty"`
@@ -229,27 +225,46 @@ func normalizeThinkingLevel(raw string) string {
 	}
 }
 
-// LoadRuntimeConfig reads <okfDir>/config.json. If absent, returns defaults
-// with ProjectsDir resolved to its effective default.
-func LoadRuntimeConfig(okfDir string) (RuntimeConfig, error) {
-	if strings.TrimSpace(okfDir) == "" {
-		var rc RuntimeConfig
-		rc.ProjectsDir = rc.ResolvedProjectsDir()
-		return rc, nil
+// NewSettingsStore returns the canonical mcp-app-kit settings store backed by
+// ${PLUGIN_DATA}/settings.json.
+func NewSettingsStore(dataDir, pluginRoot string) (*settings.Store, error) {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = DefaultPluginDataDir()
 	}
-	path := filepath.Join(okfDir, ConfigFile)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			var rc RuntimeConfig
-			rc.ProjectsDir = rc.ResolvedProjectsDir()
-			return rc, nil
-		}
-		return RuntimeConfig{}, fmt.Errorf("read runtime config %s: %w", path, err)
-	}
+	return settings.NewStore(settings.Options{
+		AppName:    "dreams",
+		DataDir:    dir,
+		PluginRoot: strings.TrimSpace(pluginRoot),
+	})
+}
+
+// RuntimeConfigFromMap extracts and normalizes RuntimeConfig fields from a
+// settings.Store effective map and resolves ProjectsDir to its effective value.
+func RuntimeConfigFromMap(values map[string]any) (RuntimeConfig, error) {
 	var rc RuntimeConfig
-	if err := json.Unmarshal(raw, &rc); err != nil {
-		return RuntimeConfig{}, fmt.Errorf("parse runtime config %s: %w", path, err)
+	if values != nil {
+		if v, ok := values["default_model"].(string); ok {
+			rc.DefaultModel = v
+		}
+		if v, ok := values["nap_model"].(string); ok {
+			rc.NapModel = v
+		}
+		if v, ok := values["default_thinking_level"].(string); ok {
+			rc.DefaultThinkingLevel = v
+		}
+		if v, ok := values["nap_thinking_level"].(string); ok {
+			rc.NapThinkingLevel = v
+		}
+		if v, ok := values["deep_research_agent"].(string); ok {
+			rc.DeepResearchAgent = v
+		}
+		if v, ok := values["projects_dir"].(string); ok {
+			rc.ProjectsDir = v
+		}
+		if v, ok := values["theme_preference"].(string); ok {
+			rc.ThemePreference = v
+		}
 	}
 	norm, err := NormalizeRuntimeConfig(rc)
 	if err != nil {
@@ -259,10 +274,26 @@ func LoadRuntimeConfig(okfDir string) (RuntimeConfig, error) {
 	return norm, nil
 }
 
-// SaveRuntimeConfig validates and atomically writes <okfDir>/config.json with mode 0600.
-func SaveRuntimeConfig(okfDir string, rc RuntimeConfig) (RuntimeConfig, error) {
-	if strings.TrimSpace(okfDir) == "" {
-		return RuntimeConfig{}, errors.New("okf directory is required")
+// LoadSettings reads non-secret runtime preferences strictly from
+// ${PLUGIN_DATA}/settings.json. If the file does not exist, defaults are
+// returned with ProjectsDir resolved to its effective default.
+func LoadSettings(dataDir string) (RuntimeConfig, error) {
+	st, err := NewSettingsStore(dataDir, "")
+	if err != nil {
+		return RuntimeConfig{}, fmt.Errorf("init settings store: %w", err)
+	}
+	snap, err := st.Load("")
+	if err != nil {
+		return RuntimeConfig{}, fmt.Errorf("load settings: %w", err)
+	}
+	return RuntimeConfigFromMap(snap.Effective)
+}
+
+// SaveSettings validates and atomically writes non-secret runtime preferences
+// strictly to ${PLUGIN_DATA}/settings.json via store.
+func SaveSettings(store *settings.Store, rc RuntimeConfig) (RuntimeConfig, error) {
+	if store == nil {
+		return RuntimeConfig{}, errors.New("settings store is required")
 	}
 	norm, err := NormalizeRuntimeConfig(rc)
 	if err != nil {
@@ -271,13 +302,17 @@ func SaveRuntimeConfig(okfDir string, rc RuntimeConfig) (RuntimeConfig, error) {
 	if err := ValidateProjectsDir(norm.ProjectsDir); err != nil {
 		return RuntimeConfig{}, err
 	}
-	raw, err := json.MarshalIndent(norm, "", "  ")
-	if err != nil {
-		return RuntimeConfig{}, fmt.Errorf("marshal runtime config: %w", err)
+	patch := map[string]any{
+		"default_model":          norm.DefaultModel,
+		"nap_model":              norm.NapModel,
+		"default_thinking_level": norm.DefaultThinkingLevel,
+		"nap_thinking_level":     norm.NapThinkingLevel,
+		"deep_research_agent":    norm.DeepResearchAgent,
+		"projects_dir":           norm.ProjectsDir,
+		"theme_preference":       norm.ThemePreference,
 	}
-	raw = append(raw, '\n')
-	if err := fsutil.AtomicWriteInRoot(okfDir, ConfigFile, raw, 0o600); err != nil {
-		return RuntimeConfig{}, err
+	if _, err := store.Save(settings.ScopeGlobal, "", patch); err != nil {
+		return RuntimeConfig{}, fmt.Errorf("save global settings: %w", err)
 	}
 	norm.ProjectsDir = norm.ResolvedProjectsDir()
 	return norm, nil

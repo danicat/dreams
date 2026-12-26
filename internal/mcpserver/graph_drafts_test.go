@@ -121,7 +121,7 @@ func TestBuildMemoryGraph(t *testing.T) {
 		t.Fatalf("write graveyard: %v", err)
 	}
 
-	graph, err := buildMemoryGraph(okfDir)
+	graph, err := buildMemoryGraph(okfDir, "")
 	if err != nil {
 		t.Fatalf("buildMemoryGraph: %v", err)
 	}

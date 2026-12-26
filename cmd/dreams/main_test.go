@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/danicat/dreams/internal/okf"
+	"github.com/danicat/dreams/internal/setup"
 	"github.com/danicat/dreams/internal/store"
 )
 
@@ -321,5 +322,58 @@ func TestCLIStdioBootstrapAndSetupAuth(t *testing.T) {
 		if !strings.Contains(stdout.String(), "Configured: true") || !strings.Contains(stdout.String(), "demo-proj") {
 			t.Fatalf("unexpected --check output:\n%s", stdout.String())
 		}
+	}
+}
+
+func TestCLIRunUsesSettingsJSONAndIgnoresLegacyConfigJSON(t *testing.T) {
+	isolateCLIEnv(t)
+	dataDir := t.TempDir()
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	seedTestBundle(t, okfDir)
+
+	// Write intentionally corrupt legacy <okfDir>/config.json: if cmdRun ever reads it, it will fail.
+	if err := os.WriteFile(filepath.Join(okfDir, "config.json"), []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatalf("seed corrupt legacy config.json: %v", err)
+	}
+
+	// Write valid canonical ${PLUGIN_DATA}/settings.json.
+	st, err := setup.NewSettingsStore(dataDir, "")
+	if err != nil {
+		t.Fatalf("NewSettingsStore: %v", err)
+	}
+	if _, err := setup.SaveSettings(st, setup.RuntimeConfig{
+		DefaultModel: "gemini-4-argon",
+		ProjectsDir:  filepath.Join(t.TempDir(), "projects"),
+	}); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	// dreams run --dry-run must succeed using ${PLUGIN_DATA}/settings.json and ignore <okfDir>/config.json.
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"--data-dir", dataDir,
+		"--okf-dir", okfDir,
+		"--brain-dir", brainDir,
+		"run", "--dry-run",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run --dry-run exit = %d, stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	// Corrupt ${PLUGIN_DATA}/settings.json must fail fast (zero silent fallback).
+	if err := os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt settings.json: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI(context.Background(), []string{
+		"--data-dir", dataDir,
+		"--okf-dir", okfDir,
+		"--brain-dir", brainDir,
+		"run", "--dry-run",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit on corrupt settings.json, stdout=%s", stdout.String())
 	}
 }

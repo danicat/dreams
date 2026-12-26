@@ -654,29 +654,60 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected graph response: %s", string(graphRaw))
 	}
 
-	// 9. dreams_config(save) persists 0600 config.json and hot-reloads app preferences (Layer 1 auth is strictly host-owned).
+	// 9. dreams_config(save) persists strictly 0600 ${PLUGIN_DATA}/settings.json (never <okfDir>/config.json)
+	// and hot-reloads app preferences in-process without restart.
+	customProjects := filepath.Join(t.TempDir(), "repos")
 	saveSetRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "dreams_config",
 		Arguments: map[string]any{
-			"action":        "save",
-			"default_model": "gemini-4-neon",
+			"action":           "save",
+			"default_model":    "gemini-4-neon",
+			"projects_dir":     customProjects,
+			"theme_preference": "dark",
 		},
 	})
 	if err != nil || saveSetRes.IsError {
 		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, saveSetRes)
 	}
 	rawSettings, _ := json.Marshal(saveSetRes.StructuredContent)
-	if !strings.Contains(string(rawSettings), `"default_model":"gemini-4-neon"`) {
-		t.Fatalf("dreams_config(save) missing saved default_model: %s", string(rawSettings))
+	if !strings.Contains(string(rawSettings), `"default_model":"gemini-4-neon"`) ||
+		!strings.Contains(string(rawSettings), `"theme_preference":"dark"`) {
+		t.Fatalf("dreams_config(save) missing saved preferences: %s", string(rawSettings))
 	}
-	cfgInfo, err := os.Stat(filepath.Join(okfDir, "config.json"))
+	var saveCfgEnv mcpserver.DreamsConfigOutput
+	if err := json.Unmarshal(rawSettings, &saveCfgEnv); err != nil || saveCfgEnv.Config == nil {
+		t.Fatalf("unmarshal dreams_config(save): %v (raw=%s)", err, string(rawSettings))
+	}
+	if filepath.Base(saveCfgEnv.Config.SettingsPath) != "settings.json" {
+		t.Fatalf("settings_path = %q, want settings.json", saveCfgEnv.Config.SettingsPath)
+	}
+	cfgInfo, err := os.Stat(saveCfgEnv.Config.SettingsPath)
 	if err != nil {
-		t.Fatalf("stat config.json: %v", err)
+		t.Fatalf("stat settings.json (%s): %v", saveCfgEnv.Config.SettingsPath, err)
 	}
 	if runtime.GOOS != "windows" {
 		if perm := cfgInfo.Mode().Perm(); perm != 0o600 {
-			t.Errorf("config.json perm = %04o, want 0600", perm)
+			t.Errorf("settings.json perm = %04o, want 0600", perm)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("must not write legacy <okfDir>/config.json, stat err=%v", err)
+	}
+	// Verify in-process hot-reload: graph immediately reflects updated projects_dir without server restart.
+	graphAfterSave, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "graph"},
+	})
+	if err != nil || graphAfterSave.IsError {
+		t.Fatalf("dreams_memory(graph) after save failed: err=%v res=%+v", err, graphAfterSave)
+	}
+	var graphAfterEnv mcpserver.DreamsMemoryOutput
+	graphAfterRaw, _ := json.Marshal(graphAfterSave.StructuredContent)
+	if err := json.Unmarshal(graphAfterRaw, &graphAfterEnv); err != nil || graphAfterEnv.Graph == nil {
+		t.Fatalf("unmarshal graph after save: %v (raw=%s)", err, string(graphAfterRaw))
+	}
+	if graphAfterEnv.Graph.ProjectsDir != customProjects {
+		t.Fatalf("graph.projects_dir after hot-reload = %q, want %q", graphAfterEnv.Graph.ProjectsDir, customProjects)
 	}
 	// Saving non-secret settings must keep the existing LLM client and models cache warm.
 	modelsAfterSave, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -1497,4 +1528,115 @@ func TestServer_TestModelTool(t *testing.T) {
 			t.Fatalf("expected empty models after reset, got default=%q nap=%q", resetEnv.Config.Config.DefaultModel, resetEnv.Config.Config.NapModel)
 		}
 	})
+}
+
+func TestServer_StrictSettingsJSONIgnoresLegacyConfigJSON(t *testing.T) {
+	isolateTestEnv(t)
+	base := t.TempDir()
+	okfDir := filepath.Join(base, "dreams")
+	brainDir := filepath.Join(base, "brain")
+	dataDir := filepath.Join(base, "plugin_data")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	// Pre-seed a legacy <okfDir>/config.json that must be completely ignored.
+	legacyPath := filepath.Join(okfDir, "config.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"default_model":"legacy-model-never-read","projects_dir":"/legacy/projects"}`), 0o600); err != nil {
+		t.Fatalf("seed legacy config.json: %v", err)
+	}
+
+	ctx := context.Background()
+	srv, err := mcpserver.New(mcpserver.Config{
+		OKFDir:    okfDir,
+		BrainDir:  brainDir,
+		DataDir:   dataDir,
+		LLM:       fakeSkillLLM{},
+		AppHTML:   "<!doctype html><html><body>Dreams Test UI</body></html>",
+		CmdRunner: noopCmdRunner{},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	defer srv.Close()
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	ss, err := srv.MCPServer().Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("server Connect: %v", err)
+	}
+	defer ss.Close()
+	cs, err := newUITestClient("settings-client").Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client Connect: %v", err)
+	}
+	defer cs.Close()
+
+	// 1. dreams_config(get) ignores <okfDir>/config.json completely.
+	getRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "get"},
+	})
+	if err != nil || getRes.IsError {
+		t.Fatalf("dreams_config(get) failed: err=%v res=%+v", err, getRes)
+	}
+	var getEnv mcpserver.DreamsConfigOutput
+	getRaw, _ := json.Marshal(getRes.StructuredContent)
+	if err := json.Unmarshal(getRaw, &getEnv); err != nil || getEnv.Config == nil {
+		t.Fatalf("unmarshal dreams_config(get): %v (raw=%s)", err, string(getRaw))
+	}
+	if getEnv.Config.Config.DefaultModel != "" {
+		t.Fatalf("default_model = %q, want empty (must ignore legacy config.json)", getEnv.Config.Config.DefaultModel)
+	}
+	if getEnv.Config.Config.ProjectsDir == "/legacy/projects" {
+		t.Fatalf("projects_dir = %q, must ignore legacy config.json", getEnv.Config.Config.ProjectsDir)
+	}
+	wantSettingsPath := filepath.Join(dataDir, "settings.json")
+	if getEnv.Config.SettingsPath != wantSettingsPath {
+		t.Fatalf("settings_path = %q, want %q", getEnv.Config.SettingsPath, wantSettingsPath)
+	}
+
+	// 2. dreams_config(save) writes strictly ${PLUGIN_DATA}/settings.json and hot-reloads in-process.
+	freshProjects := filepath.Join(base, "my-projects")
+	saveRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "dreams_config",
+		Arguments: map[string]any{
+			"action":                 "save",
+			"default_model":          "gemini-4-argon",
+			"nap_model":              "gemini-4-hydrogen",
+			"default_thinking_level": "high",
+			"nap_thinking_level":     "low",
+			"deep_research_agent":    "deep-research-preview-04-2026",
+			"projects_dir":           freshProjects,
+			"theme_preference":       "light",
+		},
+	})
+	if err != nil || saveRes.IsError {
+		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, saveRes)
+	}
+	if _, err := os.Stat(wantSettingsPath); err != nil {
+		t.Fatalf("expected %s to exist: %v", wantSettingsPath, err)
+	}
+	// Legacy config.json must remain untouched (not rewritten or migrated).
+	legacyBytes, err := os.ReadFile(legacyPath)
+	if err != nil || !strings.Contains(string(legacyBytes), "legacy-model-never-read") {
+		t.Fatalf("legacy config.json should not be modified by server, got err=%v content=%q", err, string(legacyBytes))
+	}
+
+	// Graph tool immediately reflects hot-reloaded projects_dir without restart.
+	graphRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "graph"},
+	})
+	if err != nil || graphRes.IsError {
+		t.Fatalf("dreams_memory(graph) failed: err=%v res=%+v", err, graphRes)
+	}
+	var graphEnv mcpserver.DreamsMemoryOutput
+	graphRaw, _ := json.Marshal(graphRes.StructuredContent)
+	if err := json.Unmarshal(graphRaw, &graphEnv); err != nil || graphEnv.Graph == nil {
+		t.Fatalf("unmarshal dreams_memory(graph): %v (raw=%s)", err, string(graphRaw))
+	}
+	if graphEnv.Graph.ProjectsDir != freshProjects {
+		t.Fatalf("graph.projects_dir = %q, want %q", graphEnv.Graph.ProjectsDir, freshProjects)
+	}
 }

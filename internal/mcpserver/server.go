@@ -172,11 +172,7 @@ func New(cfg Config) (*Server, error) {
 	if stdio.IsUnexpandedPlaceholder(pluginRoot) {
 		pluginRoot = ""
 	}
-	settingsStore, err := settings.NewStore(settings.Options{
-		AppName:    "dreams",
-		DataDir:    dataDir,
-		PluginRoot: pluginRoot,
-	})
+	settingsStore, err := setup.NewSettingsStore(dataDir, pluginRoot)
 	if err != nil {
 		s.Close()
 		return nil, fmt.Errorf("init settings store: %w", err)
@@ -499,10 +495,10 @@ type SetScheduleOutput struct {
 	ScheduleHealthDetail string `json:"schedule_health_detail,omitempty"`
 }
 
-// SaveSettingsInput updates non-secret app preferences in ${PLUGIN_DATA}/settings.json
-// and <okfDir>/config.json, then hot-reloads the running engine. AI credentials live
-// in ${PLUGIN_DATA}/.env or the process environment and are managed separately via
-// the auth tools.
+// SaveSettingsInput updates non-secret app preferences strictly in
+// ${PLUGIN_DATA}/settings.json, then hot-reloads the running engine in-process.
+// AI credentials live in ${PLUGIN_DATA}/.env or the process environment and are
+// managed separately via the auth tools.
 type SaveSettingsInput struct {
 	DefaultModel         *string `json:"default_model,omitempty"`
 	NapModel             *string `json:"nap_model,omitempty"`
@@ -558,7 +554,7 @@ type AuthReadiness struct {
 }
 
 // AppConfigOutput returns non-secret runtime diagnostics, schedule state, and
-// app preferences from ${PLUGIN_DATA}/settings.json and <okfDir>/config.json.
+// app preferences from ${PLUGIN_DATA}/settings.json.
 type AppConfigOutput struct {
 	OK                   bool                `json:"ok"`
 	Auth                 AuthReadiness       `json:"auth"`
@@ -1144,44 +1140,14 @@ func (s *Server) handleGetStats(_ context.Context, _ *mcp.CallToolRequest, in Ge
 }
 
 func (s *Server) loadEffectiveConfig() (setup.RuntimeConfig, error) {
-	rc, err := setup.LoadRuntimeConfig(s.cfg.OKFDir)
-	if err != nil {
-		return setup.RuntimeConfig{}, err
-	}
 	if s.settingsStore == nil {
-		return rc, nil
+		return setup.RuntimeConfigFromMap(nil)
 	}
 	snap, err := s.settingsStore.Load("")
 	if err != nil {
 		return setup.RuntimeConfig{}, err
 	}
-	if v, ok := snap.Effective["default_model"].(string); ok {
-		rc.DefaultModel = v
-	}
-	if v, ok := snap.Effective["nap_model"].(string); ok {
-		rc.NapModel = v
-	}
-	if v, ok := snap.Effective["default_thinking_level"].(string); ok {
-		rc.DefaultThinkingLevel = v
-	}
-	if v, ok := snap.Effective["nap_thinking_level"].(string); ok {
-		rc.NapThinkingLevel = v
-	}
-	if v, ok := snap.Effective["deep_research_agent"].(string); ok {
-		rc.DeepResearchAgent = v
-	}
-	if v, ok := snap.Effective["projects_dir"].(string); ok {
-		rc.ProjectsDir = v
-	}
-	if v, ok := snap.Effective["theme_preference"].(string); ok {
-		rc.ThemePreference = v
-	}
-	norm, err := setup.NormalizeRuntimeConfig(rc)
-	if err != nil {
-		return setup.RuntimeConfig{}, err
-	}
-	norm.ProjectsDir = norm.ResolvedProjectsDir()
-	return norm, nil
+	return setup.RuntimeConfigFromMap(snap.Effective)
 }
 
 func (s *Server) resolveLastRunFreshness() (at, status, step, summary string) {
@@ -1333,7 +1299,15 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		rc.NapThinkingLevel = *in.NapThinkingLevel
 	}
 	if in.DeepResearchAgent != nil {
-		rc.DeepResearchAgent = *in.DeepResearchAgent
+		if strings.TrimSpace(*in.DeepResearchAgent) == "" {
+			rc.DeepResearchAgent = ""
+		} else {
+			cleanAgent, err := gemini.ValidateModelID(*in.DeepResearchAgent)
+			if err != nil {
+				return nil, AppConfigOutput{}, fmt.Errorf("invalid deep_research_agent: %w", err)
+			}
+			rc.DeepResearchAgent = cleanAgent
+		}
 	}
 	if in.ProjectsDir != nil {
 		rc.ProjectsDir = *in.ProjectsDir
@@ -1342,30 +1316,7 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		rc.ThemePreference = *in.ThemePreference
 	}
 
-	norm, err := setup.NormalizeRuntimeConfig(rc)
-	if err != nil {
-		return nil, AppConfigOutput{}, err
-	}
-	if err := setup.ValidateProjectsDir(norm.ProjectsDir); err != nil {
-		return nil, AppConfigOutput{}, err
-	}
-
-	if s.settingsStore != nil {
-		patch := map[string]any{
-			"default_model":          norm.DefaultModel,
-			"nap_model":              norm.NapModel,
-			"default_thinking_level": norm.DefaultThinkingLevel,
-			"nap_thinking_level":     norm.NapThinkingLevel,
-			"deep_research_agent":    norm.DeepResearchAgent,
-			"projects_dir":           norm.ProjectsDir,
-			"theme_preference":       norm.ThemePreference,
-		}
-		if _, err := s.settingsStore.Save(settings.ScopeGlobal, "", patch); err != nil {
-			return nil, AppConfigOutput{}, fmt.Errorf("save global settings: %w", err)
-		}
-	}
-
-	saved, err := setup.SaveRuntimeConfig(s.cfg.OKFDir, norm)
+	saved, err := setup.SaveSettings(s.settingsStore, rc)
 	if err != nil {
 		return nil, AppConfigOutput{}, err
 	}
@@ -1537,7 +1488,11 @@ func (s *Server) handleDigDeeper(_ context.Context, req *mcp.CallToolRequest, in
 }
 
 func (s *Server) handleGetMemoryGraph(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, MemoryGraphData, error) {
-	graph, err := buildMemoryGraph(s.cfg.OKFDir)
+	rc, err := s.loadEffectiveConfig()
+	if err != nil {
+		return nil, MemoryGraphData{}, err
+	}
+	graph, err := buildMemoryGraph(s.cfg.OKFDir, rc.ProjectsDir)
 	if err != nil {
 		return nil, MemoryGraphData{}, err
 	}
