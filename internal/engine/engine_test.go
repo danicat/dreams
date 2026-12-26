@@ -259,7 +259,6 @@ func TestDiamond1EndToEndWithPromotionNote(t *testing.T) {
 						},
 					},
 					"disconfirmations": []any{},
-					"retire_slugs":     []any{},
 				}}, nil
 			default:
 				return llm.JSONResponse{Data: map[string]any{}}, nil
@@ -848,5 +847,135 @@ func TestCombineInsightsMergesAndArchivesOriginals(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(okfDir, "graveyard", old+".md")); err != nil {
 			t.Fatalf("expected archived %s in graveyard: %v", old, err)
 		}
+	}
+}
+
+func TestConsolidationAndNapNeverDecayOrAutoArchiveInsights(t *testing.T) {
+	tmp := t.TempDir()
+	okfDir := filepath.Join(tmp, "okf")
+	brainDir := filepath.Join(tmp, "brain")
+	if err := os.MkdirAll(brainDir, 0o755); err != nil {
+		t.Fatalf("mkdir brain: %v", err)
+	}
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	// Seed two insights observed 45 days before asOf (would have decayed to 0 and
+	// moved to graveyard under the old 8-day exponential decay rule):
+	// 1. high-signal (score 130)
+	// 2. low-signal (score 35), which Associative Reduce will also disconfirm (-40 -> 0).
+	if err := okf.WriteDoc(okfDir, "insights/high-signal.md", okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "High Signal Playbook",
+		Description: "Proven cross-repo rule that stays ranked at the top.",
+		WhenToRead:  "Designing reliable cross-repo pipelines.",
+		Status:      "active",
+		Score:       130,
+		Territories: []string{"alpha", "beta"},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261015_s1_s0-10", Date: "2026-10-15", Evidence: "direct", Territory: "alpha"},
+			{Episode: "20261016_s2_s0-10", Date: "2026-10-16", Evidence: "direct", Territory: "beta"},
+			{Episode: "20261017_s3_s0-10", Date: "2026-10-17", Evidence: "direct", Territory: "alpha"},
+		},
+	}, "# High Signal Playbook\n\nStays active and ranked high."); err != nil {
+		t.Fatalf("write high-signal: %v", err)
+	}
+	if err := okf.WriteDoc(okfDir, "insights/low-signal.md", okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Low Signal Playbook",
+		Description: "Weak single-observation insight that gets disconfirmed.",
+		WhenToRead:  "Auditing disconfirmed insights.",
+		Status:      "draft",
+		Score:       35,
+		Territories: []string{"alpha"},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261015_s1_s0-10", Date: "2026-10-15", Evidence: "direct", Territory: "alpha"},
+		},
+	}, "# Low Signal Playbook\n\nMust stay in insights even when disconfirmed to 0."); err != nil {
+		t.Fatalf("write low-signal: %v", err)
+	}
+	// Seed a recent episode so Associative Reduce runs on 2026-12-01 (45+ days later).
+	epID := "20261201_sess9999_s0-10"
+	if err := okf.WriteDoc(okfDir, "episodes/"+epID+".md", okf.CardMeta{
+		Type:        "episode",
+		Title:       "Follow-up Session",
+		Description: "Confirms architecture changed.",
+		Territories: []string{"alpha"},
+		Salience:    "notable",
+	}, "# Follow-up Session\n\nArchitecture moved on."); err != nil {
+		t.Fatalf("write episode: %v", err)
+	}
+	if err := SaveState(okfDir, State{PendingEpisodes: []string{epID}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	fake := &fakeLLM{
+		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "patterns") {
+				return llm.JSONResponse{Data: map[string]any{
+					"patterns": []any{},
+					"disconfirmations": []any{
+						map[string]any{
+							"slug":       "low-signal",
+							"episode_id": epID,
+							"territory":  "alpha",
+							"reason":     "Superseded by newer design.",
+						},
+					},
+				}}, nil
+			}
+			return llm.JSONResponse{Data: map[string]any{}}, nil
+		},
+	}
+
+	eng, err := New(Config{OKFDir: okfDir, BrainDir: brainDir, LLM: fake})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	// 1. Fast nap run 45+ days after the insights were observed.
+	if _, err := eng.Run(context.Background(), RunOpts{
+		AsOf:                 "2026-12-01",
+		Nap:                  true,
+		SkipTelemetryHarvest: true,
+	}, nil); err != nil {
+		t.Fatalf("Nap Run(): %v", err)
+	}
+
+	// 2. Full consolidation run (no research) another 30 days later (75+ idle days).
+	if _, err := eng.Run(context.Background(), RunOpts{
+		AsOf:                 "2026-12-31",
+		NoResearch:           true,
+		SkipTelemetryHarvest: true,
+	}, nil); err != nil {
+		t.Fatalf("Consolidation Run(): %v", err)
+	}
+
+	// Graveyard MUST remain completely empty (zero auto-archiving).
+	graveCards, err := eng.ListCards("graveyard", "", 0)
+	if err != nil {
+		t.Fatalf("ListCards(graveyard): %v", err)
+	}
+	if len(graveCards) != 0 {
+		t.Fatalf("expected 0 auto-archived cards in graveyard, got %+v", graveCards)
+	}
+
+	// Both insights MUST remain in insights/, with high-signal retaining its full score
+	// and ranked above low-signal (which stayed in insights/ as draft at 0 pts after disconfirmation).
+	insights, err := eng.ListCards("insights", "", 0)
+	if err != nil {
+		t.Fatalf("ListCards(insights): %v", err)
+	}
+	if len(insights) != 2 {
+		t.Fatalf("expected 2 insights preserved, got %d: %+v", len(insights), insights)
+	}
+	if insights[0].Slug != "high-signal" || insights[0].Score != 130 {
+		t.Fatalf("expected high-signal ranked first with unchanged score 130, got %+v", insights[0])
+	}
+	if insights[1].Slug != "low-signal" || insights[1].Score != 0 {
+		t.Fatalf("expected low-signal preserved in insights at score 0 after disconfirmation, got %+v", insights[1])
 	}
 }

@@ -214,16 +214,14 @@ type StepOpts struct {
 
 // RunReport summarizes what a Run or RunStep execution accomplished.
 type RunReport struct {
-	RunID               string              `json:"run_id"`
-	AsOf                string              `json:"as_of"`
-	Decayed             []string            `json:"decayed,omitempty"`
-	MappedEpisodes      []string            `json:"mapped_episodes,omitempty"`
-	SpatialUpdated      []string            `json:"spatial_updated,omitempty"`
-	SchemasUpserted     []string            `json:"schemas_upserted,omitempty"`
-	SchemasRetired      []string            `json:"schemas_retired,omitempty"`
-	ResearchLeads       int                 `json:"research_leads,omitempty"`
-	DeepResearchUsed    int                 `json:"deep_research_used,omitempty"`
-	DiscoveriesUpserted []string            `json:"discoveries_upserted,omitempty"`
+	RunID               string   `json:"run_id"`
+	AsOf                string   `json:"as_of"`
+	MappedEpisodes      []string `json:"mapped_episodes,omitempty"`
+	SpatialUpdated      []string `json:"spatial_updated,omitempty"`
+	SchemasUpserted     []string `json:"schemas_upserted,omitempty"`
+	ResearchLeads       int      `json:"research_leads,omitempty"`
+	DeepResearchUsed    int      `json:"deep_research_used,omitempty"`
+	DiscoveriesUpserted []string `json:"discoveries_upserted,omitempty"`
 	ResearchSkipped     int      `json:"research_skipped,omitempty"`
 	ResearchSkipReason  string   `json:"research_skip_reason,omitempty"`
 	TelemetryHarvested  int      `json:"telemetry_harvested,omitempty"`
@@ -366,19 +364,10 @@ func (e *Engine) Run(ctx context.Context, opts RunOpts, onProgress ProgressFunc)
 	hadPendingWork := len(state.PendingEpisodes) > 0
 
 	// -----------------------------------------------------------------------
-	// Diamond 1: Decay -> Map -> Spatial Reduce -> Associative Reduce
+	// Diamond 1: Map -> Spatial Reduce -> Associative Reduce
 	// -----------------------------------------------------------------------
 	if !opts.ResearchOnly {
-		// 1. Daily Decay
-		if !opts.DryRun {
-			decayed, err := e.applyDailyDecay(asOfDate, asOfISO)
-			if err != nil {
-				return report, err
-			}
-			report.Decayed = decayed
-		}
-
-		// 2. Map
+		// 1. Map
 		mapStep, _ := pipeCfg.Step(StepMap)
 		if !opts.ReduceOnly && StepScheduledFor(mapStep, asOfDate) {
 			stepStart := time.Now()
@@ -462,15 +451,14 @@ func (e *Engine) Run(ctx context.Context, opts RunOpts, onProgress ProgressFunc)
 			})
 			model := resolveStepModel(assocStep)
 			stepThinking := resolveStepThinking(assocStep)
-			upserted, retired, asErr := e.runAssociativePhase(ctx, &state, asOfDate, asOfISO, model, stepThinking, opts.DryRun, onProgress)
+			upserted, asErr := e.runAssociativePhase(ctx, &state, asOfDate, asOfISO, model, stepThinking, opts.DryRun, onProgress)
 			report.SchemasUpserted = upserted
-			report.SchemasRetired = retired
 			if !opts.DryRun {
 				lr := StepLastRun{
 					At:         time.Now().UTC().Format(time.RFC3339),
 					DurationMS: time.Since(stepStart).Milliseconds(),
 					Status:     "ok",
-					Summary:    fmt.Sprintf("upserted %d insights, retired %d", len(upserted), len(retired)),
+					Summary:    fmt.Sprintf("upserted %d insights", len(upserted)),
 				}
 				if asErr != nil {
 					lr.Status = "error"
@@ -661,11 +649,10 @@ func (e *Engine) RunStep(ctx context.Context, stepID string, opts StepOpts, onPr
 			}
 		}
 	case StepAssociative:
-		var upserted, retired []string
-		upserted, retired, stepErr = e.runAssociativePhase(ctx, &state, asOfDate, asOfISO, model, thinking, opts.DryRun, onProgress)
+		var upserted []string
+		upserted, stepErr = e.runAssociativePhase(ctx, &state, asOfDate, asOfISO, model, thinking, opts.DryRun, onProgress)
 		report.SchemasUpserted = upserted
-		report.SchemasRetired = retired
-		summary = fmt.Sprintf("upserted %d insights, retired %d", len(upserted), len(retired))
+		summary = fmt.Sprintf("upserted %d insights", len(upserted))
 		if !opts.DryRun && stepErr == nil {
 			_, _ = store.RenderBundleViews(e.cfg.OKFDir, true)
 		}
@@ -762,51 +749,6 @@ func (e *Engine) RunStep(ctx context.Context, stepID string, opts StepOpts, onPr
 		Step: stepID, Status: "completed", Message: summary,
 	})
 	return report, nil
-}
-
-// ---------------------------------------------------------------------------
-// Phase 0: Daily Decay
-// ---------------------------------------------------------------------------
-
-func (e *Engine) applyDailyDecay(asOf time.Time, asOfISO string) ([]string, error) {
-	docs, err := store.ListDocs(filepath.Join(e.cfg.OKFDir, "insights"))
-	if err != nil {
-		return nil, err
-	}
-	var retired []string
-	for _, doc := range docs {
-		if doc.Meta.Type != "insight" {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(doc.Meta.Origin)) == "external" && len(doc.Meta.EvidenceEvents) == 0 {
-			continue
-		}
-		events := score.EventsFromOKF(doc.Meta.EvidenceEvents, asOf)
-		res := score.Compute(events, asOf)
-		if res.Score <= 0 {
-			moved, err := store.MoveToGraveyard(e.cfg.OKFDir, doc.Slug, "Score decayed to 0 pts", asOfISO)
-			if err != nil {
-				return retired, err
-			}
-			if moved {
-				retired = append(retired, doc.Slug)
-			}
-			continue
-		}
-		newStatus := "draft"
-		if res.Score >= score.ActiveThreshold {
-			newStatus = "active"
-		}
-		if doc.Meta.Score != res.Score || doc.Meta.Status != newStatus {
-			doc.Meta.Score = res.Score
-			doc.Meta.Status = newStatus
-			if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+doc.Name, doc.Meta, doc.Body); err != nil {
-				return retired, err
-			}
-		}
-	}
-	sort.Strings(retired)
-	return retired, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,16 +1433,16 @@ func (e *Engine) runAssociativePhase(
 	asOfISO, model, thinking string,
 	dryRun bool,
 	onProgress ProgressFunc,
-) ([]string, []string, error) {
+) ([]string, error) {
 	if e.cfg.LLM == nil {
-		return nil, nil, errors.New("llm client is not configured")
+		return nil, errors.New("llm client is not configured")
 	}
 	recentEps, err := e.selectRecentEpisodes(state.PendingEpisodes, asOf)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(recentEps) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	pendingSet := make(map[string]bool, len(state.PendingEpisodes))
@@ -1642,7 +1584,7 @@ func (e *Engine) runAssociativePhase(
 
 	sysPrompt, err := e.loadPromptForStep(StepAssociative, "associative.md")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	resp, err := e.cfg.LLM.GenerateJSON(ctx, llm.JSONRequest{
 		Model:             model,
@@ -1654,10 +1596,10 @@ func (e *Engine) runAssociativePhase(
 		OnRetry:           retryProgressFn(nil, onProgress, StepAssociative, "associative insights"),
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if dryRun {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	allEpDocs, _ := store.ListDocs(filepath.Join(e.cfg.OKFDir, "episodes"))
@@ -1670,9 +1612,9 @@ func (e *Engine) runAssociativePhase(
 		recentEpSet[d.Slug] = true
 	}
 
-	var upserted, retired []string
+	var upserted []string
 
-	// 1. Disconfirmations (-40 pts each)
+	// 1. Disconfirmations (-40 pts each; ranking-only, never auto-archive to graveyard)
 	for _, dis := range sliceOfMaps(resp.Data["disconfirmations"]) {
 		slug := okf.Slugify(strField(dis, "slug"), 64)
 		epID := strings.TrimSuffix(strings.TrimSpace(strField(dis, "episode_id")), ".md")
@@ -1707,41 +1649,17 @@ func (e *Engine) runAssociativePhase(
 			})
 		}
 		scored := score.Compute(events, asOf)
-		if scored.Score <= 0 {
-			if moved, _ := store.MoveToGraveyard(e.cfg.OKFDir, slug, "Disconfirmed to 0 pts by "+epID, asOfISO); moved {
-				retired = append(retired, slug)
-			}
+		meta.EvidenceEvents = score.ToOKFEvents(events)
+		meta.Score = scored.Score
+		if scored.Score < score.ActiveThreshold {
+			meta.Status = "draft"
 		} else {
-			meta.EvidenceEvents = score.ToOKFEvents(events)
-			meta.Score = scored.Score
-			if scored.Score < score.ActiveThreshold {
-				meta.Status = "draft"
-			} else {
-				meta.Status = "active"
-			}
-			_ = okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, body)
+			meta.Status = "active"
 		}
+		_ = okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, body)
 	}
 
-	// 2. Inline pruning / supersession
-	for _, ret := range sliceOfMaps(resp.Data["retire_slugs"]) {
-		slug := okf.Slugify(strField(ret, "slug"), 64)
-		if slug == "" {
-			continue
-		}
-		reason := okf.SanitizeProse(strField(ret, "reason"))
-		if reason == "" {
-			reason = "Retired during associative reduce"
-		}
-		if sup := okf.Slugify(strField(ret, "superseded_by"), 64); sup != "" {
-			reason = fmt.Sprintf("%s (superseded by %s)", reason, sup)
-		}
-		if moved, _ := store.MoveToGraveyard(e.cfg.OKFDir, slug, reason, asOfISO); moved {
-			retired = append(retired, slug)
-		}
-	}
-
-	// 3. Upsert 4W1H schemas
+	// 2. Upsert 4W1H insights (never auto-archive existing insights to graveyard)
 	for _, pat := range sliceOfMaps(resp.Data["patterns"]) {
 		slug := okf.Slugify(firstNonEmptyStr(strField(pat, "slug"), strField(pat, "title")), 64)
 		if slug == "" {
@@ -1807,21 +1725,11 @@ func (e *Engine) runAssociativePhase(
 
 		// Require genuine cross-session AND cross-codebase direct evidence.
 		if len(distinctSessions) < 2 || len(directFamilies) < 2 {
-			if isRegularFile(schemaPath) {
-				if moved, _ := store.MoveToGraveyard(e.cfg.OKFDir, slug, "Single-project or single-session scope (belongs in project atlas)", asOfISO); moved {
-					retired = append(retired, slug)
-				}
-			}
 			continue
 		}
 
 		scored := score.Compute(events, asOf)
 		if scored.Score <= 0 {
-			if isRegularFile(schemaPath) {
-				if moved, _ := store.MoveToGraveyard(e.cfg.OKFDir, slug, "Score decayed to 0 pts after update", asOfISO); moved {
-					retired = append(retired, slug)
-				}
-			}
 			continue
 		}
 
@@ -1918,14 +1826,13 @@ func (e *Engine) runAssociativePhase(
 			Sources:        sources,
 		}
 		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, strings.Join(bodyLines, "\n")); err != nil {
-			return upserted, retired, err
+			return upserted, err
 		}
 		upserted = append(upserted, slug)
 	}
 
 	sort.Strings(upserted)
-	sort.Strings(retired)
-	return upserted, retired, nil
+	return upserted, nil
 }
 
 // ---------------------------------------------------------------------------

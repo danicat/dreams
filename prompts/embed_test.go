@@ -31,7 +31,6 @@ func TestLoadAllPrompts(t *testing.T) {
 		"research_deep.md",
 		"research_gate.md",
 		"research_search.md",
-		"skill_preview.md",
 		"spatial.md",
 	}
 	for _, name := range names {

@@ -28,7 +28,6 @@ import {
   renderGraphFloatingHud,
   schemaNodeId,
   sharedGraphBaseCSS,
-  skillNodeId,
   truncateLabel,
   type GraphEpisode,
   type GraphNodeKind,
@@ -889,7 +888,7 @@ export function renderGardenGraph(rawData: MemoryGraphData): string {
 
     const meta = [
       typeof sc.score === 'number' && sc.score > 0 ? `Score ${sc.score}` : '',
-      isPromo ? 'Promotion ready' : '',
+      isPromo ? 'High-value insight' : '',
       sc.episode_ids?.length ? `${sc.episode_ids.length} episode${sc.episode_ids.length === 1 ? '' : 's'}` : '',
     ]
       .filter(Boolean)
@@ -919,55 +918,7 @@ export function renderGardenGraph(rawData: MemoryGraphData): string {
     </g>`);
   });
 
-  // 7. Tasteful Jewel Fruits (Skills) hanging along their parent schema lifelines.
-  const skillSlots = new Map<string, number>();
-  const skillElements: string[] = [];
-
-  data.skills.forEach((sk, idx) => {
-    const skId = skillNodeId(sk);
-    const linksAttr = formatLinksAttr(linkIndex, skId);
-    const schemaKey = normalizeSlugKey(sk.schema_slug);
-    const slot = skillSlots.get(schemaKey) ?? 0;
-    skillSlots.set(schemaKey, slot + 1);
-
-    const curves = schemaCurves.get(schemaKey);
-    let anchor: Point;
-    if (curves && curves.length > 0) {
-      const c = curves[slot % curves.length];
-      const tOffsets = [0.34, 0.66, 0.24, 0.76];
-      anchor = evalCubic(c, tOffsets[slot % tOffsets.length]);
-    } else {
-      anchor = { x: forkX - 180 + ((idx * 107) % 360), y: H * 0.3 + (idx % 3) * 58 };
-    }
-
-    const fruitY = anchor.y + 18;
-    const statusLabel = sk.is_draft ? 'Saved skill draft' : 'Promotion-ready candidate';
-
-    skillElements.push(`<g class="dr-g-node dr-tr-skill"
-      data-node-kind="skill"
-      data-node-id="${escXml(skId)}"
-      data-schema-slug="${escXml(sk.schema_slug)}"
-      data-is-draft="${sk.is_draft ? 'true' : 'false'}"
-      data-links="${escXml(linksAttr)}"
-      data-title="${escXml(sk.skill_name || sk.slug)}"
-      data-summary="${escXml(sk.summary || statusLabel)}"
-      data-meta="${escXml(statusLabel)}"
-      tabindex="0"
-      role="button"
-      aria-label="${escXml(`Skill: ${sk.skill_name || sk.slug}`)}"
-      transform="translate(${anchor.x.toFixed(1)}, ${fruitY.toFixed(1)})">
-      <path d="M 0 -17 Q 2 -10 0 -6" fill="none" stroke="var(--tr-trunk-light)" stroke-width="1.5" stroke-linecap="round" />
-      ${
-        sk.is_draft
-          ? `<circle cx="0" cy="1" r="8.5" fill="url(#tr-fruit-jewel)" stroke="#9a3412" stroke-width="1.3" filter="url(#tr-glow)" />
-             <circle cx="-2.6" cy="-1.5" r="2.2" fill="rgba(255,255,255,0.68)" />`
-          : `<circle cx="0" cy="1" r="9.5" fill="none" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="3 2.4" />
-             <circle cx="0" cy="1" r="5.6" fill="#fef08a" stroke="#d97706" stroke-width="1.2" />`
-      }
-    </g>`);
-  });
-
-  // 8. Subtle Warm Fireflies (Discoveries) drifting near their branch tips.
+  // 7. Subtle Warm Fireflies (Discoveries) drifting near their branch tips.
   const discSlots = new Map<string, number>();
   const discoveryElements: string[] = [];
 
@@ -1153,7 +1104,6 @@ export function renderGardenGraph(rawData: MemoryGraphData): string {
     { label: 'Branches · Projects', color: '#653619' },
     { label: 'Leaves · Episodes', color: '#f59e0b' },
     { label: 'Lifelines · Internal Insights', color: '#8b5cf6' },
-    { label: 'Fruits · Skills', color: '#fb923c' },
     { label: 'Fireflies · External Insights', color: '#fde047', border: '#d97706' },
     { label: 'Graveyard', color: '#a8a29e' },
   ]);
@@ -1232,11 +1182,6 @@ export function renderGardenGraph(rawData: MemoryGraphData): string {
           <!-- Non-Overlapping Fibonacci Phyllotaxis Leaves (= Episodes, cleanly ON TOP for effortless click/hover!) -->
           <g class="dr-tr-leaves">
             ${leaves.map((l) => renderBotanicalLeaf(l, formatLinksAttr(linkIndex, l.nodeId))).join('')}
-          </g>
-
-          <!-- Hanging Jewel Fruits (= Skills) -->
-          <g class="dr-tr-skills">
-            ${skillElements.join('')}
           </g>
 
           <!-- Subtle Glowing Fireflies (= Discoveries) -->

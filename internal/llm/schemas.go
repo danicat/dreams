@@ -166,20 +166,8 @@ func AssociativeSchema() map[string]any {
 					"required": []string{"slug", "episode_id", "territory", "reason"},
 				},
 			},
-			"retire_slugs": map[string]any{
-				"type": "array",
-				"items": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"slug":          map[string]any{"type": "string"},
-						"reason":        map[string]any{"type": "string"},
-						"superseded_by": map[string]any{"type": "string"},
-					},
-					"required": []string{"slug", "reason", "superseded_by"},
-				},
-			},
 		},
-		"required": []string{"patterns", "disconfirmations", "retire_slugs"},
+		"required": []string{"patterns", "disconfirmations"},
 	}
 }
 

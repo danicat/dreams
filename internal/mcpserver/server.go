@@ -18,7 +18,6 @@ package mcpserver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -43,7 +42,6 @@ import (
 	"github.com/danicat/dreams/internal/setup"
 	"github.com/danicat/dreams/internal/store"
 	"github.com/danicat/dreams/internal/telemetry"
-	"github.com/danicat/dreams/prompts"
 	"github.com/danicat/dreams/ui"
 )
 
@@ -289,7 +287,7 @@ func (s *Server) resolveAppHTML() (string, error) {
 
 // OpenDreamsInput contains optional launch arguments for open_dreams.
 type OpenDreamsInput struct {
-	Tab       string `json:"tab,omitempty" jsonschema:"Optional initial tab: insights (default), episodes, atlas, graveyard, skills, or routine"`
+	Tab       string `json:"tab,omitempty" jsonschema:"Optional initial tab: insights (default), episodes, atlas, graveyard, or routine"`
 	View      string `json:"view,omitempty" jsonschema:"Optional Atlas view mode: list (default), tree, or cosmos"`
 	Territory string `json:"territory,omitempty" jsonschema:"Optional territory slug to filter Memory tab"`
 	Card      string `json:"card,omitempty" jsonschema:"Optional bundle-relative card path to open"`
@@ -512,7 +510,6 @@ type SaveSettingsInput struct {
 	NapThinkingLevel     *string `json:"nap_thinking_level,omitempty"`
 	DeepResearchAgent    *string `json:"deep_research_agent,omitempty"`
 	ProjectsDir          *string `json:"projects_dir,omitempty"`
-	SkillPreviewPrompt   *string `json:"skill_preview_prompt,omitempty"`
 	ThemePreference      *string `json:"theme_preference,omitempty"`
 }
 
@@ -551,46 +548,6 @@ type DigDeeperInput struct {
 	Model         string `json:"model,omitempty" jsonschema:"Optional model override (default gemini-4-argon)"`
 	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (default high)"`
 	Focus         string `json:"focus,omitempty" jsonschema:"Optional user focus question"`
-}
-
-// PreviewSkillInput requests an Agent Skill SKILL.md draft or revision from a schema card.
-type PreviewSkillInput struct {
-	Slug          string `json:"slug" jsonschema:"Schema card slug to synthesize into a SKILL.md preview"`
-	Feedback      string `json:"feedback,omitempty" jsonschema:"Optional user feedback to revise the previous draft"`
-	PreviousDraft string `json:"previous_draft,omitempty" jsonschema:"Previous SKILL.md draft to revise"`
-	CustomPrompt  string `json:"custom_prompt,omitempty" jsonschema:"Optional one-off prompt override for skill synthesis"`
-	Model         string `json:"model,omitempty" jsonschema:"Optional model override"`
-	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (low, medium, high)"`
-}
-
-// PreviewSkillOutput returns the synthesized SKILL.md preview and persistence metadata.
-type PreviewSkillOutput struct {
-	Slug          string `json:"slug"`
-	SchemaSlug    string `json:"schema_slug"`
-	SkillName     string `json:"skill_name"`
-	SkillMarkdown string `json:"skill_markdown"`
-	Summary       string `json:"summary"`
-	UpdatedAt     string `json:"updated_at"`
-}
-
-// ListSkillDraftsOutput returns saved skill drafts, remaining promotion-ready
-// candidates without drafts, and the active/default skill preview prompt.
-type ListSkillDraftsOutput struct {
-	Drafts        []SkillDraft     `json:"drafts"`
-	Candidates    []SkillCandidate `json:"candidates"`
-	Prompt        string           `json:"prompt"`
-	DefaultPrompt string           `json:"default_prompt"`
-}
-
-// DiscardSkillDraftInput identifies a saved skill draft to delete.
-type DiscardSkillDraftInput struct {
-	Slug string `json:"slug" jsonschema:"Skill draft slug to discard"`
-}
-
-// DiscardSkillDraftOutput confirms whether a skill draft was removed.
-type DiscardSkillDraftOutput struct {
-	Slug      string `json:"slug"`
-	Discarded bool   `json:"discarded"`
 }
 
 // AuthReadiness exposes strictly secret-free App AI readiness so Host AI can
@@ -646,7 +603,7 @@ func (s *Server) registerTools() error {
 		Meta:        openMeta,
 	}, s.handleOpenDreams)
 
-	// 2. Model-visible programmatic parity tools (5 compact action-multiplexed tools)
+	// 2. Model-visible programmatic parity tools (4 compact action-multiplexed tools)
 	s.registerPublicTools()
 
 	// 3. Layer 1 Auth tools via mcp-app-kit/auth (app_get_settings, app_configure_enterprise_auth, app_refresh_auth)
@@ -732,24 +689,6 @@ func (s *Server) registerTools() error {
 	}, s.handleSaveSettings)
 
 	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_preview_skill",
-		Title:       "Preview Agent Skill",
-		Description: "Synthesize or revise a portable SKILL.md preview from a promotion-ready schema card and persist it.",
-	}, s.handlePreviewSkill)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_list_skill_drafts",
-		Title:       "List Skill Drafts",
-		Description: "List persisted Agent Skill drafts, promotion-ready schema candidates, and the active skill preview prompt.",
-	}, s.handleListSkillDrafts)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_discard_skill_draft",
-		Title:       "Discard Skill Draft",
-		Description: "Delete a persisted Agent Skill draft from skill_drafts/.",
-	}, s.handleDiscardSkillDraft)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_delete_card",
 		Title:       "Delete Memory Card",
 		Description: "Move an active memory card to graveyard/ or permanently delete a card in graveyard/.",
@@ -786,15 +725,9 @@ func (s *Server) registerTools() error {
 	}, s.handleCombineCards)
 
 	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_mark_skill_promoted",
-		Title:       "Mark Skill Draft Promoted",
-		Description: "Record a skill draft as created/promoted so Dreams tracks skills graduated from insights.",
-	}, s.handleMarkSkillPromoted)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
 		Name:        "app_get_memory_graph",
 		Title:       "Get Memory Graph",
-		Description: "Return structured Memory Graph data (projects, episodes, insights, skills, graveyard) for Garden and Cosmos views.",
+		Description: "Return structured Memory Graph data (projects, episodes, insights, graveyard) for Tree and Cosmos views.",
 	}, s.handleGetMemoryGraph)
 
 	return nil
@@ -815,7 +748,7 @@ func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in 
 		tab = "insights"
 	}
 	switch tab {
-	case "insights", "episodes", "atlas", "graveyard", "skills", "routine":
+	case "insights", "episodes", "atlas", "graveyard", "routine":
 		// Keep explicit valid tab.
 	default:
 		switch {
@@ -1361,9 +1294,6 @@ func (s *Server) loadEffectiveConfig() (setup.RuntimeConfig, error) {
 	if v, ok := snap.Effective["projects_dir"].(string); ok {
 		rc.ProjectsDir = v
 	}
-	if v, ok := snap.Effective["skill_preview_prompt"].(string); ok {
-		rc.SkillPreviewPrompt = v
-	}
 	if v, ok := snap.Effective["theme_preference"].(string); ok {
 		rc.ThemePreference = v
 	}
@@ -1529,9 +1459,6 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 	if in.ProjectsDir != nil {
 		rc.ProjectsDir = *in.ProjectsDir
 	}
-	if in.SkillPreviewPrompt != nil {
-		rc.SkillPreviewPrompt = *in.SkillPreviewPrompt
-	}
 	if in.ThemePreference != nil {
 		rc.ThemePreference = *in.ThemePreference
 	}
@@ -1552,7 +1479,6 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 			"nap_thinking_level":     norm.NapThinkingLevel,
 			"deep_research_agent":    norm.DeepResearchAgent,
 			"projects_dir":           norm.ProjectsDir,
-			"skill_preview_prompt":   norm.SkillPreviewPrompt,
 			"theme_preference":       norm.ThemePreference,
 		}
 		if _, err := s.settingsStore.Save(settings.ScopeGlobal, "", patch); err != nil {
@@ -1585,169 +1511,6 @@ func (s *Server) handleSaveSettings(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, AppConfigOutput{}, err
 	}
 	return nil, out, nil
-}
-
-func (s *Server) handlePreviewSkill(ctx context.Context, _ *mcp.CallToolRequest, in PreviewSkillInput) (*mcp.CallToolResult, PreviewSkillOutput, error) {
-	slug, err := validateSlugInput(in.Slug)
-	if err != nil {
-		return nil, PreviewSkillOutput{}, err
-	}
-	detail, err := s.engine().ReadCard("insights/" + slug + ".md")
-	if err != nil {
-		return nil, PreviewSkillOutput{}, fmt.Errorf("read schema %q: %w", slug, err)
-	}
-
-	rc, _ := s.loadEffectiveConfig()
-	model := strings.TrimSpace(in.Model)
-	if model == "" {
-		model = rc.DefaultModel
-	}
-	if model == "" {
-		model = llm.DefaultModel()
-	}
-	thinking := strings.TrimSpace(in.ThinkingLevel)
-	if thinking == "" {
-		thinking = rc.DefaultThinkingLevel
-	}
-	if thinking == "" {
-		thinking = llm.DefaultThinkingLevel
-	}
-
-	sysPrompt := strings.TrimSpace(in.CustomPrompt)
-	if sysPrompt == "" {
-		sysPrompt = strings.TrimSpace(rc.SkillPreviewPrompt)
-	}
-	if sysPrompt == "" {
-		loaded, err := prompts.Load("skill_preview.md")
-		if err != nil {
-			return nil, PreviewSkillOutput{}, fmt.Errorf("load skill_preview.md: %w", err)
-		}
-		sysPrompt = loaded
-	}
-
-	var userPrompt strings.Builder
-	fmt.Fprintf(&userPrompt, "Schema slug: %s\nTitle: %s\nDescription: %s\nWhen to read: %s\n\nSchema content:\n%s\n",
-		slug, detail.Meta.Title, detail.Meta.Description, detail.Meta.WhenToRead, detail.Body)
-	if detail.Meta.Promotion != nil {
-		fmt.Fprintf(&userPrompt, "\nPromotion note: target_type=%s target_location=%s rationale=%s proposed_change=%s\n",
-			detail.Meta.Promotion.TargetType,
-			detail.Meta.Promotion.TargetLocation,
-			detail.Meta.Promotion.Rationale,
-			detail.Meta.Promotion.ProposedChange,
-		)
-	}
-	if strings.TrimSpace(in.Feedback) != "" {
-		fmt.Fprintf(&userPrompt, "\nPrevious SKILL.md draft:\n%s\n\nUser feedback to apply:\n%s\n",
-			in.PreviousDraft, in.Feedback)
-	}
-
-	resp, err := s.llmClient.GenerateJSON(ctx, llm.JSONRequest{
-		Model:             model,
-		SystemInstruction: sysPrompt,
-		Prompt:            userPrompt.String(),
-		Schema:            previewSkillSchema(),
-		ThinkingLevel:     thinking,
-	})
-	if err != nil {
-		return nil, PreviewSkillOutput{}, fmt.Errorf("generate skill preview: %w", err)
-	}
-
-	rawBytes, err := json.Marshal(resp.Data)
-	if err != nil {
-		return nil, PreviewSkillOutput{}, fmt.Errorf("marshal skill preview response: %w", err)
-	}
-	var out PreviewSkillOutput
-	if err := json.Unmarshal(rawBytes, &out); err != nil {
-		return nil, PreviewSkillOutput{}, fmt.Errorf("parse skill preview response: %w", err)
-	}
-	if strings.TrimSpace(out.SkillName) == "" {
-		out.SkillName = slug
-	} else {
-		out.SkillName = okf.Slugify(out.SkillName, 64)
-	}
-	if strings.TrimSpace(out.SkillMarkdown) == "" {
-		return nil, PreviewSkillOutput{}, errors.New("model returned empty skill_markdown")
-	}
-
-	nowISO := time.Now().UTC().Format(time.RFC3339)
-	out.Slug = slug
-	out.SchemaSlug = slug
-	out.UpdatedAt = nowISO
-
-	if err := saveSkillDraft(s.cfg.OKFDir, SkillDraft{
-		Slug:          out.Slug,
-		SchemaSlug:    out.SchemaSlug,
-		SkillName:     out.SkillName,
-		Summary:       out.Summary,
-		SkillMarkdown: out.SkillMarkdown,
-		UpdatedAt:     out.UpdatedAt,
-	}); err != nil {
-		return nil, PreviewSkillOutput{}, fmt.Errorf("save skill draft: %w", err)
-	}
-	return nil, out, nil
-}
-
-func (s *Server) handleListSkillDrafts(_ context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, ListSkillDraftsOutput, error) {
-	drafts, err := listSkillDrafts(s.cfg.OKFDir)
-	if err != nil {
-		return nil, ListSkillDraftsOutput{}, err
-	}
-	drafted := make(map[string]struct{}, len(drafts))
-	for _, d := range drafts {
-		drafted[d.Slug] = struct{}{}
-		if d.SchemaSlug != "" {
-			drafted[d.SchemaSlug] = struct{}{}
-		}
-	}
-
-	insights, err := s.engine().ListCards("insights", "", 0)
-	if err != nil {
-		return nil, ListSkillDraftsOutput{}, err
-	}
-	candidates := make([]SkillCandidate, 0)
-	for _, sc := range insights {
-		if !sc.PromotionEligible {
-			continue
-		}
-		if _, hasDraft := drafted[sc.Slug]; hasDraft {
-			continue
-		}
-		candidates = append(candidates, SkillCandidate{
-			Slug:          sc.Slug,
-			Path:          sc.Path,
-			RelPath:       sc.Path,
-			Title:         sc.Title,
-			Description:   sc.Description,
-			Score:         sc.Score,
-			Territories:   sc.Territories,
-			PromotionNote: sc.PromotionNote,
-		})
-	}
-
-	rc, _ := s.loadEffectiveConfig()
-	defaultPrompt, _ := prompts.Load("skill_preview.md")
-
-	return nil, ListSkillDraftsOutput{
-		Drafts:        drafts,
-		Candidates:    candidates,
-		Prompt:        rc.SkillPreviewPrompt,
-		DefaultPrompt: defaultPrompt,
-	}, nil
-}
-
-func (s *Server) handleDiscardSkillDraft(_ context.Context, _ *mcp.CallToolRequest, in DiscardSkillDraftInput) (*mcp.CallToolResult, DiscardSkillDraftOutput, error) {
-	safeSlug, err := validateSlugInput(in.Slug)
-	if err != nil {
-		return nil, DiscardSkillDraftOutput{}, err
-	}
-	discarded, err := discardSkillDraft(s.cfg.OKFDir, safeSlug)
-	if err != nil {
-		return nil, DiscardSkillDraftOutput{}, err
-	}
-	return nil, DiscardSkillDraftOutput{
-		Slug:      safeSlug,
-		Discarded: discarded,
-	}, nil
 }
 
 func (s *Server) handleDeleteCard(_ context.Context, _ *mcp.CallToolRequest, in DeleteCardInput) (*mcp.CallToolResult, DeleteCardOutput, error) {
@@ -1902,27 +1665,6 @@ func (s *Server) handleGetMemoryGraph(_ context.Context, _ *mcp.CallToolRequest,
 	return nil, graph, nil
 }
 
-func previewSkillSchema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"skill_name": map[string]any{
-				"type":        "string",
-				"description": "Lowercase hyphenated Agent Skill name (e.g. atomic-file-writes)",
-			},
-			"skill_markdown": map[string]any{
-				"type":        "string",
-				"description": "Complete SKILL.md contents starting with YAML frontmatter (name, description, license: Apache-2.0)",
-			},
-			"summary": map[string]any{
-				"type":        "string",
-				"description": "One-sentence plain-English summary of what this skill teaches",
-			},
-		},
-		"required": []string{"skill_name", "skill_markdown", "summary"},
-	}
-}
-
 func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, in SetScheduleInput) (*mcp.CallToolResult, SetScheduleOutput, error) {
 	binPath := strings.TrimSpace(s.cfg.BinPath)
 	if binPath == "" {
@@ -2024,27 +1766,4 @@ func (s *Server) handleCombineCards(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, engine.CombineInsightsResult{}, err
 	}
 	return nil, res, nil
-}
-
-// MarkSkillPromotedInput configures app_mark_skill_promoted.
-type MarkSkillPromotedInput struct {
-	Slug          string `json:"slug" jsonschema:"Skill draft slug to mark as promoted"`
-	InstalledPath string `json:"installed_path,omitempty" jsonschema:"Optional installed SKILL.md path"`
-}
-
-// MarkSkillPromotedOutput returns the updated promoted skill record.
-type MarkSkillPromotedOutput struct {
-	Draft    SkillDraft `json:"draft"`
-	Promoted bool       `json:"promoted"`
-}
-
-func (s *Server) handleMarkSkillPromoted(_ context.Context, _ *mcp.CallToolRequest, in MarkSkillPromotedInput) (*mcp.CallToolResult, MarkSkillPromotedOutput, error) {
-	draft, err := markSkillPromoted(s.cfg.OKFDir, in.Slug, in.InstalledPath)
-	if err != nil {
-		return nil, MarkSkillPromotedOutput{}, err
-	}
-	return nil, MarkSkillPromotedOutput{
-		Draft:    draft,
-		Promoted: true,
-	}, nil
 }

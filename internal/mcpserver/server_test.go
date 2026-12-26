@@ -203,8 +203,14 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 		"dreams_memory":   true,
 		"dreams_research": true,
 		"dreams_routine":  true,
-		"dreams_skills":   true,
 		"dreams_config":   true,
+	}
+	removedSkillTools := map[string]bool{
+		"dreams_skills":           true,
+		"app_preview_skill":       true,
+		"app_list_skill_drafts":   true,
+		"app_discard_skill_draft": true,
+		"app_mark_skill_promoted": true,
 	}
 	expectedAuthAppOnly := map[string]bool{
 		"app_get_settings":              false,
@@ -215,6 +221,9 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 	var modelVisible []string
 	appOnlyCount := 0
 	for _, tool := range toolsRes.Tools {
+		if removedSkillTools[tool.Name] {
+			t.Errorf("removed skill tool %q must not be registered", tool.Name)
+		}
 		uiMeta, _ := tool.Meta["ui"].(map[string]any)
 		if tool.Name == "open_dreams" {
 			modelVisible = append(modelVisible, tool.Name)
@@ -584,74 +593,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("app_set_schedule(disable) failed: err=%v res=%+v", err, schedOff)
 	}
 
-	// 8. app_list_skill_drafts (candidate before draft), app_preview_skill (persists 0600 draft), app_discard_skill_draft.
-	listDrafts1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_skill_drafts", Arguments: map[string]any{}})
-	if err != nil || listDrafts1.IsError {
-		t.Fatalf("app_list_skill_drafts (initial) failed: err=%v res=%+v", err, listDrafts1)
-	}
-	ld1Raw, _ := json.Marshal(listDrafts1.StructuredContent)
-	if !strings.Contains(string(ld1Raw), `"clean-writes"`) {
-		t.Fatalf("expected clean-writes in candidates: %s", string(ld1Raw))
-	}
-
-	prevRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_preview_skill",
-		Arguments: map[string]any{"slug": "clean-writes"},
-	})
-	if err != nil || prevRes.IsError {
-		t.Fatalf("app_preview_skill failed: err=%v res=%+v", err, prevRes)
-	}
-	prevRaw, _ := json.Marshal(prevRes.StructuredContent)
-	if !strings.Contains(string(prevRaw), `"skill_name":"atomic-file-writes"`) {
-		t.Fatalf("unexpected skill preview: %s", string(prevRaw))
-	}
-	draftInfo, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "clean-writes.json"))
-	if err != nil {
-		t.Fatalf("stat persisted skill draft: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		if perm := draftInfo.Mode().Perm(); perm != 0o600 {
-			t.Errorf("skill draft perm = %04o, want 0600", perm)
-		}
-	}
-
-	revPrevRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "app_preview_skill",
-		Arguments: map[string]any{
-			"slug":           "clean-writes",
-			"feedback":       "Make it shorter",
-			"previous_draft": "# Old draft",
-		},
-	})
-	if err != nil || revPrevRes.IsError {
-		t.Fatalf("app_preview_skill revision failed: err=%v res=%+v", err, revPrevRes)
-	}
-	revPrevRaw, _ := json.Marshal(revPrevRes.StructuredContent)
-	if !strings.Contains(string(revPrevRaw), "Revised skill") {
-		t.Fatalf("expected revised summary, got: %s", string(revPrevRaw))
-	}
-
-	listDrafts2, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_skill_drafts", Arguments: map[string]any{}})
-	if err != nil || listDrafts2.IsError {
-		t.Fatalf("app_list_skill_drafts (after draft) failed: err=%v res=%+v", err, listDrafts2)
-	}
-	ld2Raw, _ := json.Marshal(listDrafts2.StructuredContent)
-	if !strings.Contains(string(ld2Raw), `"atomic-file-writes"`) {
-		t.Fatalf("expected saved draft in list: %s", string(ld2Raw))
-	}
-
-	discRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_discard_skill_draft",
-		Arguments: map[string]any{"slug": "clean-writes"},
-	})
-	if err != nil || discRes.IsError {
-		t.Fatalf("app_discard_skill_draft failed: err=%v res=%+v", err, discRes)
-	}
-	if _, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "clean-writes.json")); !os.IsNotExist(err) {
-		t.Fatal("expected skill draft file to be deleted")
-	}
-
-	// 8b. app_dig_deeper runs grounded investigation and writes insights/deep-clean-writes.md with live logs.
+	// 8. app_dig_deeper runs grounded investigation and writes insights/deep-clean-writes.md with live logs.
 	digRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "app_dig_deeper",
 		Arguments: map[string]any{"rel_path": "insights/clean-writes.md", "focus": "ext4 durability"},
@@ -716,8 +658,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	saveSetRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "app_save_settings",
 		Arguments: map[string]any{
-			"default_model":        "gemini-4-neon",
-			"skill_preview_prompt": "Custom plain-English skill prompt.",
+			"default_model": "gemini-4-neon",
 		},
 	})
 	if err != nil || saveSetRes.IsError {
@@ -1019,14 +960,10 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		{"app_read_card", map[string]any{"path": "insights/foo.md"}},
 		{"app_revive_card", map[string]any{"slug": "foo"}},
 		{"app_get_stats", map[string]any{"harvest": false}},
-		{"app_preview_skill", map[string]any{"slug": "foo"}},
-		{"app_list_skill_drafts", map[string]any{}},
-		{"app_discard_skill_draft", map[string]any{"slug": "foo"}},
 		{"app_list_models", map[string]any{}},
 		{"app_test_model", map[string]any{"model": "gemini-4-neon"}},
 		{"app_dig_deeper", map[string]any{"rel_path": "insights/foo.md"}},
 		{"app_combine_cards", map[string]any{"rel_paths": []string{"insights/a.md", "insights/b.md"}}},
-		{"app_mark_skill_promoted", map[string]any{"slug": "foo"}},
 		{"app_get_memory_graph", map[string]any{}},
 	}
 	for _, tc := range appCalls {
@@ -1077,18 +1014,6 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 	})
 	if goodErr != nil || goodRes.IsError {
 		t.Fatalf("expected ~/.gemini/antigravity/worktrees to be accepted: err=%v res=%+v", goodErr, goodRes)
-	}
-
-	// Invalid slugs must be explicitly rejected without silent slugify fallback.
-	for _, badSlug := range []string{"../escape", "a/b", `a\b`, "bad\x00slug"} {
-		r1, e1 := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_discard_skill_draft", Arguments: map[string]any{"slug": badSlug}})
-		if e1 == nil && (r1 == nil || !r1.IsError) {
-			t.Errorf("expected app_discard_skill_draft(%q) to fail", badSlug)
-		}
-		r2, e2 := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_mark_skill_promoted", Arguments: map[string]any{"slug": badSlug}})
-		if e2 == nil && (r2 == nil || !r2.IsError) {
-			t.Errorf("expected app_mark_skill_promoted(%q) to fail", badSlug)
-		}
 	}
 }
 
@@ -1199,7 +1124,7 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 		{"view cosmos infers atlas tab", map[string]any{"view": "cosmos"}, "atlas", "cosmos"},
 		{"view ignored on non-atlas tab", map[string]any{"tab": "insights", "view": "tree"}, "insights", ""},
 		{"explicit graveyard", map[string]any{"tab": "graveyard"}, "graveyard", ""},
-		{"explicit skills", map[string]any{"tab": "skills"}, "skills", ""},
+		{"removed skills tab falls back to insights", map[string]any{"tab": "skills"}, "insights", ""},
 		{"card episodes routes to episodes", map[string]any{"card": "episodes/20261210_ep1.md"}, "episodes", ""},
 		{"card atlas routes to atlas", map[string]any{"card": "atlas/dreams.md"}, "atlas", ""},
 		{"card graveyard routes to graveyard", map[string]any{"card": "graveyard/old-card.md"}, "graveyard", ""},

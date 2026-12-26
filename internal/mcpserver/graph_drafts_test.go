@@ -16,8 +16,6 @@ package mcpserver
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -114,34 +112,11 @@ func TestBuildMemoryGraph(t *testing.T) {
 		t.Fatalf("write ext-beacon: %v", err)
 	}
 
-	// Saved skill draft linked to promo-drafted + promoted draft.
-	if err := saveSkillDraft(okfDir, SkillDraft{
-		Slug:          "promo-drafted",
-		SchemaSlug:    "promo-drafted",
-		SkillName:     "drafted-skill",
-		Summary:       "Draft skill.",
-		SkillMarkdown: "# Skill",
-		Status:        "draft",
-		UpdatedAt:     "2026-12-10T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("saveSkillDraft: %v", err)
-	}
-	if err := saveSkillDraft(okfDir, SkillDraft{
-		Slug:          "graduated-one",
-		SkillName:     "graduated-skill",
-		Summary:       "Promoted.",
-		SkillMarkdown: "# Skill",
-		Status:        "promoted",
-		UpdatedAt:     "2026-12-11T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("saveSkillDraft promoted: %v", err)
-	}
-
 	// Graveyard card with default OriginalLayer fallback and explicit RetiredReason.
 	if err := okf.WriteDoc(okfDir, "graveyard/old-card.md", okf.CardMeta{
 		Type:          "insight",
 		Status:        "graveyard",
-		RetiredReason: "decayed to zero",
+		RetiredReason: "merged into newer insight",
 	}, "Retired."); err != nil {
 		t.Fatalf("write graveyard: %v", err)
 	}
@@ -188,121 +163,9 @@ func TestBuildMemoryGraph(t *testing.T) {
 		t.Errorf("promo-drafted = %+v", drafted)
 	}
 
-	// Skills: 3 (graduated-one IsDraft=false, promo-drafted IsDraft=true, promo-undrafted synthetic IsDraft=false).
-	if len(graph.Skills) != 3 {
-		t.Fatalf("Skills len = %d, want 3: %+v", len(graph.Skills), graph.Skills)
-	}
-	skillBySlug := make(map[string]GraphSkill)
-	for _, sk := range graph.Skills {
-		skillBySlug[sk.Slug] = sk
-	}
-	if !skillBySlug["promo-drafted"].IsDraft || skillBySlug["graduated-one"].IsDraft || skillBySlug["promo-undrafted"].IsDraft {
-		t.Errorf("unexpected skill IsDraft flags: %+v", skillBySlug)
-	}
-
 	// Graveyard: 1 card with fallback title and default OriginalLayer="insights".
-	if len(graph.Graveyard) != 1 || graph.Graveyard[0].Title != "old-card" || graph.Graveyard[0].OriginalLayer != "insights" || graph.Graveyard[0].RetiredReason != "decayed to zero" {
+	if len(graph.Graveyard) != 1 || graph.Graveyard[0].Title != "old-card" || graph.Graveyard[0].OriginalLayer != "insights" || graph.Graveyard[0].RetiredReason != "merged into newer insight" {
 		t.Errorf("Graveyard = %+v", graph.Graveyard)
-	}
-}
-
-func TestSkillDraftsSecurityAndLifecycle(t *testing.T) {
-	okfDir := t.TempDir()
-	if err := store.EnsureBundle(okfDir); err != nil {
-		t.Fatalf("EnsureBundle: %v", err)
-	}
-
-	// Empty dir returns empty slice without error.
-	empty, err := listSkillDrafts(okfDir)
-	if err != nil || len(empty) != 0 {
-		t.Fatalf("listSkillDrafts(empty) = (%v, %v)", empty, err)
-	}
-
-	// Security: validateSlugInput rejects traversal, separators, null bytes, empty, and punctuation-only slugs.
-	for _, bad := range []string{"", "   ", "bad\x00slug", "a/b", `a\b`, "../escape", "!!!"} {
-		if _, err := validateSlugInput(bad); err == nil {
-			t.Errorf("validateSlugInput(%q) expected error", bad)
-		}
-		if err := saveSkillDraft(okfDir, SkillDraft{Slug: bad}); err == nil {
-			t.Errorf("saveSkillDraft(%q) expected error", bad)
-		}
-		if _, err := discardSkillDraft(okfDir, bad); err == nil {
-			t.Errorf("discardSkillDraft(%q) expected error", bad)
-		}
-		if _, err := markSkillPromoted(okfDir, bad, ""); err == nil {
-			t.Errorf("markSkillPromoted(%q) expected error", bad)
-		}
-	}
-
-	// Save source insight + two drafts with tie-breaking UpdatedAt.
-	if err := okf.WriteDoc(okfDir, "insights/alpha.md", okf.CardMeta{
-		Type:        "insight",
-		Title:       "Alpha",
-		Description: "Alpha insight.",
-		Status:      "active",
-		Score:       110,
-	}, "Alpha body."); err != nil {
-		t.Fatalf("write insights/alpha.md: %v", err)
-	}
-	if err := saveSkillDraft(okfDir, SkillDraft{
-		Slug:          "beta",
-		SkillName:     "beta-skill",
-		SkillMarkdown: "# Beta",
-		UpdatedAt:     "2026-12-10T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("save beta: %v", err)
-	}
-	if err := saveSkillDraft(okfDir, SkillDraft{
-		Slug:          "alpha",
-		SkillName:     "alpha-skill",
-		SkillMarkdown: "# Alpha",
-		UpdatedAt:     "2026-12-10T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("save alpha: %v", err)
-	}
-	// Noise files (subdir, non-json, corrupt json, minimal json with empty fields) must be handled cleanly.
-	draftsDir := filepath.Join(okfDir, skillDraftsDir)
-	_ = os.MkdirAll(filepath.Join(draftsDir, "nested.json"), 0o700)
-	_ = os.WriteFile(filepath.Join(draftsDir, "README.txt"), []byte("ignore"), 0o600)
-	_ = os.WriteFile(filepath.Join(draftsDir, "corrupt.json"), []byte("{not json"), 0o600)
-	_ = os.WriteFile(filepath.Join(draftsDir, "minimal.json"), []byte(`{"updated_at":"2026-12-12T00:00:00Z"}`), 0o600)
-
-	listed, err := listSkillDrafts(okfDir)
-	if err != nil || len(listed) != 3 {
-		t.Fatalf("listSkillDrafts = (%d, %v), want 3", len(listed), err)
-	}
-	// Order: minimal (2026-12-12), alpha (2026-12-10, slug asc), beta (2026-12-10).
-	if listed[0].Slug != "minimal" || listed[0].SchemaSlug != "minimal" || listed[0].Status != "draft" {
-		t.Errorf("listed[0] defaults = %+v", listed[0])
-	}
-	if listed[1].Slug != "alpha" || listed[2].Slug != "beta" {
-		t.Errorf("tie-break order = [%s, %s], want [alpha, beta]", listed[1].Slug, listed[2].Slug)
-	}
-
-	// Promote alpha: updates draft record AND stamps source insight's promotion.graduated_as.
-	promoted, err := markSkillPromoted(okfDir, "alpha", "  ~/.agents/skills/alpha-skill/SKILL.md  ")
-	if err != nil {
-		t.Fatalf("markSkillPromoted(alpha): %v", err)
-	}
-	if promoted.Status != "promoted" || promoted.PromotedAt == "" || promoted.InstalledPath != "~/.agents/skills/alpha-skill/SKILL.md" {
-		t.Errorf("promoted draft = %+v", promoted)
-	}
-	meta, _, err := okf.ReadDoc(filepath.Join(okfDir, "insights", "alpha.md"))
-	if err != nil || meta.Promotion == nil || meta.Promotion.GraduatedAs != "alpha-skill" || meta.Promotion.NotedAt == "" {
-		t.Errorf("source insight promotion stamp = (%+v, %v)", meta.Promotion, err)
-	}
-	if _, err := markSkillPromoted(okfDir, "missing-slug", ""); err == nil {
-		t.Error("markSkillPromoted(missing-slug) expected error")
-	}
-
-	// Discard existing returns true; discarding again returns false.
-	ok1, err := discardSkillDraft(okfDir, "beta")
-	if err != nil || !ok1 {
-		t.Errorf("discardSkillDraft(beta) = (%v, %v), want (true, nil)", ok1, err)
-	}
-	ok2, err := discardSkillDraft(okfDir, "beta")
-	if err != nil || ok2 {
-		t.Errorf("discardSkillDraft(beta again) = (%v, %v), want (false, nil)", ok2, err)
 	}
 }
 
@@ -330,7 +193,7 @@ func TestServerHandlersInputValidationAndHelpers(t *testing.T) {
 		{OpenDreamsInput{Card: "episodes/20261201_a.md"}, "episodes", "Opened Dreams on card episodes/20261201_a.md."},
 		{OpenDreamsInput{Card: "atlas/dreams.md"}, "atlas", "Opened Dreams on card atlas/dreams.md."},
 		{OpenDreamsInput{Territory: "dreams"}, "insights", "Opened Dreams filtered to territory dreams."},
-		{OpenDreamsInput{Tab: "skills"}, "skills", "Opened Dreams (skills tab)."},
+		{OpenDreamsInput{Tab: "skills"}, "insights", "Opened Dreams (insights tab)."},
 	}
 	for _, tc := range cases {
 		res, out, err := srv.handleOpenDreams(context.Background(), nil, tc.in)

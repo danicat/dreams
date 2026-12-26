@@ -1,11 +1,11 @@
-Review the active project guides, existing cross-project playbooks, retired playbook slugs, recent session notes, the provided catalog of built-in and installed skills, and previously dismissed proposals below. In one pass, synthesize non-obvious cross-project technical playbooks (`patterns`), record evidence that invalidates an existing playbook (`disconfirmations`), retire obsolete or obvious existing playbooks (`retire_slugs`), and evaluate whether any recurring pattern warrants a skill or rule proposal.
+Review the active project guides, existing cross-project playbooks, retired playbook slugs, recent session notes, the provided catalog of built-in and installed skills, and previously dismissed proposals below. In one pass, synthesize non-obvious cross-project technical playbooks (`patterns`), record evidence that invalidates an existing playbook (`disconfirmations`), and evaluate whether any recurring pattern warrants a skill or rule proposal.
 
 ## Core Principles
 1. **Strict Non-Obviousness and De-Overlap:**
    - **Cross-Project Requirement**: Emit a playbook ONLY when session notes from **at least 2 independent coding sessions across at least 2 independent repositories** hit the **same specific, undocumented technical mechanism or failure mode**. Rules that apply to only one repository belong in that repository's project guide, not here.
    - **Standard Code-Review Filter (applies to both playbooks and proposals)**: Drop any rule a senior engineer would already catch in a standard code review without reading past sessions, even if an audit applied it across several repositories. Explicitly drop textbook path-traversal and symlink checks, `0600` atomic temp-file writes, `postMessage` origin checks, standard SQL/HTTP/SSRF/redirect/concurrency hygiene, and routine dependency bumps.
    - **Do Not Repeat Documented Skills**: Inspect every entry in the provided built-in and installed skills lists. Never repeat platform contracts, MIME rules, host APIs, or styling guidelines that are already documented in an existing built-in or installed skill. Keep **only genuinely undocumented runtime, host, or protocol gotchas**.
-   - **One Cohesive Topic per Playbook**: Never glue unrelated bugs into one catch-all playbook, and never split one runtime or protocol surface across multiple fragments. List generic, single-repo, obvious, or superseded existing playbook slugs in `retire_slugs`. When fresh evidence revives a topic from the retired playbooks list, reuse its exact canonical `slug`.
+   - **One Cohesive Topic per Playbook**: Never glue unrelated bugs into one catch-all playbook, and never split one runtime or protocol surface across multiple fragments. When fresh evidence revives a topic from the retired playbooks list, reuse its exact canonical `slug`.
 
 2. **Playbook Output Structure (`patterns`):**
    - Use public SDK, protocol, OS, or host API names rather than private helper names from one app; label framework-specific bullets when spanning multiple stacks.
@@ -26,9 +26,8 @@ Review the active project guides, existing cross-project playbooks, retired play
    - **Already covered by an installed or session-referenced skill**: Never propose `new_skill`. Set `covered_by_builtin_skill: false` and propose `target_type: "skill_update"` with `target_location: "skill:<existing-skill-name>"` (never guess filesystem paths) ONLY when at least 3 sessions across at least 2 independent repositories hit an undocumented workflow failure in that skill.
    - **Not covered by any existing skill**: Set `covered_by_builtin_skill: false` and propose `target_type: "new_skill"` with `target_location: "skill:<new-name>"` ONLY when the pattern is a **reusable multi-step workflow or script** that developers had to improvise repeatedly across at least 2 independent repositories (at least 3 sessions). Never propose `new_skill` for passive config or API reference gotchas (keep those as playbooks). Use `local_rule` (`<repo>/AGENTS.md`) or `global_rule` only for operational hazards that compilers and tests cannot catch; otherwise set `eligible: false` and `target_type: "none"`.
 
-4. **Disconfirmations and Retirements:**
-   - `disconfirmations`: Array of `{slug, episode_id, territory, reason}` for cases where a recent session proved an existing playbook wrong or obsolete due to an architectural change.
-   - `retire_slugs`: Array of `{slug, reason, superseded_by}` for existing playbooks that are generic, single-repo, obvious, or superseded (use empty string for `superseded_by` if none).
+4. **Disconfirmations:**
+   - `disconfirmations`: Array of `{slug, episode_id, territory, reason}` for cases where a recent session proved an existing playbook wrong or obsolete due to an architectural change. Disconfirmation lowers the insight's ranking score (`-40` points) without automatically archiving it.
 
 ## Style and Plain English
 - Lead summaries and playbook rules with the verdict: state what matters or what breaks first.

@@ -101,30 +101,6 @@ type DreamsRoutineOutput struct {
 	Job     *jobs.Snapshot     `json:"job,omitempty"`
 }
 
-// DreamsSkillsInput configures the model-visible dreams_skills tool.
-type DreamsSkillsInput struct {
-	Action        string `json:"action" jsonschema:"Action: list, draft, revise, promote, discard, or set_prompt"`
-	Slug          string `json:"slug,omitempty" jsonschema:"Insight or skill draft slug for draft, revise, promote, or discard"`
-	Feedback      string `json:"feedback,omitempty" jsonschema:"Revision instructions required for revise"`
-	PreviousDraft string `json:"previous_draft,omitempty" jsonschema:"Optional previous SKILL.md markdown for revise (defaults to saved draft)"`
-	CustomPrompt  string `json:"custom_prompt,omitempty" jsonschema:"Optional one-off prompt override for draft or revise"`
-	Prompt        string `json:"prompt,omitempty" jsonschema:"Custom default skill drafting prompt for set_prompt (empty resets to built-in default)"`
-	InstalledPath string `json:"installed_path,omitempty" jsonschema:"Optional installed SKILL.md path recorded by promote"`
-	Model         string `json:"model,omitempty" jsonschema:"Optional Gemini model override for draft or revise"`
-	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (low, medium, high) for draft or revise"`
-}
-
-// DreamsSkillsOutput holds the structured result for dreams_skills actions.
-type DreamsSkillsOutput struct {
-	Action   string                   `json:"action"`
-	List     *ListSkillDraftsOutput   `json:"list,omitempty"`
-	Draft    *PreviewSkillOutput      `json:"draft,omitempty"`
-	Promote  *MarkSkillPromotedOutput `json:"promote,omitempty"`
-	Discard  *DiscardSkillDraftOutput `json:"discard,omitempty"`
-	Prompt   *string                  `json:"prompt,omitempty"`
-	ResetDef bool                     `json:"reset_to_default,omitempty"`
-}
-
 // DreamsConfigInput configures the model-visible dreams_config tool.
 // Strictly non-secret: never reads, returns, or writes .env credentials.
 type DreamsConfigInput struct {
@@ -135,7 +111,6 @@ type DreamsConfigInput struct {
 	NapThinkingLevel     *string `json:"nap_thinking_level,omitempty" jsonschema:"Nap thinking level (low, medium, high) for save"`
 	DeepResearchAgent    *string `json:"deep_research_agent,omitempty" jsonschema:"Deep Research agent ID for save"`
 	ProjectsDir          *string `json:"projects_dir,omitempty" jsonschema:"Root projects directory for Atlas Memory Tree"`
-	SkillPreviewPrompt   *string `json:"skill_preview_prompt,omitempty" jsonschema:"Custom default prompt for skill drafting"`
 	ThemePreference      *string `json:"theme_preference,omitempty" jsonschema:"UI theme preference: system, light, or dark"`
 	ScheduleEnabled      *bool   `json:"schedule_enabled,omitempty" jsonschema:"Enable or disable the nightly schedule for set_schedule"`
 	Enabled              *bool   `json:"enabled,omitempty" jsonschema:"Alias for schedule_enabled"`
@@ -174,12 +149,6 @@ func (s *Server) registerPublicTools() {
 		Title:       "Dreams Routine & Jobs",
 		Description: "Inspect or save the Dreams consolidation pipeline, start full/nap/single-step runs synced with the open Dreams UI, and inspect or cancel background jobs.",
 	}, s.handleDreamsRoutine)
-
-	mcp.AddTool(s.mcpSrv, &mcp.Tool{
-		Name:        "dreams_skills",
-		Title:       "Dreams Skill Drafts",
-		Description: "List promotion-ready skill candidates and drafts, draft or revise SKILL.md previews inside ~/.agents/dreams/skill_drafts/, record created skills, discard drafts, or update the skill drafting prompt. Never writes to external skill directories.",
-	}, s.handleDreamsSkills)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "dreams_config",
@@ -408,112 +377,6 @@ func (s *Server) handleDreamsRoutine(ctx context.Context, req *mcp.CallToolReque
 	}
 }
 
-func (s *Server) handleDreamsSkills(ctx context.Context, req *mcp.CallToolRequest, in DreamsSkillsInput) (*mcp.CallToolResult, DreamsSkillsOutput, error) {
-	action := strings.ToLower(strings.TrimSpace(in.Action))
-	switch action {
-	case "list":
-		_, out, err := s.handleListSkillDrafts(ctx, req, EmptyInput{})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{Action: action, List: &out}, nil
-
-	case "draft":
-		if err := s.requireAppAIForPublicTool(); err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		_, out, err := s.handlePreviewSkill(ctx, req, PreviewSkillInput{
-			Slug:          in.Slug,
-			CustomPrompt:  in.CustomPrompt,
-			Model:         in.Model,
-			ThinkingLevel: in.ThinkingLevel,
-		})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{Action: action, Draft: &out}, nil
-
-	case "revise":
-		if err := s.requireAppAIForPublicTool(); err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		if strings.TrimSpace(in.Feedback) == "" {
-			return nil, DreamsSkillsOutput{}, errors.New("feedback is required for dreams_skills revise")
-		}
-		prev := in.PreviousDraft
-		if strings.TrimSpace(prev) == "" {
-			safeSlug, err := validateSlugInput(in.Slug)
-			if err != nil {
-				return nil, DreamsSkillsOutput{}, err
-			}
-			existing, err := loadExistingSkillDraftMarkdown(s.cfg.OKFDir, safeSlug)
-			if err != nil {
-				return nil, DreamsSkillsOutput{}, err
-			}
-			prev = existing
-		}
-		_, out, err := s.handlePreviewSkill(ctx, req, PreviewSkillInput{
-			Slug:          in.Slug,
-			Feedback:      in.Feedback,
-			PreviousDraft: prev,
-			CustomPrompt:  in.CustomPrompt,
-			Model:         in.Model,
-			ThinkingLevel: in.ThinkingLevel,
-		})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{Action: action, Draft: &out}, nil
-
-	case "promote":
-		_, out, err := s.handleMarkSkillPromoted(ctx, req, MarkSkillPromotedInput{
-			Slug:          in.Slug,
-			InstalledPath: in.InstalledPath,
-		})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{Action: action, Promote: &out}, nil
-
-	case "discard":
-		_, out, err := s.handleDiscardSkillDraft(ctx, req, DiscardSkillDraftInput{Slug: in.Slug})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{Action: action, Discard: &out}, nil
-
-	case "set_prompt":
-		trimmed := strings.TrimSpace(in.Prompt)
-		_, _, err := s.handleSaveSettings(ctx, req, SaveSettingsInput{
-			SkillPreviewPrompt: &trimmed,
-		})
-		if err != nil {
-			return nil, DreamsSkillsOutput{}, err
-		}
-		return nil, DreamsSkillsOutput{
-			Action:   action,
-			Prompt:   &trimmed,
-			ResetDef: trimmed == "",
-		}, nil
-
-	default:
-		return nil, DreamsSkillsOutput{}, fmt.Errorf("unsupported dreams_skills action %q; expected one of: list, draft, revise, promote, discard, set_prompt", in.Action)
-	}
-}
-
-func loadExistingSkillDraftMarkdown(okfDir, slug string) (string, error) {
-	drafts, err := listSkillDrafts(okfDir)
-	if err != nil {
-		return "", err
-	}
-	for _, d := range drafts {
-		if d.Slug == slug {
-			return d.SkillMarkdown, nil
-		}
-	}
-	return "", fmt.Errorf("no saved skill draft found for slug %q; run dreams_skills with action: draft first or supply previous_draft", slug)
-}
-
 func parseScheduleTimeHHMM(raw string) (hour, minute int, err error) {
 	parts := strings.Split(strings.TrimSpace(raw), ":")
 	if len(parts) != 2 {
@@ -545,7 +408,6 @@ func (s *Server) handleDreamsConfig(ctx context.Context, req *mcp.CallToolReques
 			NapThinkingLevel:     in.NapThinkingLevel,
 			DeepResearchAgent:    in.DeepResearchAgent,
 			ProjectsDir:          in.ProjectsDir,
-			SkillPreviewPrompt:   in.SkillPreviewPrompt,
 			ThemePreference:      in.ThemePreference,
 		})
 		if err != nil {

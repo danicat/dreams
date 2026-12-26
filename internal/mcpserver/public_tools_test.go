@@ -56,19 +56,6 @@ func (b *blockingPublicLLM) GenerateJSON(ctx context.Context, req llm.JSONReques
 			},
 		}, nil
 	}
-	if strings.Contains(req.Prompt, "Schema slug:") {
-		md := "---\nname: parity-skill\ndescription: Parity test skill\nlicense: Apache-2.0\n---\n\n# Parity Skill\n"
-		if strings.Contains(req.Prompt, "User feedback to apply:") {
-			md += "\n## Revised\nApplied feedback.\n"
-		}
-		return llm.JSONResponse{
-			Data: map[string]any{
-				"skill_name":     "parity-skill",
-				"skill_markdown": md,
-				"summary":        "Drafted via dreams_skills",
-			},
-		}, nil
-	}
 	if strings.Contains(req.SystemInstruction, "Combine") || strings.Contains(req.Prompt, "Source Insight 1") || strings.Contains(req.Prompt, "insights/alpha.md") {
 		return llm.JSONResponse{
 			Data: map[string]any{
@@ -558,7 +545,7 @@ func TestPublicTools_DreamsResearchAndRoutineAndJobSharing(t *testing.T) {
 	}
 }
 
-func TestPublicTools_DreamsSkillsAndConfigAndAuthIsolation(t *testing.T) {
+func TestPublicTools_DreamsConfigAndAuthIsolation(t *testing.T) {
 	okfDir := t.TempDir()
 	brainDir := t.TempDir()
 	dataDir := t.TempDir()
@@ -574,97 +561,8 @@ func TestPublicTools_DreamsSkillsAndConfigAndAuthIsolation(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	// 1. dreams_skills: list -> draft -> revise -> promote -> set_prompt -> discard
+	// 1. dreams_config: get (zero secrets, zero root_session_count, secret-free auth readiness)
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "list"},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(list) failed: err=%v res=%+v", err, res)
-	}
-	skList := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
-	if skList.List == nil || len(skList.List.Candidates) != 1 || skList.List.Candidates[0].Slug != "alpha" {
-		t.Fatalf("expected alpha candidate, got %+v", skList.List)
-	}
-
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "draft", "slug": "alpha", "model": "gemini-4-neon", "thinking_level": "low"},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(draft) failed: err=%v res=%+v", err, res)
-	}
-	skDraft := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
-	if skDraft.Draft == nil || !strings.Contains(skDraft.Draft.SkillMarkdown, "Parity Skill") {
-		t.Fatalf("unexpected draft: %+v", skDraft.Draft)
-	}
-	if _, err := os.Stat(filepath.Join(okfDir, "skill_drafts", "alpha.json")); err != nil {
-		t.Fatalf("expected draft persisted inside skill_drafts/: %v", err)
-	}
-
-	// revise fails fast without feedback
-	badRev, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "revise", "slug": "alpha"},
-	})
-	if err == nil && !badRev.IsError {
-		t.Fatalf("expected dreams_skills(revise) without feedback to fail")
-	}
-
-	// revise auto-loads saved draft when previous_draft is omitted
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "revise", "slug": "alpha", "feedback": "Add concise checklist"},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(revise) failed: err=%v res=%+v", err, res)
-	}
-	skRev := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
-	if skRev.Draft == nil || !strings.Contains(skRev.Draft.SkillMarkdown, "Applied feedback.") {
-		t.Fatalf("expected revised markdown, got %+v", skRev.Draft)
-	}
-
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "promote", "slug": "alpha", "installed_path": "~/.gemini/config/skills/parity-skill/SKILL.md"},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(promote) failed: err=%v res=%+v", err, res)
-	}
-	skProm := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
-	if skProm.Promote == nil || !skProm.Promote.Promoted || skProm.Promote.Draft.InstalledPath == "" {
-		t.Fatalf("unexpected promote output: %+v", skProm.Promote)
-	}
-
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "set_prompt", "prompt": "Keep skills under 100 lines."},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(set_prompt) failed: err=%v res=%+v", err, res)
-	}
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "set_prompt", "prompt": ""},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(set_prompt reset) failed: err=%v res=%+v", err, res)
-	}
-	skReset := decodeStructured[mcpserver.DreamsSkillsOutput](t, res)
-	if !skReset.ResetDef {
-		t.Fatalf("expected reset_to_default=true: %+v", skReset)
-	}
-
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dreams_skills",
-		Arguments: map[string]any{"action": "discard", "slug": "alpha"},
-	})
-	if err != nil || res.IsError {
-		t.Fatalf("dreams_skills(discard) failed: err=%v res=%+v", err, res)
-	}
-
-	// 2. dreams_config: get (zero secrets, zero root_session_count, secret-free auth readiness)
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "dreams_config",
 		Arguments: map[string]any{"action": "get"},
 	})
@@ -768,7 +666,6 @@ func TestPublicTools_UnconfiguredAppAIFailsFast(t *testing.T) {
 		{"dreams_research", map[string]any{"action": "dig_deeper", "rel_path": "atlas/dreams.md"}},
 		{"dreams_research", map[string]any{"action": "combine", "rel_paths": []string{"insights/alpha.md", "insights/beta.md"}}},
 		{"dreams_routine", map[string]any{"action": "run", "step": "nap"}},
-		{"dreams_skills", map[string]any{"action": "draft", "slug": "alpha"}},
 		{"dreams_config", map[string]any{"action": "test_model", "model": "gemini-4-neon"}},
 	}
 	for _, tc := range cases {

@@ -38,7 +38,6 @@ type RuntimeConfig struct {
 	NapThinkingLevel     string `json:"nap_thinking_level,omitempty"`
 	DeepResearchAgent    string `json:"deep_research_agent,omitempty"`
 	ProjectsDir          string `json:"projects_dir,omitempty"`
-	SkillPreviewPrompt   string `json:"skill_preview_prompt,omitempty"`
 	ThemePreference      string `json:"theme_preference,omitempty"`
 }
 
@@ -61,7 +60,6 @@ func NormalizeRuntimeConfig(rc RuntimeConfig) (RuntimeConfig, error) {
 	rc.NapThinkingLevel = normalizeThinkingLevel(rc.NapThinkingLevel)
 	rc.DeepResearchAgent = strings.TrimSpace(rc.DeepResearchAgent)
 	rc.ProjectsDir = strings.TrimSpace(rc.ProjectsDir)
-	rc.SkillPreviewPrompt = strings.TrimSpace(rc.SkillPreviewPrompt)
 	theme, err := NormalizeThemePreference(rc.ThemePreference)
 	if err != nil {
 		return RuntimeConfig{}, err

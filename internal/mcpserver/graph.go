@@ -60,15 +60,6 @@ type GraphInsight struct {
 	PromotionEligible bool     `json:"promotion_eligible,omitempty"`
 }
 
-// GraphSkill represents a skill fruit / guiding star linked to an insight.
-type GraphSkill struct {
-	Slug       string `json:"slug"`
-	SchemaSlug string `json:"schema_slug"`
-	SkillName  string `json:"skill_name"`
-	Summary    string `json:"summary"`
-	IsDraft    bool   `json:"is_draft"`
-}
-
 // GraphGraveyard represents a retired card resting in the graveyard.
 type GraphGraveyard struct {
 	Slug          string `json:"slug"`
@@ -78,13 +69,12 @@ type GraphGraveyard struct {
 	RetiredReason string `json:"retired_reason"`
 }
 
-// MemoryGraphData is the structured graph payload consumed by Garden and Cosmos views.
+// MemoryGraphData is the structured graph payload consumed by Tree and Cosmos views.
 type MemoryGraphData struct {
 	ProjectsDir string           `json:"projects_dir"`
 	Projects    []GraphProject   `json:"projects"`
 	Episodes    []GraphEpisode   `json:"episodes"`
 	Insights    []GraphInsight   `json:"insights"`
-	Skills      []GraphSkill     `json:"skills"`
 	Graveyard   []GraphGraveyard `json:"graveyard"`
 }
 
@@ -95,7 +85,6 @@ func buildMemoryGraph(okfDir string) (MemoryGraphData, error) {
 		Projects:    []GraphProject{},
 		Episodes:    []GraphEpisode{},
 		Insights:    []GraphInsight{},
-		Skills:      []GraphSkill{},
 		Graveyard:   []GraphGraveyard{},
 	}
 
@@ -157,23 +146,6 @@ func buildMemoryGraph(okfDir string) (MemoryGraphData, error) {
 		})
 	}
 
-	drafts, _ := listSkillDrafts(okfDir)
-	draftBySchema := make(map[string]SkillDraft, len(drafts))
-	for _, d := range drafts {
-		key := d.SchemaSlug
-		if key == "" {
-			key = d.Slug
-		}
-		draftBySchema[key] = d
-		data.Skills = append(data.Skills, GraphSkill{
-			Slug:       d.Slug,
-			SchemaSlug: key,
-			SkillName:  d.SkillName,
-			Summary:    d.Summary,
-			IsDraft:    d.Status != "promoted",
-		})
-	}
-
 	insightDocs, err := store.ListDocs(filepath.Join(okfDir, "insights"))
 	if err != nil {
 		return data, err
@@ -231,17 +203,6 @@ func buildMemoryGraph(okfDir string) (MemoryGraphData, error) {
 			EpisodeIDs:        epIDs,
 			PromotionEligible: promoEligible,
 		})
-		if promoEligible {
-			if _, hasDraft := draftBySchema[doc.Slug]; !hasDraft {
-				data.Skills = append(data.Skills, GraphSkill{
-					Slug:       doc.Slug,
-					SchemaSlug: doc.Slug,
-					SkillName:  title,
-					Summary:    doc.Meta.Description,
-					IsDraft:    false,
-				})
-			}
-		}
 	}
 
 	graveDocs, err := store.ListDocs(filepath.Join(okfDir, "graveyard"))

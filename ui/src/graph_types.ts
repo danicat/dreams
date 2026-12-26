@@ -16,7 +16,6 @@ export type GraphNodeKind =
   | 'project'
   | 'episode'
   | 'schema'
-  | 'skill'
   | 'discovery'
   | 'graveyard';
 
@@ -47,14 +46,6 @@ export interface GraphSchema {
   territories: string[];
   episode_ids: string[];
   promotion_eligible: boolean;
-}
-
-export interface GraphSkill {
-  slug: string;
-  schema_slug: string;
-  skill_name: string;
-  summary: string;
-  is_draft: boolean;
 }
 
 export interface GraphDiscovery {
@@ -93,7 +84,6 @@ export interface MemoryGraphData {
   episodes: GraphEpisode[];
   insights?: GraphInsight[];
   schemas?: GraphSchema[];
-  skills: GraphSkill[];
   discoveries?: GraphDiscovery[];
   graveyard: GraphGraveyardItem[];
 }
@@ -103,7 +93,6 @@ export interface NormalizedMemoryGraph {
   projects: GraphProject[];
   episodes: GraphEpisode[];
   schemas: GraphSchema[];
-  skills: GraphSkill[];
   discoveries: GraphDiscovery[];
   graveyard: GraphGraveyardItem[];
 }
@@ -112,7 +101,6 @@ export const KIND_LABELS: Record<GraphNodeKind, string> = {
   project: 'Project',
   episode: 'Episode',
   schema: 'Insight (Internal)',
-  skill: 'Skill',
   discovery: 'Insight (External)',
   graveyard: 'Graveyard',
 };
@@ -155,7 +143,6 @@ export function normalizeMemoryGraph(raw: Partial<MemoryGraphData> | null | unde
     projects: Array.isArray(raw?.projects) ? raw.projects : [],
     episodes: Array.isArray(raw?.episodes) ? raw.episodes : [],
     schemas,
-    skills: Array.isArray(raw?.skills) ? raw.skills : [],
     discoveries,
     graveyard: Array.isArray(raw?.graveyard) ? raw.graveyard : [],
   };
@@ -195,10 +182,6 @@ export function episodeNodeId(e: GraphEpisode): string {
 
 export function schemaNodeId(s: GraphSchema): string {
   return s.rel_path || s.slug;
-}
-
-export function skillNodeId(sk: GraphSkill): string {
-  return sk.slug;
 }
 
 export function discoveryNodeId(d: GraphDiscovery): string {
@@ -294,21 +277,6 @@ export function buildGraphLinkIndex(graph: NormalizedMemoryGraph): GraphLinkInde
       const proj = projectByKey.get(normalizeSlugKey(t));
       if (proj) {
         addUndirectedLink(linksByNode, scId, projectNodeId(proj));
-      }
-    }
-  }
-
-  for (const sk of graph.skills) {
-    const skId = skillNodeId(sk);
-    const parentSchema = schemaBySlug.get(normalizeSlugKey(sk.schema_slug));
-    if (parentSchema) {
-      const scId = schemaNodeId(parentSchema);
-      addUndirectedLink(linksByNode, skId, scId);
-      const schemaLinks = linksByNode.get(scId);
-      if (schemaLinks) {
-        for (const linked of schemaLinks) {
-          addUndirectedLink(linksByNode, skId, linked);
-        }
       }
     }
   }
@@ -560,7 +528,6 @@ export function sharedGraphBaseCSS(): string {
 .dr-graph-tip-kind[data-kind="project"] { background: #fde68a; color: #78350f; }
 .dr-graph-tip-kind[data-kind="episode"] { background: #fed7aa; color: #7c2d12; }
 .dr-graph-tip-kind[data-kind="schema"] { background: #c7d2fe; color: #312e81; }
-.dr-graph-tip-kind[data-kind="skill"] { background: #fef08a; color: #713f12; }
 .dr-graph-tip-kind[data-kind="discovery"] { background: #bae6fd; color: #0c4a6e; }
 .dr-graph-tip-kind[data-kind="graveyard"] { background: #cbd5e1; color: #1e293b; }
 

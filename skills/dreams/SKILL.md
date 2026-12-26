@@ -20,24 +20,23 @@ metadata:
 
 1. **Episodic (`episodes/`)**: Focused session memories (`Goal`, `Obstacles`, `Resolution`, `Quotes`, `Breakthroughs`, `Decisions`) with `[Step N]` citations and raw `transcript_full.jsonl` provenance.
 2. **Spatial (`atlas/<project>.md`)**: Per-repository architecture guides capped at 6 atomic rules (`Rule`, `Trap`, `Scope`, inline `Provenance`, disk-verified `workspace_markers`, and a `Read when` trigger).
-3. **Unified Insights (`insights/<slug>.md`)**: Combines closed-loop cross-project playbooks (`origin: internal`), gated open-loop external web research findings (`origin: external`, Proof Tiers `T1` to `T4`), and user-combined insights (`origin: merged`). Internal insights are scored deterministically (`direct` `+35`, `secondary` `+15`, cross-project `+10`, capped at `+60/day` and `200` max, `-40` disconfirmation) with 8-day exponential idle decay (`-1, -2, -4, -8, -16, -32, -64, -128`). Insights at `100+` points may include a lightweight `promotion_note` for human review.
-4. **Graveyard (`graveyard/`)**: Retired, merged, or decayed (`0` points) cards move here automatically out of active memory and can be revived later via `revive` or the MCP App.
+3. **Unified Insights (`insights/<slug>.md`)**: Combines closed-loop cross-project playbooks (`origin: internal`), gated open-loop external web research findings (`origin: external`, Proof Tiers `T1` to `T4`), and user-combined insights (`origin: merged`). Internal insights are scored deterministically (`direct` `+35`, `secondary` `+15`, cross-project `+10`, capped at `+60/day` and `200` max, `-40` disconfirmation) strictly for ranking high-value insights at the top. Scores never decay over idle time and insights are never auto-archived.
+4. **Graveyard (`graveyard/`)**: Holds cards you manually delete or merge via **Combine**. Nothing moves here automatically, and any card can be revived later via `revive` or the MCP App.
 
 > **Strict Safety Boundary**: Dreams writes ONLY inside `~/.agents/dreams/` (plus `${PLUGIN_DATA}/.env` during explicit setup and an optional user scheduler entry when `setup --install-schedule` is requested). Dreams never mutates user repositories or external skills, plugins, or `GEMINI.md` without explicit human approval.
 
 ---
 
-## MCP Tools First (`open_dreams` + 5 Programmatic Tools)
+## MCP Tools First (`open_dreams` + 4 Programmatic Tools)
 
-Dreams exposes **6 model-visible MCP tools**: 1 eager UI entrypoint (`open_dreams`) and 5 lazy-loaded programmatic tools backed by the same server `jobMgr` and storage layer as the UI. **Prefer these MCP tools over shelling out to the CLI** so edits, schedules, and background runs stay in sync with an open Dreams window:
+Dreams exposes **5 model-visible MCP tools**: 1 eager UI entrypoint (`open_dreams`) and 4 lazy-loaded programmatic tools backed by the same server `jobMgr` and storage layer as the UI. **Prefer these MCP tools over shelling out to the CLI** so edits, schedules, and background runs stay in sync with an open Dreams window:
 
 | Tool | Actions / Parameters | Purpose |
 | :--- | :--- | :--- |
-| **`open_dreams`** *(eager)* | `tab` (`insights`, `episodes`, `atlas`, `graveyard`, `skills`, `routine`), `view` (`list`, `tree`, `cosmos` for `atlas`), `territory`, `card` | Open or focus the full-page Global MCP App directly on the requested tab, graph view, or card. |
+| **`open_dreams`** *(eager)* | `tab` (`insights`, `episodes`, `atlas`, `graveyard`, `routine`), `view` (`list`, `tree`, `cosmos` for `atlas`), `territory`, `card` | Open or focus the full-page Global MCP App directly on the requested tab, graph view, or card. |
 | **`dreams_memory`** | `list`, `read`, `search`, `graph`, `stats`, `revive`, `delete`, `delete_all` | Browse, search (`recall`), read resolved supporting episodes, inspect the Atlas memory graph, check telemetry stats, revive archived cards, or archive/delete cards (`confirm: true` required for permanent `graveyard/*` deletes and `delete_all`). |
 | **`dreams_research`** | `dig_deeper`, `combine` | Start web-grounded deep research on a card or merge 2+ insights into one unified insight (archiving originals to `graveyard/`). |
 | **`dreams_routine`** | `get`, `save`, `run`, `jobs`, `job_status`, `cancel` | Read or update `pipeline.json`, launch `all`/`nap`/single-step runs with live UI progress, and inspect or cancel background jobs. |
-| **`dreams_skills`** | `list`, `draft`, `revise`, `promote`, `discard`, `set_prompt` | Manage promotion-ready candidates, `SKILL.md` drafts inside `~/.agents/dreams/skill_drafts/`, promoted skill records, and the custom skill prompt. Never edits external skill repos. |
 | **`dreams_config`** | `get`, `save`, `set_schedule`, `list_models`, `test_model` | Read or save non-secret preferences and secret-free `auth` readiness, toggle/update the nightly OS schedule, list Gemini models, or run a zero-fallback model probe. |
 
 > **App AI credentials boundary**: Raw API keys are never accepted in chat, model tools, or settings JSON. `dreams_config` is strictly non-secret; credential tools remain UI-only (`visibility: ["app"]`). When an App AI action runs without a valid `${PLUGIN_DATA}/.env`, call `open_dreams` and open **Settings (`⌘,`)** -> **Configure App AI** (or run the `setup auth` CLI below).

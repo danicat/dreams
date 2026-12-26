@@ -27,28 +27,10 @@ func d(year, month, day int) time.Time {
 	return time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
 }
 
-func TestDecayLossForDays(t *testing.T) {
-	want := []int{0, 1, 3, 7, 15, 31, 63, 127, 255}
-	for days, w := range want {
-		if got := score.DecayLossForDays(days); got != w {
-			t.Errorf("DecayLossForDays(%d) = %d, want %d", days, got, w)
-		}
-	}
-	if got := score.DecayLossForDays(-5); got != 0 {
-		t.Errorf("DecayLossForDays(-5) = %d, want 0", got)
-	}
-	if got := score.DecayLossForDays(12); got != score.ScoreCap {
-		t.Errorf("DecayLossForDays(12) = %d, want %d", got, score.ScoreCap)
-	}
-	if got := score.DecayLossForDays(100); got != score.ScoreCap {
-		t.Errorf("DecayLossForDays(100) = %d, want %d", got, score.ScoreCap)
-	}
-}
-
-func TestComputeCapsAndFastExponentialDecay(t *testing.T) {
-	// Empty events -> graveyard.
+func TestComputeCapsAndNoIdleDecay(t *testing.T) {
+	// Empty events -> draft (never auto-archived to graveyard).
 	empty := score.Compute(nil, d(2026, 11, 1))
-	if empty.Score != 0 || empty.Lifecycle != score.LifecycleGraveyard || empty.LastSeen != nil {
+	if empty.Score != 0 || empty.Lifecycle != score.LifecycleDraft || empty.LastSeen != nil {
 		t.Errorf("empty result = %+v", empty)
 	}
 
@@ -77,7 +59,7 @@ func TestComputeCapsAndFastExponentialDecay(t *testing.T) {
 		t.Errorf("crossDay = %+v, want score=%d active terr=2", resCross, score.MaxDailyGain)
 	}
 
-	// Multi-day reinforcement hits ScoreCap (200) and decays to 0 in 8 idle days.
+	// Multi-day reinforcement hits ScoreCap (200) and NEVER decays over idle days.
 	multi := make([]score.Event, 0, 7)
 	for day := 1; day <= 7; day++ {
 		terr := "beta"
@@ -96,17 +78,14 @@ func TestComputeCapsAndFastExponentialDecay(t *testing.T) {
 		t.Errorf("peak = %+v, want score=%d promotion_ready", peak, score.ScoreCap)
 	}
 
-	day7Idle := score.Compute(multi, d(2026, 11, 14))
-	if day7Idle.Score <= 0 || day7Idle.DaysSinceLastSeen != 7 {
-		t.Errorf("day7Idle = %+v, want score>0 days=7", day7Idle)
+	for _, idleDays := range []int{8, 30, 365} {
+		later := score.Compute(multi, d(2026, 11, 7).AddDate(0, 0, idleDays))
+		if later.Score != score.ScoreCap || later.Lifecycle != score.LifecyclePromotionReady || later.DaysSinceLastSeen != idleDays {
+			t.Errorf("idle %d days = %+v, want score=%d promotion_ready days=%d", idleDays, later, score.ScoreCap, idleDays)
+		}
 	}
 
-	day8Idle := score.Compute(multi, d(2026, 11, 15))
-	if day8Idle.Score != 0 || day8Idle.Lifecycle != score.LifecycleGraveyard || day8Idle.DaysSinceLastSeen != 8 {
-		t.Errorf("day8Idle = %+v, want score=0 graveyard days=8", day8Idle)
-	}
-
-	// Disconfirmation on a subsequent day subtracts 40 pts (plus 1-day idle decay).
+	// Disconfirmation on a subsequent day subtracts 40 pts (zero idle decay).
 	disconf := append(append([]score.Event{}, multi...), score.Event{
 		EpisodeID:    "20261108_pivot_s0-10",
 		ObservedDate: d(2026, 11, 8),
@@ -115,15 +94,15 @@ func TestComputeCapsAndFastExponentialDecay(t *testing.T) {
 		Disconfirmed: true,
 	})
 	resDis := score.Compute(disconf, d(2026, 11, 8))
-	if resDis.Score != 159 {
-		t.Errorf("disconf score = %d, want 159", resDis.Score)
+	if resDis.Score != 160 {
+		t.Errorf("disconf score = %d, want 160", resDis.Score)
 	}
 }
 
 func TestSameDaySecondaryBeforeDirectCrossProjectBonus(t *testing.T) {
 	// Day 1: alpha (direct, 35 pts).
 	// Day 2: beta gets secondary (15) BEFORE direct (35) on the same day.
-	// Expected Day 2: 35 - 1 (1-day decay) = 34; beta upgrades to 35 + 10 (cross-project bonus) = 45 -> total 79.
+	// Expected Day 2: 35 + (35 + 10 cross-project bonus) = 80 (zero idle decay).
 	// Must NOT lose the +10 bonus and must NOT double-count it.
 	events := []score.Event{
 		{EpisodeID: "20261101_a1", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
@@ -131,8 +110,8 @@ func TestSameDaySecondaryBeforeDirectCrossProjectBonus(t *testing.T) {
 		{EpisodeID: "20261102_b2", ObservedDate: d(2026, 11, 2), Evidence: "direct", Territory: "beta"},
 	}
 	res := score.Compute(events, d(2026, 11, 2))
-	if res.Score != 79 {
-		t.Errorf("score = %d, want 79", res.Score)
+	if res.Score != 80 {
+		t.Errorf("score = %d, want 80", res.Score)
 	}
 	if res.DistinctTerritories != 2 || res.HighestEvidence != "direct" {
 		t.Errorf("unexpected result: %+v", res)
@@ -158,13 +137,6 @@ func TestTerritoryAliasDeduplicationAndOKFConversion(t *testing.T) {
 }
 
 func TestScoreBoundariesAndLifecycleThresholds(t *testing.T) {
-	// DecayLossForDays exact boundaries around 0 and 12.
-	if got := score.DecayLossForDays(-1); got != 0 {
-		t.Errorf("DecayLossForDays(-1) = %d, want 0", got)
-	}
-	if got := score.DecayLossForDays(11); got != (1<<11)-1 {
-		t.Errorf("DecayLossForDays(11) = %d, want %d", got, (1<<11)-1)
-	}
 	if got := score.EvidencePoints("secondary"); got != score.Secondary {
 		t.Errorf("EvidencePoints(secondary) = %d, want %d", got, score.Secondary)
 	}
@@ -181,14 +153,15 @@ func TestScoreBoundariesAndLifecycleThresholds(t *testing.T) {
 		t.Errorf("secOnly = %+v, want score=15 draft secondary terr=1", secOnly)
 	}
 
-	// Exact ActiveThreshold boundary: 49 -> draft, 50 -> active.
-	// 49: Day 1 alpha direct (35), Day 2 (-1 -> 34) + alpha secondary (15) = 49.
-	res49 := score.Compute([]score.Event{
+	// ActiveThreshold boundary: 45 -> draft, 50 -> active.
+	// 45: Day 1 alpha secondary (15), Day 2 alpha secondary (15), Day 3 alpha secondary (15) = 45.
+	res45 := score.Compute([]score.Event{
+		{EpisodeID: "20261103_c", ObservedDate: d(2026, 11, 3), Evidence: "secondary", Territory: "alpha"},
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
 		{EpisodeID: "20261102_b", ObservedDate: d(2026, 11, 2), Evidence: "secondary", Territory: "alpha"},
-		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
-	}, d(2026, 11, 2))
-	if res49.Score != 49 || res49.Lifecycle != score.LifecycleDraft {
-		t.Errorf("res49 = %+v, want score=49 draft", res49)
+	}, d(2026, 11, 3))
+	if res45.Score != 45 || res45.Lifecycle != score.LifecycleDraft {
+		t.Errorf("res45 = %+v, want score=45 draft", res45)
 	}
 	// 50: Day 1 unscoped direct (35) + first named territory alpha secondary (15, no cross bonus) = 50.
 	res50 := score.Compute([]score.Event{
@@ -199,37 +172,34 @@ func TestScoreBoundariesAndLifecycleThresholds(t *testing.T) {
 		t.Errorf("res50 = %+v, want score=50 active terr=1", res50)
 	}
 
-	// Exact PromotionThreshold boundary: 99 -> active, 100 -> promotion_ready.
-	// 99: Day 1 unscoped direct (35) + alpha secondary (15) = 50; Day 2 (-1 -> 49) + unscoped direct (35) + alpha secondary (15) = 99.
-	res99 := score.Compute([]score.Event{
+	// PromotionThreshold boundary: 95 -> active, 100 -> promotion_ready.
+	// 95: Day 1 alpha direct (35) + beta direct (35, +10 bonus) -> capped at 60; Day 5 alpha direct (35) = 95 (no decay).
+	res95 := score.Compute([]score.Event{
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
+		{EpisodeID: "20261101_b", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "beta"},
+		{EpisodeID: "20261105_a", ObservedDate: d(2026, 11, 5), Evidence: "direct", Territory: "alpha"},
+	}, d(2026, 11, 5))
+	if res95.Score != 95 || res95.Lifecycle != score.LifecycleActive {
+		t.Errorf("res95 = %+v, want score=95 active", res95)
+	}
+	// 100: Day 1 unscoped direct (35) + alpha secondary (15) = 50; Day 2 unscoped direct (35) + alpha secondary (15) = 100.
+	res100 := score.Compute([]score.Event{
 		{EpisodeID: "20261101_u", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: ""},
 		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
 		{EpisodeID: "20261102_u", ObservedDate: d(2026, 11, 2), Evidence: "direct", Territory: ""},
 		{EpisodeID: "20261102_a", ObservedDate: d(2026, 11, 2), Evidence: "secondary", Territory: "alpha"},
 	}, d(2026, 11, 2))
-	if res99.Score != 99 || res99.Lifecycle != score.LifecycleActive {
-		t.Errorf("res99 = %+v, want score=99 active", res99)
-	}
-	// 100: Day 1 alpha direct (35) + beta direct (35) -> capped at 60;
-	// Day 5 (+4 idle days, -15 -> 45) + alpha secondary (15) + beta secondary (15) + gamma secondary (15) + bonus (10) = 100.
-	res100 := score.Compute([]score.Event{
-		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha"},
-		{EpisodeID: "20261101_b", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "beta"},
-		{EpisodeID: "20261105_a", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "alpha"},
-		{EpisodeID: "20261105_b", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "beta"},
-		{EpisodeID: "20261105_c", ObservedDate: d(2026, 11, 5), Evidence: "secondary", Territory: "gamma"},
-	}, d(2026, 11, 5))
-	if res100.Score != 100 || res100.Lifecycle != score.LifecyclePromotionReady || res100.DistinctTerritories != 3 {
-		t.Errorf("res100 = %+v, want score=100 promotion_ready terr=3", res100)
+	if res100.Score != 100 || res100.Lifecycle != score.LifecyclePromotionReady || res100.DistinctTerritories != 1 {
+		t.Errorf("res100 = %+v, want score=100 promotion_ready terr=1", res100)
 	}
 
-	// Disconfirmation clamps score at 0 rather than negative.
+	// Disconfirmation clamps score at 0 rather than negative and keeps LifecycleDraft (never graveyard).
 	clamped := score.Compute([]score.Event{
 		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "secondary", Territory: "alpha"},
 		{EpisodeID: "20261101_d", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "alpha", Disconfirmed: true},
 	}, d(2026, 11, 1))
-	if clamped.Score != 0 || clamped.Lifecycle != score.LifecycleGraveyard {
-		t.Errorf("clamped = %+v, want score=0 graveyard", clamped)
+	if clamped.Score != 0 || clamped.Lifecycle != score.LifecycleDraft {
+		t.Errorf("clamped = %+v, want score=0 draft", clamped)
 	}
 
 	// EventsFromOKF skips empty episodes and falls back to EpisodeDateFromID on short/bad dates;

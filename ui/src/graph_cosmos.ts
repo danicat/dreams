@@ -26,7 +26,6 @@ import {
   renderGraphFloatingHud,
   schemaNodeId,
   sharedGraphBaseCSS,
-  skillNodeId,
   truncateLabel,
   type GraphNodeKind,
   type MemoryGraphData,
@@ -666,7 +665,7 @@ function buildGalaxyScene(data: NormalizedMemoryGraph): {
 
     const meta = [
       typeof sc.score === 'number' && sc.score > 0 ? `Score ${sc.score}` : '',
-      isPromo ? 'Promotion ready' : '',
+      isPromo ? 'High-value insight' : '',
       sc.episode_ids?.length ? `${sc.episode_ids.length} episode${sc.episode_ids.length === 1 ? '' : 's'}` : '',
     ]
       .filter(Boolean)
@@ -690,63 +689,7 @@ function buildGalaxyScene(data: NormalizedMemoryGraph): {
     nodeById.set(scId, scNode);
   });
 
-  // 6. Skills = Blazing 4-Point Guiding Stars positioned along their parent Schema arc.
-  const skillSlots = new Map<string, number>();
-  data.skills.forEach((sk, idx) => {
-    const skId = skillNodeId(sk);
-    const key = normalizeSlugKey(sk.schema_slug);
-    const slot = skillSlots.get(key) ?? 0;
-    skillSlots.set(key, slot + 1);
-
-    const arc = arcBySchemaSlug.get(key);
-    let pos: Vec3;
-    if (arc && arc.segments.length > 0) {
-      const seg = arc.segments[slot % arc.segments.length];
-      const t = [0.32, 0.68, 0.22, 0.78][slot % 4];
-      const mt = 1 - t;
-      pos = {
-        x: mt * mt * seg.p0.x + 2 * mt * t * seg.ctrl.x + t * t * seg.p1.x,
-        y: mt * mt * seg.p0.y + 2 * mt * t * seg.ctrl.y + t * t * seg.p1.y - 12,
-        z: mt * mt * seg.p0.z + 2 * mt * t * seg.ctrl.z + t * t * seg.p1.z,
-      };
-    } else {
-      const theta = idx * 1.2 + 0.4;
-      pos = { x: Math.cos(theta) * 260, y: -80, z: Math.sin(theta) * 260 };
-    }
-
-    const parentSchema = linkIndex.schemaBySlug.get(key);
-    const parentProjIds: string[] = [];
-    if (parentSchema) {
-      for (const t of parentSchema.territories ?? []) {
-        const p = projectBySlug.get(normalizeSlugKey(t));
-        if (p) {
-          addClusterMember(p.id, skId);
-          parentProjIds.push(p.id);
-        }
-      }
-    }
-
-    const statusLabel = sk.is_draft ? 'Saved skill draft' : 'Promotion-ready candidate';
-    const skNode: GalaxyNode = {
-      id: skId,
-      kind: 'skill',
-      title: sk.skill_name || sk.slug,
-      summary: sk.summary || statusLabel,
-      meta: statusLabel,
-      pos,
-      fannedPos: { ...pos },
-      parentProjectId: parentProjIds[0] ?? null,
-      baseRadius: sk.is_draft ? 6.2 : 5.2,
-      color: '#fef08a',
-      coreColor: '#ffffff',
-      isDraft: sk.is_draft,
-      links: getLinks(skId),
-    };
-    nodes.push(skNode);
-    nodeById.set(skId, skNode);
-  });
-
-  // 7. Discoveries = Glowing Cyan-Gold Comets with curved tails in 3D space.
+  // 6. Discoveries = Glowing Cyan-Gold Comets with curved tails in 3D space.
   data.discoveries.forEach((d, idx) => {
     const dId = discoveryNodeId(d);
     const h = hashString(d.slug);
@@ -859,7 +802,6 @@ export function renderCosmosGraph(rawData: MemoryGraphData): string {
     { label: 'Projects', color: '#7dd3fc' },
     { label: 'Episodes', color: '#a5b4fc' },
     { label: 'Insights (Internal)', color: '#c4b5fd' },
-    { label: 'Skills', color: '#fef08a' },
     { label: 'Insights (External)', color: '#38bdf8', border: '#fef08a' },
     { label: 'Graveyard', color: '#94a3b8' },
   ]);
@@ -1716,28 +1658,6 @@ export function mountCosmos3D(
         ctx.fillStyle = node.color;
         ctx.fillRect(-s * 0.4, -s * 0.4, s * 0.8, s * 0.8);
         ctx.restore();
-      } else if (node.kind === 'skill') {
-        ctx.globalCompositeOperation = 'lighter';
-        const glowR = r * 3.8;
-        ctx.globalAlpha = 0.78 * alphaScale * depthFade;
-        ctx.drawImage(getSprite('#fef08a'), p.sx - glowR, p.sy - glowR, glowR * 2, glowR * 2);
-        drawDiffractionSpikes(p.sx, p.sy, r * 3.8, '#fef08a', 0.92 * alphaScale * depthFade);
-
-        ctx.globalAlpha = alphaScale * depthFade;
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(p.sx, p.sy, Math.max(2, r * 0.45), 0, Math.PI * 2);
-        ctx.fill();
-        if (!node.isDraft) {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.strokeStyle = '#fde047';
-          ctx.lineWidth = 1;
-          ctx.setLineDash([2.5, 2.5]);
-          ctx.beginPath();
-          ctx.arc(p.sx, p.sy, r * 1.45, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
       } else if (node.kind === 'discovery') {
         ctx.globalCompositeOperation = 'lighter';
         if (node.tailDir) {

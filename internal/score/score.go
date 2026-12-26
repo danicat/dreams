@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package score implements deterministic integer evidence scoring and 8-day
-// exponential decay for Dreams schema cards.
+// Package score implements deterministic integer evidence scoring for ranking
+// Dreams insight cards. Scores never decay over idle time or auto-archive cards.
 package score
 
 import (
@@ -36,9 +36,8 @@ const (
 	PromotionThreshold = 100
 )
 
-// Lifecycle states derived from a schema's current integer score.
+// Lifecycle states derived from an insight's current ranking score.
 const (
-	LifecycleGraveyard      = "graveyard"
 	LifecycleDraft          = "draft"
 	LifecycleActive         = "active"
 	LifecyclePromotionReady = "promotion_ready"
@@ -64,18 +63,6 @@ type Result struct {
 	DaysSinceLastSeen   int
 }
 
-// DecayLossForDays returns the cumulative integer decay over idleDays:
-// 1, 3, 7, 15, 31, 63, 127, 255 for days 1..8, capped at ScoreCap for >=12 days.
-func DecayLossForDays(idleDays int) int {
-	if idleDays <= 0 {
-		return 0
-	}
-	if idleDays >= 12 {
-		return ScoreCap
-	}
-	return (1 << idleDays) - 1
-}
-
 // EvidencePoints returns the base point value for a normalized evidence level.
 func EvidencePoints(level string) int {
 	if okf.NormalizeEvidence(level, "direct") == "direct" {
@@ -85,8 +72,8 @@ func EvidencePoints(level string) int {
 }
 
 // Compute evaluates bounded integer evidence scoring with per-(day, territory)
-// deduplication, per-day gain cap, cross-project bonus, disconfirmation
-// penalties, and fast exponential decay as of asOf.
+// deduplication, per-day gain cap, cross-project bonus, and disconfirmation
+// penalties as of asOf. Scores are ranking-only and never decay over idle time.
 func Compute(events []Event, asOf time.Time) Result {
 	refDate := utcDate(asOf)
 
@@ -101,7 +88,7 @@ func Compute(events []Event, asOf time.Time) Result {
 	if len(valid) == 0 {
 		return Result{
 			Score:           0,
-			Lifecycle:       LifecycleGraveyard,
+			Lifecycle:       LifecycleDraft,
 			HighestEvidence: "secondary",
 		}
 	}
@@ -126,11 +113,6 @@ func Compute(events []Event, asOf time.Time) Result {
 		}
 		dayEvents := valid[i:j]
 		i = j
-
-		if prevDate != nil {
-			gap := daysBetween(*prevDate, obsDay)
-			score = max(0, score-DecayLossForDays(gap))
-		}
 
 		dayPenalty := 0
 		dayTerrBest := make(map[string]int)
@@ -181,12 +163,9 @@ func Compute(events []Event, asOf time.Time) Result {
 	}
 
 	tailDays := daysBetween(*prevDate, refDate)
-	score = max(0, score-DecayLossForDays(tailDays))
 
 	var lifecycle string
 	switch {
-	case score <= 0:
-		lifecycle = LifecycleGraveyard
 	case score < ActiveThreshold:
 		lifecycle = LifecycleDraft
 	case score < PromotionThreshold:

@@ -63,11 +63,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           expectVisible: 'button[data-action="tab-atlas"][aria-selected="true"]',
         },
         {
-          name: "switch-to-skills",
-          click: 'button[data-action="tab-skills"]',
-          expectVisible: 'button[data-action="tab-skills"][aria-selected="true"]',
-        },
-        {
           name: "switch-to-routine",
           click: 'button[data-action="tab-routine"]',
           expectVisible: 'button[data-action="run-all"]',
@@ -169,7 +164,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
     }
   });
 
-  it("verifies hosted 5-tab navigation, freshness badges, supporting episodes drill-down, and unhealthy scheduler alert", async (t) => {
+  it("verifies hosted 4-tab navigation, freshness badges, supporting episodes drill-down, and unhealthy scheduler alert", async (t) => {
     let pw = null;
     try {
       pw = await import("playwright-core");
@@ -401,22 +396,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           { id: "consolidate", enabled: true, days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], last_run: { at: hoursAgo(11), status: "ok", duration_ms: 1400, summary: "Index rebuilt" } },
         ],
       },
-      skillDrafts: {
-        drafts: [
-          {
-            slug: "mcp-app-shadow-isolation",
-            schema_slug: "mcp-app-shadow-isolation",
-            skill_name: "mcp-app-shadow-isolation",
-            summary: "Isolate MCP App modals in Shadow Roots.",
-            skill_markdown: "---\nname: mcp-app-shadow-isolation\n---\n# Shadow Isolation",
-            status: "draft",
-            updated_at: hoursAgo(2),
-          },
-        ],
-        candidates: [],
-        prompt: "",
-        default_prompt: "Default skill prompt",
-      },
       memoryGraph: {
         projects_dir: "/Users/demo/projects",
         projects: [
@@ -460,15 +439,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           },
         ],
         discoveries: [],
-        skills: [
-          {
-            slug: "mcp-app-shadow-isolation",
-            schema_slug: "mcp-app-shadow-isolation",
-            skill_name: "mcp-app-shadow-isolation",
-            summary: "Isolate MCP App modals in Shadow Roots.",
-            is_draft: true,
-          },
-        ],
         graveyard: [],
       },
     };
@@ -550,8 +520,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             reply(source, msg.id, FIXTURE.memoryGraph);
           } else if (name === "app_get_stats") {
             reply(source, msg.id, FIXTURE.stats);
-          } else if (name === "app_list_skill_drafts") {
-            reply(source, msg.id, FIXTURE.skillDrafts);
           } else if (name === "app_read_card") {
             const detail = FIXTURE.cardDetails[args.rel_path] || {
               rel_path: args.rel_path,
@@ -663,15 +631,12 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             timeout: 5000,
           });
 
-          // 1. Exact 5 top-level tabs in exact order + zero upfront auth wall
+          // 1. Exact 4 top-level tabs in exact order (zero Skills tab) + zero upfront auth wall
           const tabLabels = await frame.locator('#dr-app-header [role="tab"]').evaluateAll((els) =>
-            els.map((el) => {
-              const clone = el.cloneNode(true);
-              clone.querySelectorAll(".dr-tab-badge").forEach((b) => b.remove());
-              return (clone.textContent || "").trim();
-            }),
+            els.map((el) => (el.textContent || "").trim()),
           );
-          assert.deepEqual(tabLabels, ["Insights", "Episodes", "Atlas", "Skills", "Routine"]);
+          assert.deepEqual(tabLabels, ["Insights", "Episodes", "Atlas", "Routine"]);
+          assert.equal(await frame.locator('button[data-action="tab-skills"]').count(), 0, "Skills tab must be removed");
 
           const authDialogOpen = await frame.locator("dialog.kit-auth-dialog[open]").count();
           assert.equal(authDialogOpen, 0, "Auth dialog must NOT open on startup");
@@ -738,11 +703,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           assert.equal(await frame.locator(".dr-list-item .dr-freshness").count(), 2);
           assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Episodes must NOT render Tree/Cosmos view switcher");
           assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Episodes must NOT call app_get_memory_graph");
-
-          await frame.locator('button[data-action="tab-skills"]').click();
-          await frame.locator("main.dr-canvas").waitFor({ state: "visible", timeout: 5000 });
-          assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Skills must NOT render Tree/Cosmos view switcher");
-          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Skills must NOT call app_get_memory_graph");
 
           const appFrame = page.frame({ url: /\/app\.html$/ });
           assert.ok(appFrame, "Expected #app-frame iframe");
@@ -1039,7 +999,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           unpulled_cards: [],
           recall: { total: 4, misses: 0 },
         },
-        app_list_skill_drafts: { drafts: [], candidates: [], prompt: "", default_prompt: "" },
         app_list_models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] },
         app_get_routine: { pipeline: { version: 1, steps: [] }, run_state: { status: "idle" }, default_prompts: {} },
         app_list_jobs: { jobs: [] },

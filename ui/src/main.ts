@@ -229,25 +229,6 @@ interface StatsSummary {
   recall?: { zero_hit_queries?: Array<{ name?: string; count?: number }> };
 }
 
-interface SkillDraft {
-  slug: string;
-  schema_slug?: string;
-  skill_name: string;
-  summary?: string;
-  skill_markdown: string;
-  status?: string;
-  promoted_at?: string;
-  installed_path?: string;
-  updated_at?: string;
-}
-
-interface SkillDraftsPayload {
-  drafts?: SkillDraft[];
-  candidates?: CardSummary[];
-  prompt?: string;
-  default_prompt?: string;
-}
-
 interface RuntimeConfigInfo {
   default_model?: string;
   nap_model?: string;
@@ -255,7 +236,6 @@ interface RuntimeConfigInfo {
   nap_thinking_level?: string;
   deep_research_agent?: string;
   projects_dir?: string;
-  skill_preview_prompt?: string;
 }
 
 interface AppConfigInfo {
@@ -307,7 +287,7 @@ interface SetScheduleResult {
   settings_path?: string;
 }
 
-type ActiveTab = 'insights' | 'episodes' | 'atlas' | 'skills' | 'routine';
+type ActiveTab = 'insights' | 'episodes' | 'atlas' | 'routine';
 type MemoryKind = 'insights' | 'episodes' | 'atlas' | 'graveyard';
 type MemoryViewMode = 'list' | 'garden' | 'cosmos';
 
@@ -381,7 +361,7 @@ const STEP_META: Record<string, StepMetaDef> = {
     title: 'Associative Insights',
     shortTitle: 'Associative',
     layer: 'insights/',
-    desc: 'Synthesize closed-loop cross-project insights, apply 8-day decay, and flag promotion-ready insights.',
+    desc: 'Synthesize closed-loop cross-project insights and rank them by evidence score.',
     showModel: true,
     showThinking: true,
     hasPrompt: true,
@@ -468,7 +448,6 @@ const state = {
   cardsByKind: {} as Partial<Record<MemoryKind, CardSummary[]>>,
   cardsTerritoryKey: '',
   statsLoaded: false,
-  skillDraftsLoaded: false,
   selectedCard: null as CardDetail | null,
   selectedRelPath: '',
   detailReturnStack: [] as DetailReturnEntry[],
@@ -480,16 +459,6 @@ const state = {
   digDeeperResultPath: '',
   confirmDeleteRel: '',
   confirmDeleteAllKind: '',
-  skillDrafts: [] as SkillDraft[],
-  skillCandidates: [] as CardSummary[],
-  selectedDraftSlug: '',
-  skillDraftLoadingSlug: '',
-  skillDraftRaw: false,
-  skillFeedback: '',
-  skillPromptCustom: '',
-  skillPromptDefault: '',
-  skillPromptEditor: '',
-  skillPromptSaving: false,
   stats: null as StatsSummary | null,
   appConfig: null as AppConfigInfo | null,
   themePreference: 'system' as ThemePreference,
@@ -1271,12 +1240,10 @@ async function repairNightlySchedule(): Promise<void> {
   await setNightlySchedule(true);
 }
 
-async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
+async function saveSettings(): Promise<void> {
   state.settingsSaving = true;
   renderSettingsPrefs();
   try {
-    const skillPrompt =
-      overrideSkillPrompt !== undefined ? overrideSkillPrompt : state.skillPromptCustom;
     const activeDefaultModel =
       modelSelector.getModelId() || state.settingsForm.default_model.trim();
     const updated = await callTool<AppConfigInfo>('app_save_settings', {
@@ -1286,7 +1253,6 @@ async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
       nap_thinking_level: state.settingsForm.nap_thinking_level,
       deep_research_agent: state.settingsForm.deep_research_agent.trim(),
       projects_dir: state.settingsForm.projects_dir.trim(),
-      skill_preview_prompt: skillPrompt,
     });
     state.settingsDirty = false;
     if (updated) {
@@ -1294,9 +1260,7 @@ async function saveSettings(overrideSkillPrompt?: string): Promise<void> {
     } else {
       await loadAppConfig();
     }
-    if (overrideSkillPrompt === undefined) {
-      showToast('Settings saved and applied');
-    }
+    showToast('Settings saved and applied');
   } catch (err) {
     showToast(`Save settings failed: ${errorText(err)}`);
   } finally {
@@ -1314,8 +1278,7 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
   if (!connected) return;
   const background = Boolean(opts?.background);
   try {
-    const needDrafts = !background && !state.skillDraftsLoaded;
-    const [routineData, appCfgData, draftsData] = await Promise.all([
+    const [routineData, appCfgData] = await Promise.all([
       callTool<{
         pipeline?: PipelineConfig;
         run_state?: RunState;
@@ -1328,9 +1291,6 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
         if (!background) showToast(`Failed to load app config: ${errorText(err)}`);
         return null;
       }),
-      needDrafts
-        ? callTool<SkillDraftsPayload>('app_list_skill_drafts').catch(() => null)
-        : Promise.resolve(null),
       pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running'),
     ]);
     if (routineData?.pipeline) {
@@ -1345,9 +1305,6 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
     if (appCfgData && !settingsDialog.dialog.open) {
       syncAppConfigToState(appCfgData);
       renderSettingsPrefs();
-    }
-    if (draftsData) {
-      applySkillDraftsPayload(draftsData);
     }
   } catch (err) {
     if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
@@ -1364,7 +1321,6 @@ async function hydrateWorkspaceData(): Promise<void> {
   if (!connected) return;
   if (isMemoryTab(state.tab)) {
     const primary = isAtlasGraphView() ? loadMemoryGraph() : loadMemoryAndStats();
-    const bgDrafts = loadSkillDrafts();
     const bgRoutine = loadRoutine({ background: true });
     await primary;
     if (state.pendingCard) {
@@ -1372,11 +1328,7 @@ async function hydrateWorkspaceData(): Promise<void> {
       state.pendingCard = '';
       await openCard(cardPath);
     }
-    void Promise.all([bgDrafts, bgRoutine]);
-  } else if (state.tab === 'skills') {
-    const primary = loadSkillDrafts();
-    void loadRoutine({ background: true });
-    await primary;
+    void bgRoutine;
   } else {
     await loadRoutine();
   }
@@ -1389,31 +1341,6 @@ async function bootHydration(): Promise<void> {
     state.lastOpenSignature = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.territoryFilter}|${state.pendingCard}`;
   }
   await Promise.all([refreshAuthSettingsSilent(), hydrateWorkspaceData()]);
-}
-
-function applySkillDraftsPayload(data: SkillDraftsPayload): void {
-  state.skillDrafts = data.drafts || [];
-  state.skillCandidates = data.candidates || [];
-  state.skillPromptCustom = data.prompt || '';
-  state.skillPromptDefault = data.default_prompt || '';
-  state.skillPromptEditor = state.skillPromptCustom || state.skillPromptDefault;
-  state.skillDraftsLoaded = true;
-}
-
-async function loadSkillDrafts(): Promise<void> {
-  try {
-    const data = await callTool<SkillDraftsPayload>('app_list_skill_drafts');
-    if (data) {
-      applySkillDraftsPayload(data);
-    }
-  } catch (err) {
-    showToast(`Failed to load skill drafts: ${errorText(err)}`);
-  }
-  if (state.tab === 'skills') {
-    render();
-  } else {
-    renderHeader();
-  }
 }
 
 async function saveRoutineEager(): Promise<void> {
@@ -1782,78 +1709,6 @@ async function combineSelectedInsights(): Promise<void> {
   }
 }
 
-async function generateOrReviseSkill(
-  slug: string,
-  feedback = '',
-  previousDraft = '',
-  switchToSkills = false,
-): Promise<void> {
-  if (!(await requireAppAIAuth('Configure App AI to draft or revise an Agent Skill.'))) {
-    return;
-  }
-  state.skillDraftLoadingSlug = slug;
-  render();
-  try {
-    const args: Record<string, unknown> = { slug };
-    if (feedback.trim()) args.feedback = feedback.trim();
-    if (previousDraft.trim()) args.previous_draft = previousDraft;
-    await callTool<SkillDraft>('app_preview_skill', args);
-    await loadSkillDrafts();
-    state.selectedDraftSlug = slug;
-    state.skillFeedback = '';
-    state.skillDraftRaw = false;
-    if (switchToSkills) {
-      state.tab = 'skills';
-    }
-    showToast(feedback.trim() ? 'Skill draft revised' : 'Skill draft saved');
-  } catch (err) {
-    showToast(`Skill draft failed: ${errorText(err)}`);
-  } finally {
-    state.skillDraftLoadingSlug = '';
-    render();
-  }
-}
-
-async function discardSkillDraft(slug: string): Promise<void> {
-  try {
-    await callTool('app_discard_skill_draft', { slug });
-    if (state.selectedDraftSlug === slug) {
-      state.selectedDraftSlug = '';
-      state.skillFeedback = '';
-    }
-    await loadSkillDrafts();
-    showToast(`Discarded draft ${slug}`);
-  } catch (err) {
-    showToast(`Discard failed: ${errorText(err)}`);
-  }
-}
-
-async function markDraftPromoted(slug: string): Promise<void> {
-  try {
-    await callTool('app_mark_skill_promoted', { slug });
-    await loadSkillDrafts();
-    showToast(`Recorded ${slug} under Created Skills`);
-  } catch (err) {
-    showToast(`Mark promoted failed: ${errorText(err)}`);
-  }
-}
-
-async function saveSkillPrompt(customText: string): Promise<void> {
-  state.skillPromptSaving = true;
-  render();
-  try {
-    const trimmed = customText.trim();
-    const toSave = trimmed === state.skillPromptDefault.trim() ? '' : trimmed;
-    state.skillPromptCustom = toSave;
-    await saveSettings(toSave);
-    await loadSkillDrafts();
-    showToast(toSave ? 'Custom skill prompt saved' : 'Reset skill prompt to default');
-  } finally {
-    state.skillPromptSaving = false;
-    render();
-  }
-}
-
 async function reviveCard(slug: string): Promise<void> {
   try {
     await callTool('app_revive_card', { slug });
@@ -1939,7 +1794,6 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
     rawTab === 'insights' ||
     rawTab === 'episodes' ||
     rawTab === 'atlas' ||
-    rawTab === 'skills' ||
     rawTab === 'routine'
   ) {
     tab = rawTab;
@@ -2147,13 +2001,11 @@ const TAB_DEFS: Array<{ id: ActiveTab; label: string; action: string }> = [
   { id: 'insights', label: 'Insights', action: 'tab-insights' },
   { id: 'episodes', label: 'Episodes', action: 'tab-episodes' },
   { id: 'atlas', label: 'Atlas', action: 'tab-atlas' },
-  { id: 'skills', label: 'Skills', action: 'tab-skills' },
   { id: 'routine', label: 'Routine', action: 'tab-routine' },
 ];
 
 let headerInitialized = false;
 const tabButtonMap = new Map<ActiveTab, HTMLButtonElement>();
-let skillsBadgeEl: HTMLSpanElement | null = null;
 
 function switchTab(nextTab: ActiveTab): void {
   const wasSame = state.tab === nextTab;
@@ -2200,11 +2052,6 @@ function switchTab(nextTab: ActiveTab): void {
     } else {
       void loadMemoryAndStats({ silent: Boolean(cachedMemory) });
     }
-    if (!state.skillDraftsLoaded) {
-      void loadSkillDrafts();
-    }
-  } else if (nextTab === 'skills') {
-    void loadSkillDrafts();
   } else {
     void loadRoutine();
   }
@@ -2222,7 +2069,7 @@ function initHeader(): void {
     <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
       ${TAB_DEFS.map(
         (t) =>
-          `<button id="dr-tab-${t.id}" type="button" class="dr-tab" role="tab" data-action="${t.action}" aria-controls="dr-app-main" aria-selected="${state.tab === t.id}">${t.label}${t.id === 'skills' ? '<span id="dr-skills-badge" class="dr-tab-badge" hidden></span>' : ''}</button>`,
+          `<button id="dr-tab-${t.id}" type="button" class="dr-tab" role="tab" data-action="${t.action}" aria-controls="dr-app-main" aria-selected="${state.tab === t.id}">${t.label}</button>`,
       ).join('')}
     </div>
     <div class="dr-header-actions">
@@ -2244,7 +2091,6 @@ function initHeader(): void {
       });
     }
   }
-  skillsBadgeEl = headerEl.querySelector<HTMLSpanElement>('#dr-skills-badge');
 
   headerEl.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
     if (!connected) {
@@ -2254,12 +2100,9 @@ function initHeader(): void {
     invalidateMemoryCaches();
     if (state.tab === 'routine') {
       void loadRoutine();
-    } else if (isMemoryTab(state.tab)) {
+    } else {
       if (isAtlasGraphView()) void loadMemoryGraph({ force: true });
       else void loadMemoryAndStats({ forceStats: true });
-      void loadSkillDrafts();
-    } else {
-      void loadSkillDrafts();
     }
   });
 
@@ -2270,16 +2113,11 @@ function initHeader(): void {
 
 function renderHeader(): void {
   initHeader();
-  const skillCount = state.skillDrafts.length + state.skillCandidates.length;
   for (const t of TAB_DEFS) {
     const btn = tabButtonMap.get(t.id);
     if (btn) {
       btn.setAttribute('aria-selected', String(state.tab === t.id));
     }
-  }
-  if (skillsBadgeEl) {
-    skillsBadgeEl.hidden = skillCount <= 0;
-    skillsBadgeEl.textContent = skillCount > 0 ? String(skillCount) : '';
   }
   appMainEl.setAttribute('aria-labelledby', `dr-tab-${state.tab}`);
 }
@@ -2301,7 +2139,7 @@ function render(): void {
 function renderMain(): void {
   disposeActiveGraph();
   const atlasGraph = isAtlasGraphView();
-  const viewKey = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.editingStepId}|${state.selectedRelPath}|${state.selectedDraftSlug}|${state.tab === 'atlas' ? state.memoryViewMode : 'list'}`;
+  const viewKey = `${state.tab}|${state.graveyardMode ? 'gy' : ''}|${state.editingStepId}|${state.selectedRelPath}|${state.tab === 'atlas' ? state.memoryViewMode : 'list'}`;
   const prevCanvas = appMainEl.querySelector<HTMLElement>('.dr-canvas');
   const prevScrollTop = prevCanvas ? prevCanvas.scrollTop : 0;
   const sameView = state.lastViewKey === viewKey;
@@ -2314,13 +2152,7 @@ function renderMain(): void {
     ${renderStrip(isRunning)}
 
     <main class="dr-canvas ${atlasGraph ? 'is-graph' : ''}">
-      ${
-        state.tab === 'routine'
-          ? renderRoutineTab(isRunning)
-          : state.tab === 'skills'
-            ? renderSkillsTab()
-            : renderMemoryTab()
-      }
+      ${state.tab === 'routine' ? renderRoutineTab(isRunning) : renderMemoryTab()}
     </main>
 
     ${renderSelectionBar()}
@@ -2351,10 +2183,6 @@ function renderStrip(isRunning: boolean): string {
         </div>
       </div>
     `;
-  }
-
-  if (state.tab === 'skills') {
-    return '';
   }
 
   if (state.selectedRelPath) {
@@ -2468,7 +2296,7 @@ function syncStandaloneBanner(root: HTMLElement): void {
       tone: 'info',
       dismissible: false,
       message:
-        'Standalone preview: open Dreams inside Antigravity to load your memory cards, routine, and skills.',
+        'Standalone preview: open Dreams inside Antigravity to load your memory cards and routine.',
     });
   } else {
     standaloneBanner.hide();
@@ -3061,9 +2889,6 @@ function renderMemoryTab(): string {
                 typeof c.score === 'number' && c.score > 0
                   ? `<span class="dr-pill ${c.promotion_eligible ? 'dr-pill-ok' : ''}">${c.score} pts</span>`
                   : '';
-              const promoPill = c.promotion_eligible
-                ? `<span class="dr-pill dr-pill-warn">Promotion ready</span>`
-                : '';
               const isGraveyardCard = state.graveyardMode || c.rel_path.startsWith('graveyard/');
               const reviveBtn = isGraveyardCard
                 ? `<button type="button" class="dr-btn" data-action="revive" data-slug="${esc(c.slug)}">Revive</button>`
@@ -3090,7 +2915,6 @@ function renderMemoryTab(): string {
                       ${originPill}
                       ${episodesPill}
                       ${scorePill}
-                      ${promoPill}
                       ${reviveBtn}
                       ${deleteBtn}
                     </div>
@@ -3191,11 +3015,7 @@ function renderStatsBar(): string {
 }
 
 function renderCardDetailScreen(): string {
-  const summary =
-    state.cards.find((c) => c.rel_path === state.selectedRelPath) ||
-    state.skillCandidates.find(
-      (c) => (c.rel_path || `insights/${c.slug}.md`) === state.selectedRelPath,
-    );
+  const summary = state.cards.find((c) => c.rel_path === state.selectedRelPath);
   const returnEntry =
     state.detailReturnStack.length > 0
       ? state.detailReturnStack[state.detailReturnStack.length - 1]
@@ -3206,13 +3026,11 @@ function renderCardDetailScreen(): string {
       : `← Back to ${returnEntry.title}`
     : state.graveyardMode
       ? '← Back to Graveyard'
-      : state.tab === 'skills'
-        ? '← Back to Skills'
-        : state.tab === 'episodes'
-          ? '← Back to Episodes'
-          : state.tab === 'atlas'
-            ? '← Back to Atlas'
-            : '← Back to Insights';
+      : state.tab === 'episodes'
+        ? '← Back to Episodes'
+        : state.tab === 'atlas'
+          ? '← Back to Atlas'
+          : '← Back to Insights';
   const backBar = `
     <div class="dr-stage-backbar">
       <button type="button" class="dr-btn" data-action="close-detail" ${returnEntry ? `title="Back to ${esc(returnEntry.title)}"` : ''}>${esc(backLabel)}</button>
@@ -3231,10 +3049,6 @@ function renderCardDetailScreen(): string {
     isInsight &&
     (summary?.origin || String(card.meta?.origin || '')).toLowerCase() === 'external';
   const isGraveyardCard = state.graveyardMode || card.rel_path.startsWith('graveyard/');
-  const isSkillCandidate = state.skillCandidates.some((c) => c.slug === slug);
-  const showSkillCta = isInsight && Boolean(summary?.promotion_eligible || isSkillCandidate);
-  const existingDraft = state.skillDrafts.find((d) => d.slug === slug);
-  const drafting = state.skillDraftLoadingSlug === slug;
   const confirmingDel = state.confirmDeleteRel === card.rel_path;
 
   const reviveBtn =
@@ -3309,13 +3123,6 @@ function renderCardDetailScreen(): string {
           <button type="button" class="dr-btn" data-action="copy-card-md">Copy Markdown</button>
           <button type="button" class="dr-btn" data-action="toggle-dig-deeper">${state.digDeeperOpen ? 'Hide deep dive' : 'Dig deeper'}</button>
           ${reviveBtn}
-          ${
-            showSkillCta
-              ? existingDraft
-                ? `<button type="button" class="dr-btn dr-btn-primary" data-action="view-skill-draft" data-slug="${esc(slug)}">View skill draft</button>`
-                : `<button type="button" class="dr-btn dr-btn-primary" data-action="draft-skill-from-memory" data-slug="${esc(slug)}" ${drafting ? 'disabled' : ''}>${drafting ? 'Drafting...' : 'Draft skill'}</button>`
-              : ''
-          }
           ${deleteBtn}
         </div>
       </div>
@@ -3361,176 +3168,6 @@ function renderCardDetailScreen(): string {
 
       <div class="dr-md">${renderMarkdown((card.body || card.raw || '').replace(/^\s*#\s+[^\n]+\n+/, ''))}</div>
     </article>
-  `;
-}
-
-function renderSkillDraftScreen(d: SkillDraft): string {
-  const busy = state.skillDraftLoadingSlug === d.slug;
-
-  return `
-    <div class="dr-stage-backbar">
-      <button class="dr-btn" data-action="back-to-skills">← Back to Skills</button>
-      <span class="dr-pill">${esc(d.schema_slug || d.slug)}</span>
-    </div>
-
-    <article class="dr-card">
-      <div class="dr-card-head">
-        <div>
-          <div class="dr-filter-group" style="margin-bottom:2px;">
-            <h3 class="dr-card-title"><code>${esc(d.skill_name || d.slug)}</code></h3>
-            ${d.status === 'promoted' ? `<span class="dr-pill dr-pill-ok">Created</span>` : ''}
-          </div>
-          ${d.summary ? `<p class="dr-card-desc">${esc(d.summary)}</p>` : ''}
-          ${d.promoted_at ? `<p class="dr-card-desc" style="font-size:11px;">Created ${esc(d.promoted_at)}${d.installed_path ? ` · <code>${esc(d.installed_path)}</code>` : ''}</p>` : ''}
-        </div>
-        <div class="dr-filter-group">
-          <button class="dr-btn" data-action="toggle-draft-raw">${state.skillDraftRaw ? 'Rendered' : 'Raw Markdown'}</button>
-          <button class="dr-btn dr-btn-danger" data-action="discard-draft" data-slug="${esc(d.slug)}">${d.status === 'promoted' ? 'Remove record' : 'Discard'}</button>
-        </div>
-      </div>
-
-      ${
-        state.skillDraftRaw
-          ? `<pre class="dr-detail-body">${esc(d.skill_markdown)}</pre>`
-          : `<div class="dr-md">${renderMarkdown(d.skill_markdown)}</div>`
-      }
-
-      <div class="dr-field">
-        <label class="dr-field-label" for="dr-skill-feedback">Requested changes</label>
-        <textarea id="dr-skill-feedback" class="dr-textarea" placeholder="Ask to narrow triggers, tighten rules, or rename the skill...">${esc(state.skillFeedback)}</textarea>
-      </div>
-
-      <div class="dr-card-foot">
-        <button class="dr-btn" data-action="revise-draft" data-slug="${esc(d.slug)}" ${busy ? 'disabled' : ''}>${busy ? 'Revising...' : 'Revise'}</button>
-        <div class="dr-filter-group">
-          <button class="dr-btn" data-action="copy-draft" data-slug="${esc(d.slug)}">Copy Markdown</button>
-          ${
-            d.status !== 'promoted'
-              ? `<button class="dr-btn dr-btn-primary" data-action="mark-promoted" data-slug="${esc(d.slug)}">Mark as created</button>`
-              : ''
-          }
-        </div>
-      </div>
-    </article>
-  `;
-}
-
-function renderSkillsTab(): string {
-  const activeDraft = state.selectedDraftSlug
-    ? state.skillDrafts.find((d) => d.slug === state.selectedDraftSlug) || null
-    : null;
-  if (activeDraft) {
-    return renderSkillDraftScreen(activeDraft);
-  }
-  if (state.selectedDraftSlug) {
-    state.selectedDraftSlug = '';
-  }
-  if (state.selectedRelPath) {
-    return renderCardDetailScreen();
-  }
-
-  const activeDrafts = state.skillDrafts.filter((d) => d.status !== 'promoted');
-  const createdSkills = state.skillDrafts.filter((d) => d.status === 'promoted');
-
-  const draftsHtml =
-    activeDrafts.length === 0
-      ? `<div class="dr-empty">No saved skill drafts yet.</div>`
-      : `<div class="dr-list">
-          ${activeDrafts
-            .map((d) => {
-              const isOpen = state.selectedDraftSlug === d.slug;
-              return `
-                <div class="dr-list-item ${isOpen ? 'selected' : ''}" data-action="open-draft" data-slug="${esc(d.slug)}" role="button" tabindex="0">
-                  <div class="dr-item-top">
-                    <strong>${esc(d.skill_name || d.slug)}</strong>
-                    <span class="dr-pill">${esc(d.schema_slug || d.slug)}</span>
-                  </div>
-                  ${d.summary ? `<div class="dr-card-desc">${esc(d.summary)}</div>` : ''}
-                  ${d.updated_at ? `<div class="dr-card-desc" style="font-size:11px;">Updated ${esc(d.updated_at)}</div>` : ''}
-                </div>
-              `;
-            })
-            .join('')}
-        </div>`;
-
-  const createdHtml =
-    createdSkills.length === 0
-      ? `<div class="dr-empty">No skills created from Dreams yet.</div>`
-      : `<div class="dr-list">
-          ${createdSkills
-            .map((d) => {
-              const isOpen = state.selectedDraftSlug === d.slug;
-              return `
-                <div class="dr-list-item ${isOpen ? 'selected' : ''}" data-action="open-draft" data-slug="${esc(d.slug)}" role="button" tabindex="0">
-                  <div class="dr-item-top">
-                    <strong>${esc(d.skill_name || d.slug)}</strong>
-                    <div class="dr-filter-group">
-                      <span class="dr-pill dr-pill-ok">Created</span>
-                      <span class="dr-pill">${esc(d.schema_slug || d.slug)}</span>
-                    </div>
-                  </div>
-                  ${d.summary ? `<div class="dr-card-desc">${esc(d.summary)}</div>` : ''}
-                  ${d.promoted_at ? `<div class="dr-card-desc" style="font-size:11px;">Created ${esc(d.promoted_at)}${d.installed_path ? ` · ${esc(d.installed_path)}` : ''}</div>` : ''}
-                </div>
-              `;
-            })
-            .join('')}
-        </div>`;
-
-  const candidatesHtml =
-    state.skillCandidates.length === 0
-      ? `<div class="dr-empty">
-          <span>No promotion-ready insights waiting for a draft.</span>
-          <button type="button" class="dr-btn" data-action="go-insights">Browse Insights</button>
-        </div>`
-      : `<div class="dr-list">
-          ${state.skillCandidates
-            .map((c) => {
-              const busy = state.skillDraftLoadingSlug === c.slug;
-              const rel = c.rel_path || `insights/${c.slug}.md`;
-              const isOpen = !activeDraft && state.selectedRelPath === rel;
-              return `
-                <div class="dr-list-item ${isOpen ? 'selected' : ''}" data-action="open-candidate" data-rel="${esc(rel)}" role="button" tabindex="0">
-                  <div class="dr-card-head">
-                    <div>
-                      <div class="dr-filter-group" style="margin-bottom:2px;">
-                        <h3 class="dr-card-title">${esc(c.title || c.slug)}</h3>
-                        ${typeof c.score === 'number' && c.score > 0 ? `<span class="dr-pill dr-pill-ok">${c.score} pts</span>` : ''}
-                      </div>
-                      ${c.description ? `<p class="dr-card-desc">${esc(c.description)}</p>` : ''}
-                    </div>
-                    <button class="dr-btn dr-btn-primary" data-action="draft-candidate" data-slug="${esc(c.slug)}" ${busy ? 'disabled' : ''}>${busy ? 'Drafting...' : 'Draft skill'}</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>`;
-
-  const isCustomPrompt = Boolean(state.skillPromptCustom.trim());
-  return `
-    <div class="dr-section-label">Saved Skill Drafts</div>
-    ${draftsHtml}
-
-    <div class="dr-section-label">Ready to Draft</div>
-    ${candidatesHtml}
-
-    <div class="dr-section-label">Created Skills</div>
-    ${createdHtml}
-
-    <details class="dr-card dr-details">
-      <summary>
-        <span>Skill Generation Prompt</span>
-        <span class="dr-pill ${isCustomPrompt ? 'dr-pill-warn' : ''}">${isCustomPrompt ? 'Custom' : 'Default'}</span>
-      </summary>
-      <div class="dr-field">
-        <textarea id="dr-skill-prompt-editor" rows="16" class="dr-textarea dr-prompt-area">${esc(state.skillPromptEditor)}</textarea>
-      </div>
-      <div class="dr-card-foot" style="margin-top:8px;">
-        <button class="dr-btn" data-action="reset-skill-prompt" ${state.skillPromptSaving ? 'disabled' : ''}>Reset to default</button>
-        <button class="dr-btn dr-btn-primary" data-action="save-skill-prompt" ${state.skillPromptSaving ? 'disabled' : ''}>${state.skillPromptSaving ? 'Saving...' : 'Save prompt'}</button>
-      </div>
-    </details>
   `;
 }
 
@@ -3733,19 +3370,8 @@ function bindEvents(root: HTMLElement): void {
 
   const graphHost = root.querySelector<HTMLElement>('#dr-graph-host');
   if (graphHost && isAtlasGraphView()) {
-    activeGraphDispose = attachGraphInteractions(graphHost, (kind, id) => {
+    activeGraphDispose = attachGraphInteractions(graphHost, (_kind, id) => {
       state.detailReturnStack = [];
-      if (kind === 'skill') {
-        const draft = state.skillDrafts.find((d) => d.slug === id || d.schema_slug === id);
-        if (draft) {
-          state.selectedDraftSlug = draft.slug;
-          state.tab = 'skills';
-          render();
-          return;
-        }
-        void openCard(id.endsWith('.md') ? id : `insights/${id}.md`);
-        return;
-      }
       if (id) {
         void openCard(id);
       }
@@ -4069,116 +3695,6 @@ function bindEvents(root: HTMLElement): void {
       state.digDeeperResultPath = '';
       void openCard(rel);
     }
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="view-skill-draft"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    if (slug) {
-      state.selectedDraftSlug = slug;
-      state.tab = 'skills';
-      render();
-      void loadSkillDrafts();
-    }
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="draft-skill-from-memory"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    if (slug) void generateOrReviseSkill(slug, '', '', true);
-  });
-
-  root.querySelectorAll<HTMLElement>('[data-action="open-draft"]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const slug = el.dataset.slug || '';
-      if (!slug) return;
-      state.selectedDraftSlug = slug;
-      state.selectedRelPath = '';
-      state.selectedCard = null;
-      state.skillDraftRaw = false;
-      state.skillFeedback = '';
-      render();
-    });
-  });
-
-  root.querySelector('[data-action="back-to-skills"]')?.addEventListener('click', () => {
-    state.selectedDraftSlug = '';
-    state.skillFeedback = '';
-    state.skillDraftRaw = false;
-    render();
-  });
-
-  root.querySelector('[data-action="toggle-draft-raw"]')?.addEventListener('click', () => {
-    state.skillDraftRaw = !state.skillDraftRaw;
-    render();
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="discard-draft"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    if (slug) void discardSkillDraft(slug);
-  });
-
-  root.querySelector<HTMLTextAreaElement>('#dr-skill-feedback')?.addEventListener('input', (ev) => {
-    state.skillFeedback = (ev.currentTarget as HTMLTextAreaElement).value;
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="revise-draft"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    const draft = state.skillDrafts.find((d) => d.slug === slug);
-    if (slug && draft) {
-      void generateOrReviseSkill(slug, state.skillFeedback, draft.skill_markdown, false);
-    }
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="mark-promoted"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    if (slug) void markDraftPromoted(slug);
-  });
-
-  root.querySelector<HTMLButtonElement>('[data-action="copy-draft"]')?.addEventListener('click', (ev) => {
-    const slug = (ev.currentTarget as HTMLButtonElement).dataset.slug;
-    const draft = state.skillDrafts.find((d) => d.slug === slug);
-    if (!draft) return;
-    void navigator.clipboard
-      .writeText(draft.skill_markdown)
-      .then(() => showToast('Copied SKILL.md to clipboard'))
-      .catch(() => showToast('Copy failed; switch to Raw Markdown to copy manually'));
-  });
-
-  root.querySelectorAll<HTMLElement>('[data-action="open-candidate"]').forEach((el) => {
-    const open = () => {
-      const rel = el.dataset.rel || '';
-      if (rel) {
-        state.selectedDraftSlug = '';
-        void openCard(rel);
-      }
-    };
-    el.addEventListener('click', open);
-    el.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        open();
-      }
-    });
-  });
-
-  root.querySelectorAll<HTMLButtonElement>('[data-action="draft-candidate"]').forEach((el) => {
-    el.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const slug = el.dataset.slug;
-      if (slug) void generateOrReviseSkill(slug, '', '', false);
-    });
-  });
-
-  root.querySelector<HTMLTextAreaElement>('#dr-skill-prompt-editor')?.addEventListener('input', (ev) => {
-    state.skillPromptEditor = (ev.currentTarget as HTMLTextAreaElement).value;
-  });
-
-  root.querySelector('[data-action="save-skill-prompt"]')?.addEventListener('click', () => {
-    void saveSkillPrompt(state.skillPromptEditor);
-  });
-
-  root.querySelector('[data-action="reset-skill-prompt"]')?.addEventListener('click', () => {
-    state.skillPromptEditor = state.skillPromptDefault;
-    void saveSkillPrompt('');
   });
 }
 
