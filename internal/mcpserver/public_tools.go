@@ -355,9 +355,12 @@ func (s *Server) handleDreamsRoutine(ctx context.Context, req *mcp.CallToolReque
 		if id == "" {
 			id = strings.TrimSpace(in.ID)
 		}
-		_, out, err := s.handleJobStatus(ctx, req, JobIDInput{ID: id})
+		res, out, err := s.handleJobStatus(ctx, req, JobIDInput{ID: id})
 		if err != nil {
 			return nil, DreamsRoutineOutput{}, err
+		}
+		if res != nil && res.IsError {
+			return res, DreamsRoutineOutput{Action: action, Job: &out}, nil
 		}
 		return nil, DreamsRoutineOutput{Action: action, Job: &out}, nil
 
@@ -366,9 +369,12 @@ func (s *Server) handleDreamsRoutine(ctx context.Context, req *mcp.CallToolReque
 		if id == "" {
 			id = strings.TrimSpace(in.ID)
 		}
-		_, out, err := s.handleCancelJob(ctx, req, JobIDInput{ID: id})
+		res, out, err := s.handleCancelJob(ctx, req, JobIDInput{ID: id})
 		if err != nil {
 			return nil, DreamsRoutineOutput{}, err
+		}
+		if res != nil && res.IsError {
+			return res, DreamsRoutineOutput{Action: action, Job: &out}, nil
 		}
 		return nil, DreamsRoutineOutput{Action: action, Job: &out}, nil
 

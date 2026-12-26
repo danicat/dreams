@@ -503,65 +503,95 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
                 detail: "App AI authentication is not configured.",
               },
             });
-          } else if (name === "app_get_app_config") {
-            reply(source, msg.id, FIXTURE.appConfig);
-          } else if (name === "app_get_routine") {
-            reply(source, msg.id, {
-              pipeline: FIXTURE.pipeline,
-              default_prompts: {},
-            });
-          } else if (name === "app_list_jobs") {
-            reply(source, msg.id, { jobs: [] });
-          } else if (name === "app_list_memory") {
-            const kind = args.kind || "insights";
-            reply(source, msg.id, { cards: FIXTURE[kind] || [] });
-          } else if (name === "app_get_memory_graph") {
-            window.__graphToolCalls += 1;
-            reply(source, msg.id, FIXTURE.memoryGraph);
-          } else if (name === "app_get_stats") {
-            reply(source, msg.id, FIXTURE.stats);
-          } else if (name === "app_read_card") {
-            const detail = FIXTURE.cardDetails[args.rel_path] || {
-              rel_path: args.rel_path,
-              title: args.rel_path,
-              body: "Card body",
-              raw: "Card body",
-            };
-            reply(source, msg.id, detail);
-          } else if (name === "app_save_settings") {
-            if (typeof args.default_model === "string" && args.default_model.trim()) {
-              FIXTURE.appConfig.config.default_model = args.default_model.trim();
-            }
-            if (typeof args.theme_preference === "string") {
-              FIXTURE.appConfig.theme_preference = args.theme_preference;
-            }
-            reply(source, msg.id, FIXTURE.appConfig);
-          } else if (name === "app_test_model") {
-            const model = typeof args.model === "string" ? args.model.trim() : "";
-            if (!model || model === "nonexistent-model-404") {
-              source.postMessage({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  isError: true,
-                  content: [
-                    {
-                      type: "text",
-                      text: \`Model "\${model || "(empty)"}" not found (404). Verify the model ID and permissions.\`,
-                    },
-                  ],
-                },
-              }, "*");
+          } else if (name === "dreams_config") {
+            const action = args.action;
+            if (action === "get") {
+              reply(source, msg.id, { action, config: FIXTURE.appConfig });
+            } else if (action === "save") {
+              if (typeof args.default_model === "string" && args.default_model.trim()) {
+                FIXTURE.appConfig.config.default_model = args.default_model.trim();
+              }
+              if (typeof args.theme_preference === "string") {
+                FIXTURE.appConfig.theme_preference = args.theme_preference;
+              }
+              reply(source, msg.id, { action, config: FIXTURE.appConfig });
+            } else if (action === "list_models") {
+              reply(source, msg.id, { action, models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] } });
+            } else if (action === "test_model") {
+              const model = typeof args.model === "string" ? args.model.trim() : "";
+              if (!model || model === "nonexistent-model-404") {
+                source.postMessage({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: \`Model "\${model || "(empty)"}" not found (404). Verify the model ID and permissions.\`,
+                      },
+                    ],
+                  },
+                }, "*");
+              } else {
+                reply(source, msg.id, {
+                  action,
+                  test_model: {
+                    ok: true,
+                    model,
+                    latency_ms: 42,
+                    message: \`Model "\${model}" is accessible via Gemini Enterprise\`,
+                  },
+                });
+              }
             } else {
+              reply(source, msg.id, { action });
+            }
+          } else if (name === "dreams_routine") {
+            const action = args.action;
+            if (action === "get") {
               reply(source, msg.id, {
-                ok: true,
-                model,
-                latency_ms: 42,
-                message: \`Model "\${model}" is accessible via Gemini Enterprise\`,
+                action,
+                routine: {
+                  pipeline: FIXTURE.pipeline,
+                  default_prompts: {},
+                },
               });
+            } else if (action === "jobs") {
+              reply(source, msg.id, { action, jobs: { jobs: [] } });
+            } else {
+              reply(source, msg.id, { action });
+            }
+          } else if (name === "dreams_memory") {
+            const action = args.action;
+            if (action === "list") {
+              const kind = args.kind || "insights";
+              reply(source, msg.id, { action, list: { cards: FIXTURE[kind] || [] } });
+            } else if (action === "graph") {
+              window.__graphToolCalls += 1;
+              reply(source, msg.id, { action, graph: FIXTURE.memoryGraph });
+            } else if (action === "stats") {
+              reply(source, msg.id, { action, stats: FIXTURE.stats });
+            } else if (action === "read") {
+              const detail = FIXTURE.cardDetails[args.rel_path] || {
+                rel_path: args.rel_path,
+                title: args.rel_path,
+                body: "Card body",
+                raw: "Card body",
+              };
+              reply(source, msg.id, { action, card: detail });
+            } else {
+              reply(source, msg.id, { action });
             }
           } else {
-            reply(source, msg.id, {});
+            source.postMessage({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                isError: true,
+                content: [{ type: "text", text: \`Unexpected retired or unknown tool call: \${name}\` }],
+              },
+            }, "*");
           }
         }
       });
@@ -693,7 +723,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           // Verify Insights never renders Tree/Cosmos controls or fetches graph data
           assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Insights must NOT render Tree/Cosmos view switcher");
           assert.equal(await frame.locator("#dr-graph-host").count(), 0);
-          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Insights must NOT call app_get_memory_graph");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Insights must NOT call dreams_memory(graph)");
 
           await frame.locator('button[data-action="tab-episodes"]').click();
           await frame.locator('.dr-list-item[data-rel="episodes/2026-12-19-shadow-dialog-audit.md"]').waitFor({
@@ -702,7 +732,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           });
           assert.equal(await frame.locator(".dr-list-item .dr-freshness").count(), 2);
           assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Episodes must NOT render Tree/Cosmos view switcher");
-          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Episodes must NOT call app_get_memory_graph");
+          assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Episodes must NOT call dreams_memory(graph)");
 
           const appFrame = page.frame({ url: /\/app\.html$/ });
           assert.ok(appFrame, "Expected #app-frame iframe");
@@ -723,10 +753,10 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           assert.equal(await page.evaluate(() => window.__graphToolCalls), 0, "Atlas List view must NOT fetch graph eagerly");
 
           // Demand-load Tree on Atlas
-          await frame.locator('[data-action="view-mode"][data-mode="garden"]').click();
+          await frame.locator('[data-action="view-mode"][data-mode="tree"]').click();
           await frame.locator("#dr-graph-host.is-tree svg.dr-graph-svg").waitFor({ state: "visible", timeout: 5000 });
           const callsAfterTree = await page.evaluate(() => window.__graphToolCalls);
-          assert.equal(callsAfterTree, 1, "Clicking Tree on Atlas should fetch app_get_memory_graph once");
+          assert.equal(callsAfterTree, 1, "Clicking Tree on Atlas should fetch dreams_memory(graph) once");
           if (SCREENSHOTS_DIR) {
             await page.screenshot({
               path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-atlas-tree.png`),
@@ -868,7 +898,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
 
           // 7. Atlas Tree view uses opaque HUD surfaces (alpha === 1) in both Light and Dark mode
           await frame.locator('button[data-action="tab-atlas"]').click();
-          await frame.locator('button[data-action="view-mode"][data-mode="garden"]').click();
+          await frame.locator('button[data-action="view-mode"][data-mode="tree"]').click();
           await frame.locator(".dr-graph-tree .dr-graph-hud-left").waitFor({ state: "visible", timeout: 5000 });
           const leftHudBg = await frame
             .locator(".dr-graph-tree .dr-graph-hud-left")
@@ -939,69 +969,88 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             detail: "Gemini Enterprise configured",
           },
         },
-        app_get_app_config: {
-          ok: true,
-          auth: { configured: true, backend: "gemini_enterprise" },
-          okf_dir: "/tmp/dreams",
-          brain_dir: "/tmp/brain",
-          brain_dir_exists: true,
-          manifest_exists: true,
-          schedule_configured: true,
-          schedule_hour: 3,
-          schedule_minute: 0,
-          schedule_status: "configured (com.antigravity.dreams.plist)",
-          schedule_backend: "launchd",
-          schedule_healthy: true,
-          schedule_needs_repair: false,
-          schedule_exit_code: 0,
-          schedule_health_detail: "Healthy",
-          theme_preference: "system",
-          settings_path: "/tmp/dreams/settings.json",
-          config: {
-            default_model: "gemini-4-neon",
-            nap_model: "gemini-4-hydrogen",
-            projects_dir: "/tmp/projects",
-          },
-        },
-        app_save_settings: (args) => ({
-          ok: true,
-          auth: { configured: true, backend: "gemini_enterprise" },
-          okf_dir: "/tmp/dreams",
-          manifest_exists: true,
-          theme_preference: typeof args?.theme_preference === "string" ? args.theme_preference : "system",
-          config: {
-            default_model: "gemini-4-neon",
-            nap_model: "gemini-4-hydrogen",
-            projects_dir: "/tmp/projects",
-          },
-        }),
-        app_list_memory: {
-          cards: [
-            {
-              slug: "theme-isolation",
-              kind: "insights",
-              origin: "internal",
-              rel_path: "insights/theme-isolation.md",
-              title: "Theme Override Isolation",
-              description: "Strip host inline CSS variables whenever explicit Light or Dark mode is selected.",
-              score: 120,
-              territories: ["dreams"],
-              updated_at: new Date().toISOString(),
+        dreams_config: (args) => {
+          const action = args?.action;
+          const baseConfig = {
+            ok: true,
+            auth: { configured: true, backend: "gemini_enterprise" },
+            okf_dir: "/tmp/dreams",
+            brain_dir: "/tmp/brain",
+            brain_dir_exists: true,
+            manifest_exists: true,
+            schedule_configured: true,
+            schedule_hour: 3,
+            schedule_minute: 0,
+            schedule_status: "configured (com.antigravity.dreams.plist)",
+            schedule_backend: "launchd",
+            schedule_healthy: true,
+            schedule_needs_repair: false,
+            schedule_exit_code: 0,
+            schedule_health_detail: "Healthy",
+            theme_preference: typeof args?.theme_preference === "string" ? args.theme_preference : "system",
+            settings_path: "/tmp/dreams/settings.json",
+            config: {
+              default_model: "gemini-4-neon",
+              nap_model: "gemini-4-hydrogen",
+              projects_dir: "/tmp/projects",
             },
-          ],
-          total: 1,
+          };
+          if (action === "get" || action === "save") {
+            return { action, config: baseConfig };
+          }
+          if (action === "list_models") {
+            return { action, models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] } };
+          }
+          return { action };
         },
-        app_get_stats: {
-          window_days: 30,
-          impressions: { total: 40, unique_sessions: 12 },
-          reads: { total: 14, root: 12, subagent: 2, unique_sessions: 10, pull_rate: 0.35, by_layer: [] },
-          top_cards: [{ card_path: "insights/theme-isolation.md", reads: 6, sessions: 5 }],
-          unpulled_cards: [],
-          recall: { total: 4, misses: 0 },
+        dreams_memory: (args) => {
+          const action = args?.action;
+          if (action === "list") {
+            return {
+              action,
+              list: {
+                cards: [
+                  {
+                    slug: "theme-isolation",
+                    kind: "insights",
+                    origin: "internal",
+                    rel_path: "insights/theme-isolation.md",
+                    title: "Theme Override Isolation",
+                    description: "Strip host inline CSS variables whenever explicit Light or Dark mode is selected.",
+                    score: 120,
+                    territories: ["dreams"],
+                    updated_at: new Date().toISOString(),
+                  },
+                ],
+                total: 1,
+              },
+            };
+          }
+          if (action === "stats") {
+            return {
+              action,
+              stats: {
+                window_days: 30,
+                impressions: { total: 40, unique_sessions: 12 },
+                reads: { total: 14, root: 12, subagent: 2, unique_sessions: 10, pull_rate: 0.35, by_layer: [] },
+                top_cards: [{ card_path: "insights/theme-isolation.md", reads: 6, sessions: 5 }],
+                unpulled_cards: [],
+                recall: { total: 4, misses: 0 },
+              },
+            };
+          }
+          return { action };
         },
-        app_list_models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] },
-        app_get_routine: { pipeline: { version: 1, steps: [] }, run_state: { status: "idle" }, default_prompts: {} },
-        app_list_jobs: { jobs: [] },
+        dreams_routine: (args) => {
+          const action = args?.action;
+          if (action === "get") {
+            return { action, routine: { pipeline: { version: 1, steps: [] }, run_state: { status: "idle" }, default_prompts: {} } };
+          }
+          if (action === "jobs") {
+            return { action, jobs: { jobs: [] } };
+          }
+          return { action };
+        },
       },
     };
 

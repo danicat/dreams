@@ -527,7 +527,7 @@ type ListModelsOutput struct {
 	Error        string          `json:"error,omitempty"`
 }
 
-// TestModelInput configures the app_test_model live verification tool.
+// TestModelInput configures the dreams_config test_model live verification action.
 type TestModelInput struct {
 	Model string `json:"model" jsonschema:"Exact Gemini model ID to test with zero fallback"`
 }
@@ -608,127 +608,6 @@ func (s *Server) registerTools() error {
 
 	// 3. Layer 1 Auth tools via mcp-app-kit/auth (app_get_settings, app_configure_enterprise_auth, app_refresh_auth)
 	auth.RegisterAuthTools(s.mcpSrv, s.authStore)
-
-	// 4. App-only tools (hidden from model via visibility: ["app"])
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_get_app_config",
-		Title:       "Get Dreams App Config",
-		Description: "Return non-secret runtime diagnostics, schedule status, and app preferences from config.json.",
-	}, s.handleGetAppConfig)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_get_routine",
-		Title:       "Get Dreams Routine",
-		Description: "Load pipeline.json routine configuration and current run state.",
-	}, s.handleGetRoutine)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_save_routine",
-		Title:       "Save Dreams Routine",
-		Description: "Validate and save pipeline.json routine configuration atomically.",
-	}, s.handleSaveRoutine)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_run_step",
-		Title:       "Run Dreams Step",
-		Description: "Launch a Dreams pipeline step (or all) asynchronously.",
-	}, s.handleRunStep)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_list_jobs",
-		Title:       "List Background Jobs",
-		Description: "Return log-free summaries of all tracked background jobs ordered newest first.",
-	}, s.handleListJobs)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_job_status",
-		Title:       "Background Job Status",
-		Description: "Return live state and full bounded logs for a specific background job.",
-	}, s.handleJobStatus)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_cancel_job",
-		Title:       "Cancel Background Job",
-		Description: "Cancel a running background job by ID.",
-	}, s.handleCancelJob)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_list_memory",
-		Title:       "List Memory Cards",
-		Description: "List OKF memory cards across atlas, insights, graveyard, and episodes.",
-	}, s.handleListMemory)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_read_card",
-		Title:       "Read Memory Card",
-		Description: "Read a single OKF Markdown card by bundle-relative path.",
-	}, s.handleReadCard)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_revive_card",
-		Title:       "Revive Graveyard Card",
-		Description: "Revive a retired card from graveyard/ back to its original layer (default insights/).",
-	}, s.handleReviveCard)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_get_stats",
-		Title:       "Get Telemetry Stats",
-		Description: "Return Dreams telemetry summary and pull-rate report.",
-	}, s.handleGetStats)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_set_schedule",
-		Title:       "Set Dreams Nightly Schedule",
-		Description: "Install or remove the nightly OS schedule (launchd on macOS, crontab on Linux).",
-	}, s.handleSetSchedule)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_save_settings",
-		Title:       "Save Dreams Settings",
-		Description: "Save non-secret model and app preferences to config.json (0600) and hot-reload the live engine.",
-	}, s.handleSaveSettings)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_delete_card",
-		Title:       "Delete Memory Card",
-		Description: "Move an active memory card to graveyard/ or permanently delete a card in graveyard/.",
-	}, s.handleDeleteCard)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_delete_all",
-		Title:       "Delete All Cards in Layer",
-		Description: "Move all cards in an active layer (or all) to graveyard/, or permanently empty graveyard/.",
-	}, s.handleDeleteAll)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_list_models",
-		Title:       "List Available Gemini Models",
-		Description: "Query the live Gemini Models API for available models matching a family prefix (cached 10 minutes).",
-	}, s.handleListModels)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_test_model",
-		Title:       "Test App AI Model",
-		Description: "Verify that the exact requested Gemini model ID is accessible with current App AI credentials (zero fallback).",
-	}, s.handleTestModel)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_dig_deeper",
-		Title:       "Dig Deeper on Card",
-		Description: "Run a web-grounded deep-dive investigation anchored on any memory card and write a cited insight.",
-	}, s.handleDigDeeper)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_combine_cards",
-		Title:       "Combine Insight Cards",
-		Description: "Synthesize two or more insight cards into one unified insight card and move absorbed originals to graveyard/.",
-	}, s.handleCombineCards)
-
-	mcpui.AddAppTool(s.mcpSrv, &mcp.Tool{
-		Name:        "app_get_memory_graph",
-		Title:       "Get Memory Graph",
-		Description: "Return structured Memory Graph data (projects, episodes, insights, graveyard) for Tree and Cosmos views.",
-	}, s.handleGetMemoryGraph)
 
 	return nil
 }
@@ -1738,7 +1617,7 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 	}, nil
 }
 
-// CombineCardsInput configures the app_combine_cards tool.
+// CombineCardsInput configures the dreams_research combine action.
 type CombineCardsInput struct {
 	RelPaths      []string `json:"rel_paths" jsonschema:"Two or more bundle-relative insight paths (e.g. [\"insights/a.md\", \"insights/b.md\"])"`
 	Guidance      string   `json:"guidance,omitempty" jsonschema:"Optional user instructions for how to frame or focus the combined insight"`

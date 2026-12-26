@@ -342,11 +342,11 @@ function renderBotanicalLeaf(leaf: LeafPlacement, linksAttr: string): string {
   </g>`;
 }
 
-export function renderGardenGraph(rawData: MemoryGraphData): string {
+export function renderTreeGraph(rawData: MemoryGraphData): string {
   const data = normalizeMemoryGraph(rawData);
   const linkIndex = buildGraphLinkIndex(data);
 
-  // Dynamically scale SVG world coordinate space with project & episode count so large gardens breathe spaciously!
+  // Dynamically scale SVG world coordinate space with project & episode count so large trees breathe spaciously!
   const projCount = data.projects.length;
   const epCountTotal = data.episodes.length;
   const scaleFactor =

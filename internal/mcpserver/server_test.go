@@ -205,25 +205,23 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 		"dreams_routine":  true,
 		"dreams_config":   true,
 	}
-	removedSkillTools := map[string]bool{
-		"dreams_skills":           true,
-		"app_preview_skill":       true,
-		"app_list_skill_drafts":   true,
-		"app_discard_skill_draft": true,
-		"app_mark_skill_promoted": true,
-	}
 	expectedAuthAppOnly := map[string]bool{
 		"app_get_settings":              false,
 		"app_configure_enterprise_auth": false,
 		"app_refresh_auth":              false,
 	}
 
+	if len(toolsRes.Tools) != len(expectedPublic)+len(expectedAuthAppOnly) {
+		var names []string
+		for _, tool := range toolsRes.Tools {
+			names = append(names, tool.Name)
+		}
+		t.Fatalf("registered tools = %d (%v), want strictly 8 (open_dreams + 4 dreams_* + 3 auth app_*)", len(toolsRes.Tools), names)
+	}
+
 	var modelVisible []string
 	appOnlyCount := 0
 	for _, tool := range toolsRes.Tools {
-		if removedSkillTools[tool.Name] {
-			t.Errorf("removed skill tool %q must not be registered", tool.Name)
-		}
 		uiMeta, _ := tool.Meta["ui"].(map[string]any)
 		if tool.Name == "open_dreams" {
 			modelVisible = append(modelVisible, tool.Name)
@@ -271,8 +269,8 @@ func TestToolMetadataAndUIResource(t *testing.T) {
 			t.Errorf("credential tool %q must be registered with visibility [\"app\"]", authTool)
 		}
 	}
-	if appOnlyCount == 0 || appOnlyCount != len(toolsRes.Tools)-len(expectedPublic) {
-		t.Errorf("app-only tool count = %d out of %d total tools, want %d", appOnlyCount, len(toolsRes.Tools), len(toolsRes.Tools)-len(expectedPublic))
+	if appOnlyCount != len(expectedAuthAppOnly) {
+		t.Errorf("app-only tool count = %d out of %d total tools, want strictly %d auth-only tools", appOnlyCount, len(toolsRes.Tools), len(expectedAuthAppOnly))
 	}
 
 	// Read embedded UI resource.
@@ -365,72 +363,72 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("open_dreams leaked debug init_caps: %s", string(openRaw))
 	}
 
-	// 2. app_get_routine + app_save_routine (canonical "pipeline" key, no legacy "routine" alias).
-	getRout, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_routine", Arguments: map[string]any{}})
+	// 2. dreams_routine get + save (canonical "pipeline" key).
+	getRout, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_routine", Arguments: map[string]any{"action": "get"}})
 	if err != nil || getRout.IsError {
-		t.Fatalf("app_get_routine failed: err=%v res=%+v", err, getRout)
+		t.Fatalf("dreams_routine(get) failed: err=%v res=%+v", err, getRout)
 	}
-	if getRoutRaw, _ := json.Marshal(getRout.StructuredContent); !strings.Contains(string(getRoutRaw), `"pipeline":`) || strings.Contains(string(getRoutRaw), `"routine":`) {
-		t.Fatalf("app_get_routine unexpected JSON keys: %s", string(getRoutRaw))
+	if getRoutRaw, _ := json.Marshal(getRout.StructuredContent); !strings.Contains(string(getRoutRaw), `"pipeline":`) {
+		t.Fatalf("dreams_routine(get) unexpected JSON keys: %s", string(getRoutRaw))
 	}
 	cfg := engine.DefaultPipelineConfig()
 	cfg.Steps[0].Enabled = false
 	saveRout, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_save_routine",
-		Arguments: map[string]any{"pipeline": cfg},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "save", "pipeline": cfg},
 	})
 	if err != nil || saveRout.IsError {
-		t.Fatalf("app_save_routine failed: err=%v res=%+v", err, saveRout)
+		t.Fatalf("dreams_routine(save) failed: err=%v res=%+v", err, saveRout)
 	}
 	if saveRoutRaw, _ := json.Marshal(saveRout.StructuredContent); !strings.Contains(string(saveRoutRaw), `"pipeline":`) || strings.Contains(string(saveRoutRaw), `"routine":`) {
-		t.Fatalf("app_save_routine unexpected JSON keys: %s", string(saveRoutRaw))
+		t.Fatalf("dreams_routine(save) unexpected JSON keys: %s", string(saveRoutRaw))
 	}
 
-	// 3. app_list_memory + app_read_card (including raw frontmatter + body) + app_revive_card.
+	// 3. dreams_memory list + read (including raw frontmatter + body) + revive.
 	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_list_memory",
-		Arguments: map[string]any{"kind": "insights"},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "list", "kind": "insights"},
 	})
 	if err != nil || listRes.IsError {
-		t.Fatalf("app_list_memory failed: err=%v res=%+v", err, listRes)
+		t.Fatalf("dreams_memory(list) failed: err=%v res=%+v", err, listRes)
 	}
 	if listRaw, _ := json.Marshal(listRes.StructuredContent); !strings.Contains(string(listRaw), `"rel_path":"insights/clean-writes.md"`) || strings.Contains(string(listRaw), `"path":`) {
-		t.Fatalf("app_list_memory unexpected JSON keys: %s", string(listRaw))
+		t.Fatalf("dreams_memory(list) unexpected JSON keys: %s", string(listRaw))
 	}
 	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_read_card",
-		Arguments: map[string]any{"path": "insights/clean-writes.md"},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "read", "rel_path": "insights/clean-writes.md"},
 	})
 	if err != nil || readRes.IsError {
-		t.Fatalf("app_read_card failed: err=%v res=%+v", err, readRes)
+		t.Fatalf("dreams_memory(read) failed: err=%v res=%+v", err, readRes)
 	}
 	readRaw, _ := json.Marshal(readRes.StructuredContent)
-	var readOut mcpserver.ReadCardOutput
-	if err := json.Unmarshal(readRaw, &readOut); err != nil {
-		t.Fatalf("unmarshal app_read_card output: %v", err)
+	var readEnv mcpserver.DreamsMemoryOutput
+	if err := json.Unmarshal(readRaw, &readEnv); err != nil || readEnv.Card == nil {
+		t.Fatalf("unmarshal dreams_memory(read) output: %v (raw=%s)", err, string(readRaw))
 	}
-	if !strings.HasPrefix(readOut.Raw, "---\n") || !strings.Contains(readOut.Raw, "title: Clean Writes") || !strings.Contains(readOut.Raw, "# Clean Writes") {
-		t.Fatalf("app_read_card raw missing frontmatter or body: %q", readOut.Raw)
+	if !strings.HasPrefix(readEnv.Card.Raw, "---\n") || !strings.Contains(readEnv.Card.Raw, "title: Clean Writes") || !strings.Contains(readEnv.Card.Raw, "# Clean Writes") {
+		t.Fatalf("dreams_memory(read) raw missing frontmatter or body: %q", readEnv.Card.Raw)
 	}
 
 	revRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_revive_card",
-		Arguments: map[string]any{"slug": "old-pattern"},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "revive", "slug": "old-pattern"},
 	})
 	if err != nil || revRes.IsError {
-		t.Fatalf("app_revive_card failed: err=%v res=%+v", err, revRes)
+		t.Fatalf("dreams_memory(revive) failed: err=%v res=%+v", err, revRes)
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "insights", "old-pattern.md")); err != nil {
 		t.Fatalf("revived insight missing: %v", err)
 	}
 
-	// 4. app_get_stats + app_get_settings + app_get_app_config
+	// 4. dreams_memory stats + app_get_settings + dreams_config get
 	statsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_get_stats",
-		Arguments: map[string]any{"days": 30, "harvest": false},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "stats", "days": 30, "harvest": false},
 	})
 	if err != nil || statsRes.IsError {
-		t.Fatalf("app_get_stats failed: err=%v res=%+v", err, statsRes)
+		t.Fatalf("dreams_memory(stats) failed: err=%v res=%+v", err, statsRes)
 	}
 
 	settingsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -445,11 +443,11 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	}
 
 	cfgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_get_app_config",
-		Arguments: map[string]any{},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "get"},
 	})
 	if err != nil || cfgRes.IsError {
-		t.Fatalf("app_get_app_config failed: err=%v res=%+v", err, cfgRes)
+		t.Fatalf("dreams_config(get) failed: err=%v res=%+v", err, cfgRes)
 	}
 	if cfgRaw, _ := json.Marshal(cfgRes.StructuredContent); !strings.Contains(string(cfgRaw), `"schedule_backend":`) ||
 		!strings.Contains(string(cfgRaw), `"config":`) ||
@@ -457,48 +455,49 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		strings.Contains(string(cfgRaw), `"root_sessions":`) ||
 		strings.Contains(string(cfgRaw), `"manifest_present":`) ||
 		strings.Contains(string(cfgRaw), `"has_manifest":`) {
-		t.Fatalf("app_get_app_config unexpected JSON keys: %s", string(cfgRaw))
+		t.Fatalf("dreams_config(get) unexpected JSON keys: %s", string(cfgRaw))
 	}
 
-	// 5. app_run_step (dry-run map) + app_list_jobs + app_job_status + app_cancel_job
+	// 5. dreams_routine run (dry-run map) + jobs + job_status + cancel
 	runRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_run_step",
-		Arguments: map[string]any{"step": "map", "dry_run": true},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "run", "step": "map", "dry_run": true},
 	})
 	if err != nil || runRes.IsError {
-		t.Fatalf("app_run_step failed: err=%v res=%+v", err, runRes)
+		t.Fatalf("dreams_routine(run) failed: err=%v res=%+v", err, runRes)
 	}
-	var runOut mcpserver.RunStepOutput
+	var runEnv mcpserver.DreamsRoutineOutput
 	runRaw, _ := json.Marshal(runRes.StructuredContent)
-	if err := json.Unmarshal(runRaw, &runOut); err != nil {
-		t.Fatalf("unmarshal app_run_step output: %v", err)
+	if err := json.Unmarshal(runRaw, &runEnv); err != nil || runEnv.Run == nil {
+		t.Fatalf("unmarshal dreams_routine(run) output: %v (raw=%s)", err, string(runRaw))
 	}
+	runOut := *runEnv.Run
 	if runOut.RunID == "" || runOut.Job == nil || runOut.Job.ID != runOut.RunID {
-		t.Fatalf("expected run_id and job snapshot in app_run_step output, got: %s", string(runRaw))
+		t.Fatalf("expected run_id and job snapshot in dreams_routine(run) output, got: %s", string(runRaw))
 	}
 	if runOut.Message != "Starting map" || runOut.StartedAt == "" || runOut.Job.Stage != "map" || runOut.Job.Meta["message"] != "Starting map" {
 		t.Fatalf("expected synchronous message/started_at/stage/meta on frame 0, got: %s", string(runRaw))
 	}
 
-	// Poll via app_job_status until completed (should finish almost instantly).
+	// Poll via dreams_routine(job_status) until completed (should finish almost instantly).
 	pollJob := func(jobID string) jobs.Snapshot {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-				Name:      "app_job_status",
-				Arguments: map[string]any{"id": jobID},
+				Name:      "dreams_routine",
+				Arguments: map[string]any{"action": "job_status", "job_id": jobID},
 			})
 			if err != nil || stRes.IsError {
-				t.Fatalf("app_job_status(%s) failed: err=%v res=%+v", jobID, err, stRes)
+				t.Fatalf("dreams_routine(job_status, %s) failed: err=%v res=%+v", jobID, err, stRes)
 			}
-			var snap jobs.Snapshot
+			var env mcpserver.DreamsRoutineOutput
 			raw, _ := json.Marshal(stRes.StructuredContent)
-			if err := json.Unmarshal(raw, &snap); err != nil {
-				t.Fatalf("unmarshal app_job_status(%s): %v", jobID, err)
+			if err := json.Unmarshal(raw, &env); err != nil || env.Job == nil {
+				t.Fatalf("unmarshal dreams_routine(job_status, %s): %v (raw=%s)", jobID, err, string(raw))
 			}
-			if snap.State != jobs.StateRunning {
-				return snap
+			if env.Job.State != jobs.StateRunning {
+				return *env.Job
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
@@ -508,134 +507,135 @@ func TestAppToolsEndToEnd(t *testing.T) {
 
 	jobSnap := pollJob(runOut.RunID)
 	if jobSnap.State != jobs.StateSucceeded || len(jobSnap.Logs) == 0 {
-		t.Fatalf("expected succeeded job with logs from app_job_status, got: %+v", jobSnap)
+		t.Fatalf("expected succeeded job with logs from dreams_routine(job_status), got: %+v", jobSnap)
 	}
 
-	// app_list_jobs returns log-free summaries (Logs == nil).
-	listJobsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_jobs", Arguments: map[string]any{}})
+	// dreams_routine(jobs) returns log-free summaries (Logs == nil).
+	listJobsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_routine", Arguments: map[string]any{"action": "jobs"}})
 	if err != nil || listJobsRes.IsError {
-		t.Fatalf("app_list_jobs failed: err=%v res=%+v", err, listJobsRes)
+		t.Fatalf("dreams_routine(jobs) failed: err=%v res=%+v", err, listJobsRes)
 	}
-	var listJobsOut mcpserver.ListJobsOutput
+	var listJobsEnv mcpserver.DreamsRoutineOutput
 	ljRaw, _ := json.Marshal(listJobsRes.StructuredContent)
-	if err := json.Unmarshal(ljRaw, &listJobsOut); err != nil {
-		t.Fatalf("unmarshal app_list_jobs: %v", err)
+	if err := json.Unmarshal(ljRaw, &listJobsEnv); err != nil || listJobsEnv.Jobs == nil {
+		t.Fatalf("unmarshal dreams_routine(jobs): %v (raw=%s)", err, string(ljRaw))
 	}
+	listJobsOut := *listJobsEnv.Jobs
 	if len(listJobsOut.Jobs) == 0 || listJobsOut.Jobs[0].ID != runOut.RunID {
-		t.Fatalf("expected job %q in app_list_jobs, got %+v", runOut.RunID, listJobsOut.Jobs)
+		t.Fatalf("expected job %q in dreams_routine(jobs), got %+v", runOut.RunID, listJobsOut.Jobs)
 	}
 	if listJobsOut.Jobs[0].Logs != nil {
-		t.Fatalf("expected app_list_jobs summaries to have Logs == nil, got %d log entries", len(listJobsOut.Jobs[0].Logs))
+		t.Fatalf("expected dreams_routine(jobs) summaries to have Logs == nil, got %d log entries", len(listJobsOut.Jobs[0].Logs))
 	}
 
-	// app_job_status and app_cancel_job return IsError on unknown job ID.
+	// dreams_routine job_status and cancel return IsError on unknown job ID.
 	missingJobRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_job_status",
-		Arguments: map[string]any{"id": "job-does-not-exist"},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "job_status", "job_id": "job-does-not-exist"},
 	})
 	if err != nil || missingJobRes == nil || !missingJobRes.IsError {
-		t.Fatalf("expected IsError for unknown job id in app_job_status, got err=%v res=%+v", err, missingJobRes)
+		t.Fatalf("expected IsError for unknown job id in dreams_routine(job_status), got err=%v res=%+v", err, missingJobRes)
 	}
 	cancelUnknownRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_cancel_job",
-		Arguments: map[string]any{"id": "job-does-not-exist"},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "cancel", "job_id": "job-does-not-exist"},
 	})
 	if err != nil || cancelUnknownRes == nil || !cancelUnknownRes.IsError {
-		t.Fatalf("expected IsError for unknown job id in app_cancel_job, got err=%v res=%+v", err, cancelUnknownRes)
+		t.Fatalf("expected IsError for unknown job id in dreams_routine(cancel), got err=%v res=%+v", err, cancelUnknownRes)
 	}
 
-	// app_cancel_job on a finished job returns its final snapshot without error.
+	// dreams_routine(cancel) on a finished job returns its final snapshot without error.
 	cancelJobRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_cancel_job",
-		Arguments: map[string]any{"id": runOut.RunID},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "cancel", "job_id": runOut.RunID},
 	})
 	if err != nil || cancelJobRes.IsError {
-		t.Fatalf("app_cancel_job on finished job failed: err=%v res=%+v", err, cancelJobRes)
+		t.Fatalf("dreams_routine(cancel) on finished job failed: err=%v res=%+v", err, cancelJobRes)
 	}
 
-	// 6. app_run_step with step="nap" (dry-run)
+	// 6. dreams_routine run with step="nap" (dry-run)
 	napRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_run_step",
-		Arguments: map[string]any{"step": "nap", "dry_run": true},
+		Name:      "dreams_routine",
+		Arguments: map[string]any{"action": "run", "step": "nap", "dry_run": true},
 	})
 	if err != nil || napRes.IsError {
-		t.Fatalf("app_run_step(nap) failed: err=%v res=%+v", err, napRes)
+		t.Fatalf("dreams_routine(run nap) failed: err=%v res=%+v", err, napRes)
 	}
-	var napOut mcpserver.RunStepOutput
+	var napEnv mcpserver.DreamsRoutineOutput
 	napRaw, _ := json.Marshal(napRes.StructuredContent)
-	if err := json.Unmarshal(napRaw, &napOut); err != nil {
-		t.Fatalf("unmarshal app_run_step(nap): %v", err)
+	if err := json.Unmarshal(napRaw, &napEnv); err != nil || napEnv.Run == nil {
+		t.Fatalf("unmarshal dreams_routine(run nap): %v (raw=%s)", err, string(napRaw))
 	}
-	napSnap := pollJob(napOut.RunID)
+	napSnap := pollJob(napEnv.Run.RunID)
 	if napSnap.State != jobs.StateSucceeded {
 		t.Fatalf("expected nap job to succeed, got: %+v", napSnap)
 	}
 
-	// 7. app_set_schedule enable and disable (canonical schedule_configured key, no legacy configured alias).
+	// 7. dreams_config set_schedule enable and disable (canonical schedule_configured key, no legacy configured alias).
 	schedOn, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_set_schedule",
-		Arguments: map[string]any{"enabled": true, "hour": 3, "minute": 30},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "set_schedule", "schedule_enabled": true, "hour": 3, "minute": 30},
 	})
 	if err != nil || schedOn.IsError {
-		t.Fatalf("app_set_schedule(enable) failed: err=%v res=%+v", err, schedOn)
+		t.Fatalf("dreams_config(set_schedule enable) failed: err=%v res=%+v", err, schedOn)
 	}
 	if schedRaw, _ := json.Marshal(schedOn.StructuredContent); !strings.Contains(string(schedRaw), `"schedule_configured":true`) ||
 		!strings.Contains(string(schedRaw), `"schedule_needs_repair":false`) ||
 		!strings.Contains(string(schedRaw), `"schedule_exit_code":0`) ||
 		strings.Contains(string(schedRaw), `"configured":`) {
-		t.Fatalf("app_set_schedule unexpected JSON keys: %s", string(schedRaw))
+		t.Fatalf("dreams_config(set_schedule) unexpected JSON keys: %s", string(schedRaw))
 	}
 	schedOff, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_set_schedule",
-		Arguments: map[string]any{"enabled": false},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "set_schedule", "schedule_enabled": false},
 	})
 	if err != nil || schedOff.IsError {
-		t.Fatalf("app_set_schedule(disable) failed: err=%v res=%+v", err, schedOff)
+		t.Fatalf("dreams_config(set_schedule disable) failed: err=%v res=%+v", err, schedOff)
 	}
 
-	// 8. app_dig_deeper runs grounded investigation and writes insights/deep-clean-writes.md with live logs.
+	// 8. dreams_research(dig_deeper) runs grounded investigation and writes insights/deep-clean-writes.md with live logs.
 	digRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_dig_deeper",
-		Arguments: map[string]any{"rel_path": "insights/clean-writes.md", "focus": "ext4 durability"},
+		Name:      "dreams_research",
+		Arguments: map[string]any{"action": "dig_deeper", "rel_path": "insights/clean-writes.md", "focus": "ext4 durability"},
 	})
 	if err != nil || digRes.IsError {
-		t.Fatalf("app_dig_deeper failed: err=%v res=%+v", err, digRes)
+		t.Fatalf("dreams_research(dig_deeper) failed: err=%v res=%+v", err, digRes)
 	}
-	var digOut mcpserver.RunStepOutput
+	var digEnv mcpserver.DreamsResearchOutput
 	digRaw, _ := json.Marshal(digRes.StructuredContent)
-	if err := json.Unmarshal(digRaw, &digOut); err != nil {
-		t.Fatalf("unmarshal app_dig_deeper output: %v", err)
+	if err := json.Unmarshal(digRaw, &digEnv); err != nil || digEnv.DigDeeper == nil {
+		t.Fatalf("unmarshal dreams_research(dig_deeper) output: %v (raw=%s)", err, string(digRaw))
 	}
-	digSnap := pollJob(digOut.RunID)
+	digSnap := pollJob(digEnv.DigDeeper.RunID)
 	digStatusRawBytes, _ := json.Marshal(digSnap)
 	digStatusRaw := string(digStatusRawBytes)
 	if digSnap.State != jobs.StateSucceeded || !strings.Contains(digStatusRaw, `"insights/deep-clean-writes.md"`) || len(digSnap.Logs) == 0 {
 		t.Fatalf("unexpected dig_deeper job status: %s", digStatusRaw)
 	}
-	// app_get_routine cold-boot run_state reflects the completed dig_deeper run.
-	routineAfterDig, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_routine", Arguments: map[string]any{}})
+	// dreams_routine(get) cold-boot run_state reflects the completed dig_deeper run.
+	routineAfterDig, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_routine", Arguments: map[string]any{"action": "get"}})
 	if err != nil || routineAfterDig.IsError {
-		t.Fatalf("app_get_routine(after dig) failed: err=%v res=%+v", err, routineAfterDig)
+		t.Fatalf("dreams_routine(get after dig) failed: err=%v res=%+v", err, routineAfterDig)
 	}
-	var routineOut mcpserver.GetRoutineOutput
+	var routineEnv mcpserver.DreamsRoutineOutput
 	routineRaw, _ := json.Marshal(routineAfterDig.StructuredContent)
-	if err := json.Unmarshal(routineRaw, &routineOut); err != nil {
-		t.Fatalf("unmarshal app_get_routine: %v", err)
+	if err := json.Unmarshal(routineRaw, &routineEnv); err != nil || routineEnv.Routine == nil {
+		t.Fatalf("unmarshal dreams_routine(get): %v (raw=%s)", err, string(routineRaw))
 	}
-	if routineOut.RunState.Status != "completed" || routineOut.RunState.ResultPath != "insights/deep-clean-writes.md" {
-		t.Fatalf("expected completed dig_deeper in app_get_routine run_state, got: %+v", routineOut.RunState)
+	if routineEnv.Routine.RunState.Status != "completed" || routineEnv.Routine.RunState.ResultPath != "insights/deep-clean-writes.md" {
+		t.Fatalf("expected completed dig_deeper in dreams_routine(get) run_state, got: %+v", routineEnv.Routine.RunState)
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "insights", "deep-clean-writes.md")); err != nil {
 		t.Fatalf("expected insights/deep-clean-writes.md on disk: %v", err)
 	}
 
-	// 8c. app_list_models (live + cached) and app_get_memory_graph
+	// 8c. dreams_config(list_models) (live + cached) and dreams_memory(graph)
 	modelsRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_list_models",
-		Arguments: map[string]any{},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "list_models"},
 	})
 	if err != nil || modelsRes.IsError {
-		t.Fatalf("app_list_models failed: err=%v res=%+v", err, modelsRes)
+		t.Fatalf("dreams_config(list_models) failed: err=%v res=%+v", err, modelsRes)
 	}
 	modelsRaw, _ := json.Marshal(modelsRes.StructuredContent)
 	if !strings.Contains(string(modelsRaw), `"gemini-4-neon"`) {
@@ -643,30 +643,31 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	}
 
 	graphRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_get_memory_graph",
-		Arguments: map[string]any{},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "graph"},
 	})
 	if err != nil || graphRes.IsError {
-		t.Fatalf("app_get_memory_graph failed: err=%v res=%+v", err, graphRes)
+		t.Fatalf("dreams_memory(graph) failed: err=%v res=%+v", err, graphRes)
 	}
 	graphRaw, _ := json.Marshal(graphRes.StructuredContent)
 	if !strings.Contains(string(graphRaw), `"clean-writes"`) || !strings.Contains(string(graphRaw), `"projects_dir"`) {
 		t.Fatalf("unexpected graph response: %s", string(graphRaw))
 	}
 
-	// 9. app_save_settings persists 0600 config.json and hot-reloads app preferences (Layer 1 auth is strictly host-owned).
+	// 9. dreams_config(save) persists 0600 config.json and hot-reloads app preferences (Layer 1 auth is strictly host-owned).
 	saveSetRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "app_save_settings",
+		Name: "dreams_config",
 		Arguments: map[string]any{
+			"action":        "save",
 			"default_model": "gemini-4-neon",
 		},
 	})
 	if err != nil || saveSetRes.IsError {
-		t.Fatalf("app_save_settings failed: err=%v res=%+v", err, saveSetRes)
+		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, saveSetRes)
 	}
 	rawSettings, _ := json.Marshal(saveSetRes.StructuredContent)
 	if !strings.Contains(string(rawSettings), `"default_model":"gemini-4-neon"`) {
-		t.Fatalf("app_save_settings missing saved default_model: %s", string(rawSettings))
+		t.Fatalf("dreams_config(save) missing saved default_model: %s", string(rawSettings))
 	}
 	cfgInfo, err := os.Stat(filepath.Join(okfDir, "config.json"))
 	if err != nil {
@@ -679,34 +680,34 @@ func TestAppToolsEndToEnd(t *testing.T) {
 	}
 	// Saving non-secret settings must keep the existing LLM client and models cache warm.
 	modelsAfterSave, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_list_models",
-		Arguments: map[string]any{},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "list_models"},
 	})
 	if err != nil || modelsAfterSave.IsError {
-		t.Fatalf("app_list_models after save_settings failed: err=%v res=%+v", err, modelsAfterSave)
+		t.Fatalf("dreams_config(list_models) after save failed: err=%v res=%+v", err, modelsAfterSave)
 	}
 	if mRaw, _ := json.Marshal(modelsAfterSave.StructuredContent); !strings.Contains(string(mRaw), `"cached":true`) {
-		t.Fatalf("expected models cache to stay warm after app_save_settings, got: %s", string(mRaw))
+		t.Fatalf("expected models cache to stay warm after dreams_config(save), got: %s", string(mRaw))
 	}
 
-	// 10. app_delete_card moves active card to graveyard, and app_delete_all empties graveyard permanently.
+	// 10. dreams_memory(delete) moves active card to graveyard, and dreams_memory(delete_all, confirm: true) empties graveyard permanently.
 	delRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_delete_card",
-		Arguments: map[string]any{"rel_path": "insights/clean-writes.md"},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete", "rel_path": "insights/clean-writes.md"},
 	})
 	if err != nil || delRes.IsError {
-		t.Fatalf("app_delete_card failed: err=%v res=%+v", err, delRes)
+		t.Fatalf("dreams_memory(delete) failed: err=%v res=%+v", err, delRes)
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "clean-writes.md")); err != nil {
 		t.Fatalf("expected clean-writes.md in graveyard: %v", err)
 	}
 
 	delAllRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_delete_all",
-		Arguments: map[string]any{"kind": "graveyard"},
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "delete_all", "kind": "graveyard", "confirm": true},
 	})
 	if err != nil || delAllRes.IsError {
-		t.Fatalf("app_delete_all(graveyard) failed: err=%v res=%+v", err, delAllRes)
+		t.Fatalf("dreams_memory(delete_all graveyard) failed: err=%v res=%+v", err, delAllRes)
 	}
 	if _, err := os.Stat(filepath.Join(okfDir, "graveyard", "clean-writes.md")); !os.IsNotExist(err) {
 		t.Fatal("expected graveyard to be permanently emptied")
@@ -854,14 +855,14 @@ func TestServer_AuthSetupTools(t *testing.T) {
 		t.Fatalf("expected live gemini_api auth after refresh, got: %s", string(refRaw))
 	}
 
-	// 7. External on-disk .env edit invalidates app_list_models cache and updates app_get_app_config live.
-	m1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	// 7. External on-disk .env edit invalidates dreams_config(list_models) cache and updates dreams_config(get) live.
+	m1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "list_models"}})
 	if err != nil || m1.IsError {
-		t.Fatalf("app_list_models #1 failed: err=%v res=%+v", err, m1)
+		t.Fatalf("dreams_config(list_models) #1 failed: err=%v res=%+v", err, m1)
 	}
-	m2, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	m2, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "list_models"}})
 	if err != nil || m2.IsError {
-		t.Fatalf("app_list_models #2 failed: err=%v res=%+v", err, m2)
+		t.Fatalf("dreams_config(list_models) #2 failed: err=%v res=%+v", err, m2)
 	}
 	if raw, _ := json.Marshal(m2.StructuredContent); !strings.Contains(string(raw), `"cached":true`) {
 		t.Fatalf("expected cached models on repeat call, got: %s", string(raw))
@@ -869,23 +870,23 @@ func TestServer_AuthSetupTools(t *testing.T) {
 	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=externally-rotated-key\n"), 0o600); err != nil {
 		t.Fatalf("external .env edit: %v", err)
 	}
-	m3, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_models", Arguments: map[string]any{}})
+	m3, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "list_models"}})
 	if err != nil || m3.IsError {
-		t.Fatalf("app_list_models #3 after external edit failed: err=%v res=%+v", err, m3)
+		t.Fatalf("dreams_config(list_models) #3 after external edit failed: err=%v res=%+v", err, m3)
 	}
 	if raw, _ := json.Marshal(m3.StructuredContent); strings.Contains(string(raw), `"cached":true`) {
 		t.Fatalf("expected external .env edit to invalidate models cache, got: %s", string(raw))
 	}
-	// Removing .env externally is picked up immediately by app_get_app_config (via setup.Check).
+	// Removing .env externally is picked up immediately by dreams_config(get) (via setup.Check).
 	if err := os.Remove(envPath); err != nil {
 		t.Fatalf("remove .env: %v", err)
 	}
-	cfgAfterRemove, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	cfgAfterRemove, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "get"}})
 	if err != nil || cfgAfterRemove.IsError {
-		t.Fatalf("app_get_app_config after .env removal failed: err=%v res=%+v", err, cfgAfterRemove)
+		t.Fatalf("dreams_config(get) after .env removal failed: err=%v res=%+v", err, cfgAfterRemove)
 	}
 	if raw, _ := json.Marshal(cfgAfterRemove.StructuredContent); !strings.Contains(string(raw), `"ok":false`) {
-		t.Fatalf("expected app_get_app_config to reflect removed .env immediately, got: %s", string(raw))
+		t.Fatalf("expected dreams_config(get) to reflect removed .env immediately, got: %s", string(raw))
 	}
 }
 
@@ -937,34 +938,14 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		t.Fatalf("open_dreams should succeed without UI capability: err=%v res=%+v", err, openRes)
 	}
 
-	// App-only tools MUST be rejected.
+	// Auth-only app_* tools MUST be rejected without io.modelcontextprotocol/ui capability.
 	appCalls := []struct {
 		name string
 		args map[string]any
 	}{
+		{"app_get_settings", map[string]any{}},
 		{"app_configure_enterprise_auth", map[string]any{"project": "p1"}},
 		{"app_refresh_auth", map[string]any{}},
-		{"app_get_app_config", map[string]any{}},
-		{"app_list_jobs", map[string]any{}},
-		{"app_job_status", map[string]any{"id": "job-1"}},
-		{"app_cancel_job", map[string]any{"id": "job-1"}},
-		{"app_delete_card", map[string]any{"rel_path": "insights/foo.md"}},
-		{"app_delete_all", map[string]any{"kind": "graveyard"}},
-		{"app_set_schedule", map[string]any{"enabled": false}},
-		{"app_save_settings", map[string]any{"default_model": "gemini-4-neon"}},
-		{"app_get_settings", map[string]any{}},
-		{"app_get_routine", map[string]any{}},
-		{"app_save_routine", map[string]any{"routine": engine.DefaultPipelineConfig()}},
-		{"app_run_step", map[string]any{"step": "map", "dry_run": true}},
-		{"app_list_memory", map[string]any{}},
-		{"app_read_card", map[string]any{"path": "insights/foo.md"}},
-		{"app_revive_card", map[string]any{"slug": "foo"}},
-		{"app_get_stats", map[string]any{"harvest": false}},
-		{"app_list_models", map[string]any{}},
-		{"app_test_model", map[string]any{"model": "gemini-4-neon"}},
-		{"app_dig_deeper", map[string]any{"rel_path": "insights/foo.md"}},
-		{"app_combine_cards", map[string]any{"rel_paths": []string{"insights/a.md", "insights/b.md"}}},
-		{"app_get_memory_graph", map[string]any{}},
 	}
 	for _, tc := range appCalls {
 		res, callErr := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
@@ -998,19 +979,19 @@ func TestServer_RejectsAppToolsWithoutUICapability(t *testing.T) {
 		t.Fatalf("expected Experimental io.modelcontextprotocol/ui client to succeed: err=%v res=%+v", err, okRes)
 	}
 
-	// Restricted projects_dir must be rejected by app_save_settings, while worktrees dir is allowed.
+	// Restricted projects_dir must be rejected by dreams_config(save), while worktrees dir is allowed.
 	for _, badDir := range []string{"/etc", "~/.ssh", `C:\Windows`, "/tmp/bad\x00dir"} {
 		badRes, badErr := cs2.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "app_save_settings",
-			Arguments: map[string]any{"projects_dir": badDir},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "save", "projects_dir": badDir},
 		})
 		if badErr == nil && (badRes == nil || !badRes.IsError) {
-			t.Errorf("expected app_save_settings to reject projects_dir=%q", badDir)
+			t.Errorf("expected dreams_config(save) to reject projects_dir=%q", badDir)
 		}
 	}
 	goodRes, goodErr := cs2.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_save_settings",
-		Arguments: map[string]any{"projects_dir": "~/.gemini/antigravity/worktrees"},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "save", "projects_dir": "~/.gemini/antigravity/worktrees"},
 	})
 	if goodErr != nil || goodRes.IsError {
 		t.Fatalf("expected ~/.gemini/antigravity/worktrees to be accepted: err=%v res=%+v", goodErr, goodRes)
@@ -1145,43 +1126,46 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 		}
 	}
 
-	// 2. app_list_memory and app_read_card expose timestamps and supporting_episodes.
-	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_list_memory", Arguments: map[string]any{"kind": "insights"}})
+	// 2. dreams_memory list and read expose timestamps and supporting_episodes.
+	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_memory", Arguments: map[string]any{"action": "list", "kind": "insights"}})
 	if err != nil || listRes.IsError {
-		t.Fatalf("app_list_memory failed: err=%v res=%+v", err, listRes)
+		t.Fatalf("dreams_memory(list) failed: err=%v res=%+v", err, listRes)
 	}
-	var listOut mcpserver.ListMemoryOutput
+	var listEnv mcpserver.DreamsMemoryOutput
 	lRaw, _ := json.Marshal(listRes.StructuredContent)
-	if err := json.Unmarshal(lRaw, &listOut); err != nil {
-		t.Fatalf("unmarshal app_list_memory: %v", err)
+	if err := json.Unmarshal(lRaw, &listEnv); err != nil || listEnv.List == nil {
+		t.Fatalf("unmarshal dreams_memory(list): %v (raw=%s)", err, string(lRaw))
 	}
+	listOut := *listEnv.List
 	if len(listOut.Cards) != 1 || listOut.Cards[0].GeneratedAt != "2026-12-10T04:00:00Z" || listOut.Cards[0].UpdatedAt == "" || listOut.Cards[0].EpisodeCount != 1 || len(listOut.Cards[0].SupportingEpisodes) != 1 || listOut.Cards[0].SupportingEpisodes[0].Title != "Episode One" {
-		t.Fatalf("unexpected app_list_memory freshness/episodes: %+v", listOut.Cards)
+		t.Fatalf("unexpected dreams_memory(list) freshness/episodes: %+v", listOut.Cards)
 	}
 
-	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_read_card", Arguments: map[string]any{"path": "insights/grounded-card.md"}})
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_memory", Arguments: map[string]any{"action": "read", "rel_path": "insights/grounded-card.md"}})
 	if err != nil || readRes.IsError {
-		t.Fatalf("app_read_card failed: err=%v res=%+v", err, readRes)
+		t.Fatalf("dreams_memory(read) failed: err=%v res=%+v", err, readRes)
 	}
-	var readOut mcpserver.ReadCardOutput
+	var readEnv mcpserver.DreamsMemoryOutput
 	rRaw, _ := json.Marshal(readRes.StructuredContent)
-	if err := json.Unmarshal(rRaw, &readOut); err != nil {
-		t.Fatalf("unmarshal app_read_card: %v", err)
+	if err := json.Unmarshal(rRaw, &readEnv); err != nil || readEnv.Card == nil {
+		t.Fatalf("unmarshal dreams_memory(read): %v (raw=%s)", err, string(rRaw))
 	}
+	readOut := *readEnv.Card
 	if readOut.GeneratedAt != "2026-12-10T04:00:00Z" || readOut.UpdatedAt == "" || len(readOut.SupportingEpisodes) != 1 || !readOut.SupportingEpisodes[0].Exists {
-		t.Fatalf("unexpected app_read_card freshness/episodes: %+v", readOut)
+		t.Fatalf("unexpected dreams_memory(read) freshness/episodes: %+v", readOut)
 	}
 
 	// 3. AppConfigOutput last_run_* freshness picks freshest timestamp across .run_state.json and pipeline.json.
-	cfgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	cfgRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "get"}})
 	if err != nil || cfgRes.IsError {
-		t.Fatalf("app_get_app_config failed: err=%v res=%+v", err, cfgRes)
+		t.Fatalf("dreams_config(get) failed: err=%v res=%+v", err, cfgRes)
 	}
-	var cfgOut mcpserver.AppConfigOutput
+	var cfgEnv mcpserver.DreamsConfigOutput
 	cRaw, _ := json.Marshal(cfgRes.StructuredContent)
-	if err := json.Unmarshal(cRaw, &cfgOut); err != nil {
-		t.Fatalf("unmarshal app_get_app_config: %v", err)
+	if err := json.Unmarshal(cRaw, &cfgEnv); err != nil || cfgEnv.Config == nil {
+		t.Fatalf("unmarshal dreams_config(get): %v (raw=%s)", err, string(cRaw))
 	}
+	cfgOut := *cfgEnv.Config
 	if cfgOut.LastRunAt != "2026-12-19T03:05:00Z" || cfgOut.LastRunStatus != "completed" || cfgOut.LastRunStep != engine.StepAssociative || cfgOut.LastRunSummary != "Updated 4 insights" {
 		t.Errorf("unexpected last_run_* fields: at=%q status=%q step=%q summary=%q", cfgOut.LastRunAt, cfgOut.LastRunStatus, cfgOut.LastRunStep, cfgOut.LastRunSummary)
 	}
@@ -1192,29 +1176,31 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 
 	// 4. mcp-app-kit/settings Global store round-trip + invalid theme_preference rejection.
 	badThemeRes, badThemeErr := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_save_settings",
-		Arguments: map[string]any{"theme_preference": "ultraviolet"},
+		Name:      "dreams_config",
+		Arguments: map[string]any{"action": "save", "theme_preference": "ultraviolet"},
 	})
 	if badThemeErr == nil && (badThemeRes == nil || !badThemeRes.IsError) {
 		t.Fatalf("expected invalid theme_preference to be rejected, got res=%+v", badThemeRes)
 	}
 
 	saveRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "app_save_settings",
+		Name: "dreams_config",
 		Arguments: map[string]any{
+			"action":           "save",
 			"theme_preference": "dark",
 			"default_model":    "gemini-4-neon",
 			"projects_dir":     "~/projects",
 		},
 	})
 	if err != nil || saveRes.IsError {
-		t.Fatalf("app_save_settings failed: err=%v res=%+v", err, saveRes)
+		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, saveRes)
 	}
-	var savedOut mcpserver.AppConfigOutput
+	var savedEnv mcpserver.DreamsConfigOutput
 	sRaw, _ := json.Marshal(saveRes.StructuredContent)
-	if err := json.Unmarshal(sRaw, &savedOut); err != nil {
-		t.Fatalf("unmarshal app_save_settings: %v", err)
+	if err := json.Unmarshal(sRaw, &savedEnv); err != nil || savedEnv.Config == nil {
+		t.Fatalf("unmarshal dreams_config(save): %v (raw=%s)", err, string(sRaw))
 	}
+	savedOut := *savedEnv.Config
 	if savedOut.ThemePreference != "dark" || savedOut.Config.ThemePreference != "dark" || savedOut.Config.DefaultModel != "gemini-4-neon" || savedOut.SettingsPath != wantSettingsPath {
 		t.Errorf("unexpected saved AppConfigOutput: %+v", savedOut)
 	}
@@ -1233,17 +1219,17 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 	// 5. Cold-booting a new server instance loads theme_preference and model prefs from ${PLUGIN_DATA}/settings.json.
 	_, cs2, cleanup2 := startClient()
 	defer cleanup2()
-	cfgRes2, err := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "app_get_app_config", Arguments: map[string]any{}})
+	cfgRes2, err := cs2.CallTool(ctx, &mcp.CallToolParams{Name: "dreams_config", Arguments: map[string]any{"action": "get"}})
 	if err != nil || cfgRes2.IsError {
-		t.Fatalf("app_get_app_config after restart failed: err=%v res=%+v", err, cfgRes2)
+		t.Fatalf("dreams_config(get) after restart failed: err=%v res=%+v", err, cfgRes2)
 	}
-	var cfgOut2 mcpserver.AppConfigOutput
+	var cfgEnv2 mcpserver.DreamsConfigOutput
 	c2Raw, _ := json.Marshal(cfgRes2.StructuredContent)
-	if err := json.Unmarshal(c2Raw, &cfgOut2); err != nil {
-		t.Fatalf("unmarshal app_get_app_config after restart: %v", err)
+	if err := json.Unmarshal(c2Raw, &cfgEnv2); err != nil || cfgEnv2.Config == nil {
+		t.Fatalf("unmarshal dreams_config(get) after restart: %v (raw=%s)", err, string(c2Raw))
 	}
-	if cfgOut2.ThemePreference != "dark" || cfgOut2.Config.DefaultModel != "gemini-4-neon" {
-		t.Errorf("cold-boot AppConfigOutput lost settings: %+v", cfgOut2)
+	if cfgEnv2.Config.ThemePreference != "dark" || cfgEnv2.Config.Config.DefaultModel != "gemini-4-neon" {
+		t.Errorf("cold-boot AppConfigOutput lost settings: %+v", cfgEnv2.Config)
 	}
 }
 
@@ -1315,20 +1301,21 @@ func TestServer_TestModelTool(t *testing.T) {
 
 		const wantModel = "gemini-4-neon"
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "app_test_model",
-			Arguments: map[string]any{"model": "  " + wantModel + "  "},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "test_model", "model": "  " + wantModel + "  "},
 		})
 		if err != nil || res.IsError {
-			t.Fatalf("app_test_model failed: err=%v res=%+v text=%s", err, res, resultText(res))
+			t.Fatalf("dreams_config(test_model) failed: err=%v res=%+v text=%s", err, res, resultText(res))
 		}
 		if len(gotModels) != 1 || gotModels[0] != wantModel {
 			t.Fatalf("testModelFn called with %v, want exact single call [%q]", gotModels, wantModel)
 		}
-		var out mcpserver.TestModelOutput
+		var env mcpserver.DreamsConfigOutput
 		raw, _ := json.Marshal(res.StructuredContent)
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatalf("unmarshal TestModelOutput: %v (raw=%s)", err, string(raw))
+		if err := json.Unmarshal(raw, &env); err != nil || env.TestModel == nil {
+			t.Fatalf("unmarshal DreamsConfigOutput(test_model): %v (raw=%s)", err, string(raw))
 		}
+		out := *env.TestModel
 		if !out.OK {
 			t.Errorf("out.OK = false, want true (out=%+v)", out)
 		}
@@ -1363,8 +1350,8 @@ func TestServer_TestModelTool(t *testing.T) {
 		defer cleanup()
 
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "app_test_model",
-			Arguments: map[string]any{"model": missingModel},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "test_model", "model": missingModel},
 		})
 		if err != nil {
 			t.Fatalf("expected tool ErrorResult, got protocol error: %v", err)
@@ -1401,8 +1388,8 @@ func TestServer_TestModelTool(t *testing.T) {
 
 		for _, bad := range []string{"", "   ", "bad model", "../etc"} {
 			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-				Name:      "app_test_model",
-				Arguments: map[string]any{"model": bad},
+				Name:      "dreams_config",
+				Arguments: map[string]any{"action": "test_model", "model": bad},
 			})
 			if err != nil {
 				t.Errorf("model=%q: expected tool ErrorResult, got protocol error: %v", bad, err)
@@ -1428,8 +1415,8 @@ func TestServer_TestModelTool(t *testing.T) {
 		defer cleanup()
 
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "app_test_model",
-			Arguments: map[string]any{"model": "gemini-4-neon"},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "test_model", "model": "gemini-4-neon"},
 		})
 		if err != nil {
 			t.Fatalf("expected tool ErrorResult, got protocol error: %v", err)
@@ -1453,59 +1440,61 @@ func TestServer_TestModelTool(t *testing.T) {
 		defer cleanup()
 
 		badRes, badErr := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "app_save_settings",
-			Arguments: map[string]any{"default_model": "bad model id"},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "save", "default_model": "bad model id"},
 		})
 		if badErr == nil && (badRes == nil || !badRes.IsError) {
-			t.Fatalf("expected app_save_settings to reject malformed default_model, got res=%+v", badRes)
+			t.Fatalf("expected dreams_config(save) to reject malformed default_model, got res=%+v", badRes)
 		}
 
 		badNapRes, badNapErr := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      "app_save_settings",
-			Arguments: map[string]any{"nap_model": "../escape"},
+			Name:      "dreams_config",
+			Arguments: map[string]any{"action": "save", "nap_model": "../escape"},
 		})
 		if badNapErr == nil && (badNapRes == nil || !badNapRes.IsError) {
-			t.Fatalf("expected app_save_settings to reject malformed nap_model, got res=%+v", badNapRes)
+			t.Fatalf("expected dreams_config(save) to reject malformed nap_model, got res=%+v", badNapRes)
 		}
 
 		// Valid model with surrounding whitespace is normalized and stored.
 		okRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name: "app_save_settings",
+			Name: "dreams_config",
 			Arguments: map[string]any{
+				"action":        "save",
 				"default_model": "  gemini-4-neon  ",
 				"nap_model":     "  gemini-4-hydrogen  ",
 			},
 		})
 		if err != nil || okRes.IsError {
-			t.Fatalf("app_save_settings valid models failed: err=%v res=%+v", err, okRes)
+			t.Fatalf("dreams_config(save) valid models failed: err=%v res=%+v", err, okRes)
 		}
-		var out mcpserver.AppConfigOutput
+		var env mcpserver.DreamsConfigOutput
 		raw, _ := json.Marshal(okRes.StructuredContent)
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatalf("unmarshal AppConfigOutput: %v", err)
+		if err := json.Unmarshal(raw, &env); err != nil || env.Config == nil {
+			t.Fatalf("unmarshal DreamsConfigOutput(save): %v (raw=%s)", err, string(raw))
 		}
-		if out.Config.DefaultModel != "gemini-4-neon" || out.Config.NapModel != "gemini-4-hydrogen" {
-			t.Fatalf("unexpected saved models: default=%q nap=%q", out.Config.DefaultModel, out.Config.NapModel)
+		if env.Config.Config.DefaultModel != "gemini-4-neon" || env.Config.Config.NapModel != "gemini-4-hydrogen" {
+			t.Fatalf("unexpected saved models: default=%q nap=%q", env.Config.Config.DefaultModel, env.Config.Config.NapModel)
 		}
 
 		// Empty string resets back to default cleanly.
 		resetRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
-			Name: "app_save_settings",
+			Name: "dreams_config",
 			Arguments: map[string]any{
+				"action":        "save",
 				"default_model": "",
 				"nap_model":     "   ",
 			},
 		})
 		if err != nil || resetRes.IsError {
-			t.Fatalf("app_save_settings empty reset failed: err=%v res=%+v", err, resetRes)
+			t.Fatalf("dreams_config(save) empty reset failed: err=%v res=%+v", err, resetRes)
 		}
-		var resetOut mcpserver.AppConfigOutput
+		var resetEnv mcpserver.DreamsConfigOutput
 		resetRaw, _ := json.Marshal(resetRes.StructuredContent)
-		if err := json.Unmarshal(resetRaw, &resetOut); err != nil {
-			t.Fatalf("unmarshal reset AppConfigOutput: %v", err)
+		if err := json.Unmarshal(resetRaw, &resetEnv); err != nil || resetEnv.Config == nil {
+			t.Fatalf("unmarshal reset DreamsConfigOutput(save): %v (raw=%s)", err, string(resetRaw))
 		}
-		if resetOut.Config.DefaultModel != "" || resetOut.Config.NapModel != "" {
-			t.Fatalf("expected empty models after reset, got default=%q nap=%q", resetOut.Config.DefaultModel, resetOut.Config.NapModel)
+		if resetEnv.Config.Config.DefaultModel != "" || resetEnv.Config.Config.NapModel != "" {
+			t.Fatalf("expected empty models after reset, got default=%q nap=%q", resetEnv.Config.Config.DefaultModel, resetEnv.Config.Config.NapModel)
 		}
 	})
 }

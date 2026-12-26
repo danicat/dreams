@@ -46,7 +46,7 @@ import {
 } from './icons';
 import { renderMarkdown } from './markdown';
 import type { MemoryGraphData } from './graph_types';
-import { attachGraphInteractions, renderGardenGraph } from './graph_garden';
+import { attachGraphInteractions, renderTreeGraph } from './graph_tree';
 import { renderCosmosGraph } from './graph_cosmos';
 
 // ---------------------------------------------------------------------------
@@ -289,7 +289,7 @@ interface SetScheduleResult {
 
 type ActiveTab = 'insights' | 'episodes' | 'atlas' | 'routine';
 type MemoryKind = 'insights' | 'episodes' | 'atlas' | 'graveyard';
-type MemoryViewMode = 'list' | 'garden' | 'cosmos';
+type MemoryViewMode = 'list' | 'tree' | 'cosmos';
 
 interface DetailReturnEntry {
   relPath: string;
@@ -790,9 +790,11 @@ const modelSelector = createModelSelector({
   ],
   scope: 'global',
   onSave: async (modelId: string) => {
-    const updated = await callTool<AppConfigInfo>('app_save_settings', {
+    const res = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
+      action: 'save',
       default_model: modelId,
     });
+    const updated = res?.config;
     if (updated) {
       state.appConfig = {
         ...updated,
@@ -823,19 +825,25 @@ const modelSelector = createModelSelector({
     });
   },
   onTest: async (modelId: string): Promise<ModelTestResult> => {
-    const res = await callAppTool('app_test_model', { model: modelId });
+    const res = await callAppTool('dreams_config', {
+      action: 'test_model',
+      model: modelId,
+    });
     if (res.isError) {
       return {
         ok: false,
         message: extractToolText(res) || `Model test failed for ${modelId}.`,
       };
     }
-    const out = extractPayload<{
-      ok?: boolean;
-      model?: string;
-      latency_ms?: number;
-      message?: string;
+    const env = extractPayload<{
+      test_model?: {
+        ok?: boolean;
+        model?: string;
+        latency_ms?: number;
+        message?: string;
+      };
     }>(res);
+    const out = env?.test_model;
     return {
       ok: Boolean(out?.ok),
       latencyMs: typeof out?.latency_ms === 'number' ? out.latency_ms : undefined,
@@ -894,11 +902,12 @@ async function setThemePreference(pref: ThemePreference): Promise<void> {
   renderSettingsPrefs();
   if (!connected) return;
   try {
-    const updated = await callTool<AppConfigInfo>('app_save_settings', {
+    const res = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
+      action: 'save',
       theme_preference: pref,
     });
-    if (updated) {
-      syncAppConfigToState(updated, true);
+    if (res?.config) {
+      syncAppConfigToState(res.config, true);
     }
   } catch (err) {
     showToast(`Could not save theme preference: ${errorText(err)}`);
@@ -990,7 +999,8 @@ async function refreshAuthSettingsSilent(): Promise<void> {
 async function loadAppConfig(): Promise<void> {
   try {
     const prevCfg = state.appConfig;
-    const cfg = await callTool<AppConfigInfo>('app_get_app_config');
+    const res = await callTool<{ config?: AppConfigInfo }>('dreams_config', { action: 'get' });
+    const cfg = res?.config;
     if (cfg) {
       const preserveForm =
         settingsDialog.dialog.open && (state.settingsDirty || isSettingsFormFocused());
@@ -1008,9 +1018,11 @@ async function loadAppConfig(): Promise<void> {
 
 async function loadLiveModels(): Promise<void> {
   try {
-    const res = await callTool<{ models?: ModelInfo[] }>('app_list_models');
-    if (res?.models) {
-      state.liveModels = res.models;
+    const res = await callTool<{ models?: { models?: ModelInfo[] } }>('dreams_config', {
+      action: 'list_models',
+    });
+    if (res?.models?.models) {
+      state.liveModels = res.models.models;
       updateModelDatalist();
     }
   } catch {
@@ -1056,9 +1068,9 @@ async function loadMemoryGraph(opts?: { force?: boolean }): Promise<void> {
   state.graphLoading = true;
   render();
   try {
-    const data = await callTool<MemoryGraphData>('app_get_memory_graph');
+    const res = await callTool<{ graph?: MemoryGraphData }>('dreams_memory', { action: 'graph' });
     if (reqSeq !== graphLoadSeq || !isAtlasGraphView()) return;
-    state.memoryGraph = data;
+    state.memoryGraph = res?.graph ?? null;
   } catch (err) {
     if (reqSeq === graphLoadSeq && isAtlasGraphView()) {
       showToast(`Failed to load memory graph: ${errorText(err)}`);
@@ -1146,12 +1158,14 @@ async function startDigDeeper(relPath: string): Promise<void> {
   }
   try {
     const args: Record<string, unknown> = {
+      action: 'dig_deeper',
       rel_path: relPath,
       thinking_level: state.digDeeperThinking || 'high',
     };
     if (state.digDeeperModel.trim()) args.model = state.digDeeperModel.trim();
     if (state.digDeeperFocus.trim()) args.focus = state.digDeeperFocus.trim();
-    const res = await callTool<RunStepResponse>('app_dig_deeper', args);
+    const env = await callTool<{ dig_deeper?: RunStepResponse }>('dreams_research', args);
+    const res = env?.dig_deeper;
     const fallbackMessage = res?.message || 'Digging deeper...';
     state.activeJobId = res?.job?.id || res?.run_id || '';
     state.activeJobKind = res?.job?.kind || 'dig_deeper';
@@ -1202,11 +1216,13 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
   state.scheduleBusy = true;
   render();
   try {
-    const res = await callTool<SetScheduleResult>('app_set_schedule', {
-      enabled,
+    const env = await callTool<{ schedule?: SetScheduleResult }>('dreams_config', {
+      action: 'set_schedule',
+      schedule_enabled: enabled,
       hour: state.scheduleHour,
       minute: state.scheduleMinute,
     });
+    const res = env?.schedule;
     const nextConfigured =
       typeof res?.schedule_configured === 'boolean' ? res.schedule_configured : enabled;
     if (state.appConfig) {
@@ -1246,7 +1262,8 @@ async function saveSettings(): Promise<void> {
   try {
     const activeDefaultModel =
       modelSelector.getModelId() || state.settingsForm.default_model.trim();
-    const updated = await callTool<AppConfigInfo>('app_save_settings', {
+    const env = await callTool<{ config?: AppConfigInfo }>('dreams_config', {
+      action: 'save',
       default_model: activeDefaultModel,
       nap_model: state.settingsForm.nap_model.trim(),
       default_thinking_level: state.settingsForm.default_thinking_level,
@@ -1254,6 +1271,7 @@ async function saveSettings(): Promise<void> {
       deep_research_agent: state.settingsForm.deep_research_agent.trim(),
       projects_dir: state.settingsForm.projects_dir.trim(),
     });
+    const updated = env?.config;
     state.settingsDirty = false;
     if (updated) {
       syncAppConfigToState(updated, false);
@@ -1278,21 +1296,25 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
   if (!connected) return;
   const background = Boolean(opts?.background);
   try {
-    const [routineData, appCfgData] = await Promise.all([
+    const [routineEnv, appCfgEnv] = await Promise.all([
       callTool<{
-        pipeline?: PipelineConfig;
-        run_state?: RunState;
-        default_prompts?: Record<string, string>;
-      }>('app_get_routine').catch((err) => {
+        routine?: {
+          pipeline?: PipelineConfig;
+          run_state?: RunState;
+          default_prompts?: Record<string, string>;
+        };
+      }>('dreams_routine', { action: 'get' }).catch((err) => {
         if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
         return null;
       }),
-      callTool<AppConfigInfo>('app_get_app_config').catch((err) => {
+      callTool<{ config?: AppConfigInfo }>('dreams_config', { action: 'get' }).catch((err) => {
         if (!background) showToast(`Failed to load app config: ${errorText(err)}`);
         return null;
       }),
       pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running'),
     ]);
+    const routineData = routineEnv?.routine;
+    const appCfgData = appCfgEnv?.config;
     if (routineData?.pipeline) {
       state.pipeline = routineData.pipeline;
     }
@@ -1346,11 +1368,12 @@ async function bootHydration(): Promise<void> {
 async function saveRoutineEager(): Promise<void> {
   if (!state.pipeline) return;
   try {
-    const res = await callTool<{ pipeline?: PipelineConfig }>('app_save_routine', {
+    const res = await callTool<{ saved?: { pipeline?: PipelineConfig } }>('dreams_routine', {
+      action: 'save',
       pipeline: state.pipeline,
     });
-    if (res?.pipeline) {
-      state.pipeline = res.pipeline;
+    if (res?.saved?.pipeline) {
+      state.pipeline = res.saved.pipeline;
     }
   } catch (err) {
     showToast(`Save failed: ${errorText(err)}`);
@@ -1399,7 +1422,11 @@ async function runStep(stepId: string): Promise<void> {
   render();
 
   try {
-    const res = await callTool<RunStepResponse>('app_run_step', { step: stepId });
+    const env = await callTool<{ run?: RunStepResponse }>('dreams_routine', {
+      action: 'run',
+      step: stepId,
+    });
+    const res = env?.run;
     const fallbackMessage = res?.message || state.runState?.message || `Starting ${stepId}...`;
     state.activeJobId = res?.job?.id || res?.run_id || '';
     state.activeJobKind = res?.job?.kind || stepId;
@@ -1437,8 +1464,10 @@ async function cancelRun(): Promise<void> {
   try {
     let jobId = state.activeJobId || state.runState?.run_id || '';
     if (!jobId) {
-      const listRes = await callTool<{ jobs?: JobSnapshot[] }>('app_list_jobs');
-      const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
+      const listRes = await callTool<{ jobs?: { jobs?: JobSnapshot[] } }>('dreams_routine', {
+        action: 'jobs',
+      });
+      const jobs = Array.isArray(listRes?.jobs?.jobs) ? listRes.jobs.jobs : [];
       jobId = jobs.find((j) => j.state === 'running')?.id || '';
     }
     if (!jobId) {
@@ -1446,7 +1475,11 @@ async function cancelRun(): Promise<void> {
       return;
     }
     state.activeJobId = jobId;
-    const snap = await callTool<JobSnapshot>('app_cancel_job', { id: jobId });
+    const cancelEnv = await callTool<{ job?: JobSnapshot }>('dreams_routine', {
+      action: 'cancel',
+      job_id: jobId,
+    });
+    const snap = cancelEnv?.job;
     if (snap && typeof snap.id === 'string') {
       state.runState = jobSnapshotToRunState(snap, state.runState?.step || '');
     }
@@ -1480,8 +1513,10 @@ async function pollRunStatusOnce(discover = false): Promise<void> {
 
     let targetJobId = state.activeJobId;
     if (!targetJobId || discover) {
-      const listRes = await callTool<{ jobs?: JobSnapshot[] }>('app_list_jobs');
-      const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
+      const listRes = await callTool<{ jobs?: { jobs?: JobSnapshot[] } }>('dreams_routine', {
+        action: 'jobs',
+      });
+      const jobs = Array.isArray(listRes?.jobs?.jobs) ? listRes.jobs.jobs : [];
       const runningJob = jobs.find((j) => j.state === 'running');
       if (runningJob) {
         targetJobId = runningJob.id;
@@ -1497,7 +1532,11 @@ async function pollRunStatusOnce(discover = false): Promise<void> {
     }
 
     state.activeJobId = targetJobId;
-    const snap = await callTool<JobSnapshot>('app_job_status', { id: targetJobId });
+    const statusEnv = await callTool<{ job?: JobSnapshot }>('dreams_routine', {
+      action: 'job_status',
+      job_id: targetJobId,
+    });
+    const snap = statusEnv?.job;
     if (!snap || typeof snap.id !== 'string') return;
 
     if (snap.kind) state.activeJobKind = snap.kind;
@@ -1531,9 +1570,12 @@ async function pollRunStatusOnce(discover = false): Promise<void> {
     // without rewriting innerHTML or disturbing scroll/focus.
     if ((st.step || '') !== prevStep) {
       try {
-        const routineData = await callTool<{ pipeline?: PipelineConfig }>('app_get_routine');
-        if (routineData?.pipeline) {
-          state.pipeline = routineData.pipeline;
+        const routineEnv = await callTool<{ routine?: { pipeline?: PipelineConfig } }>(
+          'dreams_routine',
+          { action: 'get' },
+        );
+        if (routineEnv?.routine?.pipeline) {
+          state.pipeline = routineEnv.routine.pipeline;
         }
       } catch {
         // Keep existing pipeline snapshot if transient refresh fails.
@@ -1621,17 +1663,23 @@ async function loadMemoryAndStats(opts?: {
   }
   try {
     const needStats = !state.statsLoaded || Boolean(opts?.forceStats);
-    const [memRes, statsRes] = await Promise.all([
-      callTool<{ cards?: CardSummary[] }>('app_list_memory', {
+    const [memEnv, statsEnv] = await Promise.all([
+      callTool<{ list?: { cards?: CardSummary[] } }>('dreams_memory', {
+        action: 'list',
         kind,
         territory,
         limit: 100,
       }),
       needStats
-        ? callTool<StatsSummary>('app_get_stats', { days: 30, harvest: false })
+        ? callTool<{ stats?: StatsSummary }>('dreams_memory', {
+            action: 'stats',
+            days: 30,
+            harvest: false,
+          })
         : Promise.resolve(null),
     ]);
-    const loadedCards = memRes?.cards || [];
+    const loadedCards = memEnv?.list?.cards || [];
+    const statsRes = statsEnv?.stats ?? null;
     if (state.cardsTerritoryKey === territory) {
       state.cardsByKind[kind] = loadedCards;
     }
@@ -1660,9 +1708,12 @@ async function openCard(relPath: string): Promise<void> {
   state.cardLoading = true;
   render();
   try {
-    const detail = await callTool<CardDetail>('app_read_card', { rel_path: relPath });
+    const res = await callTool<{ card?: CardDetail }>('dreams_memory', {
+      action: 'read',
+      rel_path: relPath,
+    });
     if (state.selectedRelPath === relPath) {
-      state.selectedCard = detail;
+      state.selectedCard = res?.card ?? null;
     }
   } catch (err) {
     showToast(`Read card failed: ${errorText(err)}`);
@@ -1681,15 +1732,19 @@ async function combineSelectedInsights(): Promise<void> {
   state.combineRunning = true;
   render();
   try {
-    const res = await callTool<{
-      slug?: string;
-      rel_path?: string;
-      title?: string;
-      archived_slugs?: string[];
-    }>('app_combine_cards', {
+    const env = await callTool<{
+      combine?: {
+        slug?: string;
+        rel_path?: string;
+        title?: string;
+        archived_slugs?: string[];
+      };
+    }>('dreams_research', {
+      action: 'combine',
       rel_paths: insightPaths,
       guidance: state.combineGuidance.trim(),
     });
+    const res = env?.combine;
     const archivedCount = res?.archived_slugs?.length ?? insightPaths.length;
     state.selectedCardPaths = [];
     state.combineGuidance = '';
@@ -1711,7 +1766,7 @@ async function combineSelectedInsights(): Promise<void> {
 
 async function reviveCard(slug: string): Promise<void> {
   try {
-    await callTool('app_revive_card', { slug });
+    await callTool('dreams_memory', { action: 'revive', slug });
     showToast(`Revived ${slug}`);
     state.selectedCard = null;
     state.selectedRelPath = '';
@@ -1726,7 +1781,11 @@ async function reviveCard(slug: string): Promise<void> {
 async function deleteCard(relPath: string): Promise<void> {
   const isGraveyard = state.graveyardMode || relPath.startsWith('graveyard/');
   try {
-    await callTool('app_delete_card', { rel_path: relPath });
+    await callTool('dreams_memory', {
+      action: 'delete',
+      rel_path: relPath,
+      confirm: isGraveyard,
+    });
     if (state.selectedRelPath === relPath) {
       state.selectedRelPath = '';
       state.selectedCard = null;
@@ -1744,7 +1803,11 @@ async function deleteCard(relPath: string): Promise<void> {
 async function deleteAllInCurrentLayer(): Promise<void> {
   const kind = activeMemoryKind();
   try {
-    await callTool('app_delete_all', { kind });
+    await callTool('dreams_memory', {
+      action: 'delete_all',
+      kind,
+      confirm: true,
+    });
     state.selectedRelPath = '';
     state.selectedCard = null;
     state.detailReturnStack = [];
@@ -1770,11 +1833,7 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
   let tab: ActiveTab = 'insights';
   let graveyard = false;
   let viewMode: MemoryViewMode | '' =
-    rawView === 'tree' || rawView === 'garden'
-      ? 'garden'
-      : rawView === 'list' || rawView === 'cosmos'
-        ? rawView
-        : '';
+    rawView === 'list' || rawView === 'tree' || rawView === 'cosmos' ? rawView : '';
 
   if (card) {
     if (card.startsWith('episodes/')) {
@@ -1797,7 +1856,7 @@ function applyInitialOpenArgs(args: Record<string, unknown> | undefined): void {
     rawTab === 'routine'
   ) {
     tab = rawTab;
-  } else if (viewMode === 'garden' || viewMode === 'cosmos') {
+  } else if (viewMode === 'tree' || viewMode === 'cosmos') {
     tab = 'atlas';
   } else if (rawTab === 'memory' || rawTab === 'triage' || Boolean(territory)) {
     tab = 'insights';
@@ -2205,7 +2264,7 @@ function renderStrip(isRunning: boolean): string {
     ? `
     <div class="dr-tabs" role="group" aria-label="Atlas view mode">
       <button type="button" class="dr-tab" data-action="view-mode" data-mode="list" aria-pressed="${!isGraveyard && state.memoryViewMode === 'list'}">List</button>
-      <button type="button" class="dr-tab" data-action="view-mode" data-mode="garden" aria-pressed="${!isGraveyard && state.memoryViewMode === 'garden'}">Tree</button>
+      <button type="button" class="dr-tab" data-action="view-mode" data-mode="tree" aria-pressed="${!isGraveyard && state.memoryViewMode === 'tree'}">Tree</button>
       <button type="button" class="dr-tab" data-action="view-mode" data-mode="cosmos" aria-pressed="${!isGraveyard && state.memoryViewMode === 'cosmos'}">Cosmos</button>
     </div>
   `
@@ -2832,12 +2891,12 @@ function renderMemoryTab(): string {
 
   if (isAtlasGraphView()) {
     if (state.graphLoading || !state.memoryGraph) {
-      const label = state.memoryViewMode === 'garden' ? 'tree' : 'cosmos';
+      const label = state.memoryViewMode === 'tree' ? 'tree' : 'cosmos';
       return `<div class="dr-empty">${connected ? `Loading ${label} view...` : `Open Dreams inside an MCP host to view the memory ${label}.`}</div>`;
     }
-    const isTree = state.memoryViewMode === 'garden';
+    const isTree = state.memoryViewMode === 'tree';
     const svgHtml = isTree
-      ? renderGardenGraph(state.memoryGraph)
+      ? renderTreeGraph(state.memoryGraph)
       : renderCosmosGraph(state.memoryGraph);
     return `<div id="dr-graph-host" class="dr-graph-host ${isTree ? 'is-tree' : 'is-cosmos'}">${svgHtml}</div>`;
   }
