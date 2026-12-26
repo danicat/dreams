@@ -742,6 +742,36 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             `Expected return to Insight card, got: ${returnedTitle}`,
           );
 
+          // 3b. Explicit-tone error toast on Card Detail Copy Markdown failure (actionable recovery, zero dead-end "Copy failed")
+          const detailAppFrame = page.frame({ url: /\/app\.html$/ });
+          assert.ok(detailAppFrame, "Expected iframe app frame");
+          await detailAppFrame.evaluate(() => {
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: {
+                writeText: () => Promise.reject(new Error("Clipboard permission denied")),
+              },
+            });
+          });
+          await frame.locator('button[data-action="copy-card-md"]').click();
+          const dangerToast = frame.locator('.kit-toast-host .kit-toast[data-kit-toast-tone="danger"]').first();
+          await dangerToast.waitFor({ state: "visible", timeout: 5000 });
+          const dangerToastText = (await dangerToast.textContent()) || "";
+          assert.ok(
+            dangerToastText.includes("Clipboard unavailable") &&
+              dangerToastText.includes("Select and copy the card text directly") &&
+              !dangerToastText.includes("Copy failed"),
+            `Expected actionable explicit-tone clipboard error toast, got: ${dangerToastText}`,
+          );
+          if (SCREENSHOTS_DIR) {
+            await page.screenshot({
+              path: resolve(SCREENSHOTS_DIR, `dreams-populated-${theme}-error-toast-clipboard.png`),
+              fullPage: false,
+            });
+          }
+          await dangerToast.locator('button[aria-label="Dismiss notification"]').click();
+          await dangerToast.waitFor({ state: "hidden", timeout: 5000 });
+
           // 4. Episodes & Atlas tabs show freshness badges; Tree & Cosmos are strictly confined to Atlas
           // Verify Insights never renders Tree/Cosmos controls or fetches graph data
           assert.equal(await frame.locator('[data-action="view-mode"]').count(), 0, "Insights must NOT render Tree/Cosmos view switcher");

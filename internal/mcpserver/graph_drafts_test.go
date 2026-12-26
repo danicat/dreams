@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/danicat/mcp-app-kit/jobs"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/okf"
@@ -205,45 +206,57 @@ func TestServerHandlersInputValidationAndHelpers(t *testing.T) {
 		}
 	}
 
-	// Required-field validations on handlers.
-	if _, _, err := srv.handleReadCard(context.Background(), nil, ReadCardInput{}); err == nil {
-		t.Error("handleReadCard(empty) expected error")
+	// Required-field validations on handlers must state both what failed and the expected format.
+	if _, _, err := srv.handleReadCard(context.Background(), nil, ReadCardInput{}); err == nil || !strings.Contains(err.Error(), "insights/<slug>.md") {
+		t.Errorf("handleReadCard(empty) err = %v, want expected rel_path format hint", err)
 	}
-	if _, _, err := srv.handleReviveCard(context.Background(), nil, ReviveCardInput{}); err == nil {
-		t.Error("handleReviveCard(empty) expected error")
+	if _, _, err := srv.handleReviveCard(context.Background(), nil, ReviveCardInput{}); err == nil || !strings.Contains(err.Error(), ".md suffix") {
+		t.Errorf("handleReviveCard(empty) err = %v, want expected slug format hint", err)
 	}
-	if _, _, err := srv.handleDeleteCard(context.Background(), nil, DeleteCardInput{}); err == nil {
-		t.Error("handleDeleteCard(empty) expected error")
+	if _, _, err := srv.handleDeleteCard(context.Background(), nil, DeleteCardInput{}); err == nil || !strings.Contains(err.Error(), "insights/<slug>.md") {
+		t.Errorf("handleDeleteCard(empty) err = %v, want expected rel_path format hint", err)
 	}
-	if _, _, err := srv.handleDeleteAll(context.Background(), nil, DeleteAllInput{}); err == nil {
-		t.Error("handleDeleteAll(empty) expected error")
+	if _, _, err := srv.handleDeleteAll(context.Background(), nil, DeleteAllInput{}); err == nil || !strings.Contains(err.Error(), "graveyard") {
+		t.Errorf("handleDeleteAll(empty) err = %v, want allowed kind values", err)
 	}
-	if _, _, err := srv.handleDigDeeper(context.Background(), nil, DigDeeperInput{}); err == nil {
-		t.Error("handleDigDeeper(empty) expected error")
+	if _, _, err := srv.handleDigDeeper(context.Background(), nil, DigDeeperInput{}); err == nil || !strings.Contains(err.Error(), "insights/<slug>.md") {
+		t.Errorf("handleDigDeeper(empty) err = %v, want expected rel_path format hint", err)
 	}
 
-	// Job status & cancel error paths.
-	if res, _, _ := srv.handleJobStatus(context.Background(), nil, JobIDInput{}); res == nil || !res.IsError {
-		t.Error("handleJobStatus(empty) expected IsError result")
+	// Job status & cancel error paths include actionable job_id guidance.
+	contentText := func(res *mcp.CallToolResult) string {
+		if res == nil {
+			return ""
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		return b.String()
 	}
-	if res, _, _ := srv.handleJobStatus(context.Background(), nil, JobIDInput{ID: "missing"}); res == nil || !res.IsError {
-		t.Error("handleJobStatus(missing) expected IsError result")
+	if res, _, _ := srv.handleJobStatus(context.Background(), nil, JobIDInput{}); res == nil || !res.IsError || !strings.Contains(contentText(res), "dreams_routine") {
+		t.Errorf("handleJobStatus(empty) expected actionable IsError result, got %q", contentText(res))
 	}
-	if res, _, _ := srv.handleCancelJob(context.Background(), nil, JobIDInput{}); res == nil || !res.IsError {
-		t.Error("handleCancelJob(empty) expected IsError result")
+	if res, _, _ := srv.handleJobStatus(context.Background(), nil, JobIDInput{ID: "missing"}); res == nil || !res.IsError || !strings.Contains(contentText(res), "dreams_routine") {
+		t.Errorf("handleJobStatus(missing) expected actionable IsError result, got %q", contentText(res))
+	}
+	if res, _, _ := srv.handleCancelJob(context.Background(), nil, JobIDInput{}); res == nil || !res.IsError || !strings.Contains(contentText(res), "dreams_routine") {
+		t.Errorf("handleCancelJob(empty) expected actionable IsError result, got %q", contentText(res))
 	}
 	if res, _, _ := srv.handleCancelJob(context.Background(), nil, JobIDInput{ID: "missing"}); res == nil || !res.IsError {
 		t.Error("handleCancelJob(missing) expected IsError result")
 	}
 
-	// handleSetSchedule rejects out-of-range hour and minute.
+	// handleSetSchedule rejects out-of-range hour and minute with expected 24h HH:MM bounds.
 	badHour := 24
-	if _, _, err := srv.handleSetSchedule(context.Background(), nil, SetScheduleInput{Enabled: true, Hour: &badHour}); err == nil {
-		t.Error("handleSetSchedule(hour=24) expected error")
+	if _, _, err := srv.handleSetSchedule(context.Background(), nil, SetScheduleInput{Enabled: true, Hour: &badHour}); err == nil || !strings.Contains(err.Error(), "0-23") {
+		t.Errorf("handleSetSchedule(hour=24) err = %v, want 0-23 range hint", err)
 	}
 	badMin := 60
-	if _, _, err := srv.handleSetSchedule(context.Background(), nil, SetScheduleInput{Enabled: true, Minute: &badMin}); err == nil {
-		t.Error("handleSetSchedule(minute=60) expected error")
+	if _, _, err := srv.handleSetSchedule(context.Background(), nil, SetScheduleInput{Enabled: true, Minute: &badMin}); err == nil || !strings.Contains(err.Error(), "0-59") {
+		t.Errorf("handleSetSchedule(minute=60) err = %v, want 0-59 range hint", err)
 	}
 
 	// snapshotToRunState maps all job states, metadata, result_path fallback, and log formatting.

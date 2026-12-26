@@ -1004,11 +1004,11 @@ func (s *Server) handleListJobs(_ context.Context, _ *mcp.CallToolRequest, _ Emp
 func (s *Server) handleJobStatus(_ context.Context, _ *mcp.CallToolRequest, in JobIDInput) (*mcp.CallToolResult, jobs.Snapshot, error) {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
-		return mcpui.ErrorResult("job id is required"), jobs.Snapshot{}, nil
+		return mcpui.ErrorResult(`job_id is required: pass a job ID returned by dreams_routine(action="run") or dreams_routine(action="jobs")`), jobs.Snapshot{}, nil
 	}
 	snap, ok := s.jobMgr.Status(id)
 	if !ok {
-		return mcpui.ErrorResult("job %q not found", id), jobs.Snapshot{}, nil
+		return mcpui.ErrorResult(`job %q not found: call dreams_routine(action="jobs") to list active and recent job IDs`, id), jobs.Snapshot{}, nil
 	}
 	return mcpui.StructuredResult(fmt.Sprintf("Job %s is %s (%d log lines).", snap.ID, snap.State, len(snap.Logs)), snap)
 }
@@ -1016,7 +1016,7 @@ func (s *Server) handleJobStatus(_ context.Context, _ *mcp.CallToolRequest, in J
 func (s *Server) handleCancelJob(_ context.Context, _ *mcp.CallToolRequest, in JobIDInput) (*mcp.CallToolResult, jobs.Snapshot, error) {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
-		return mcpui.ErrorResult("job id is required"), jobs.Snapshot{}, nil
+		return mcpui.ErrorResult(`job_id is required: pass a job ID returned by dreams_routine(action="run") or dreams_routine(action="jobs")`), jobs.Snapshot{}, nil
 	}
 	snap, err := s.jobMgr.Cancel(id)
 	if err != nil {
@@ -1066,7 +1066,7 @@ func (s *Server) handleReadCard(_ context.Context, _ *mcp.CallToolRequest, in Re
 		rel = strings.TrimSpace(in.RelPath)
 	}
 	if rel == "" {
-		return nil, ReadCardOutput{}, errors.New("card path is required")
+		return nil, ReadCardOutput{}, errors.New("card path is required: pass rel_path as a bundle-relative path (for example, insights/<slug>.md, atlas/<slug>.md, episodes/<id>.md, or graveyard/<slug>.md)")
 	}
 	detail, err := s.engine().ReadCard(rel)
 	if err != nil {
@@ -1094,7 +1094,7 @@ func (s *Server) handleReadCard(_ context.Context, _ *mcp.CallToolRequest, in Re
 func (s *Server) handleReviveCard(_ context.Context, _ *mcp.CallToolRequest, in ReviveCardInput) (*mcp.CallToolResult, ReviveCardOutput, error) {
 	slug := strings.TrimSpace(in.Slug)
 	if slug == "" {
-		return nil, ReviveCardOutput{}, errors.New("slug is required")
+		return nil, ReviveCardOutput{}, errors.New("card slug is required: pass the graveyard card slug without the .md suffix (for example, my-insight)")
 	}
 	dest, err := s.engine().ReviveCard(slug, time.Now().UTC().Format(time.RFC3339), nil)
 	if err != nil {
@@ -1349,7 +1349,7 @@ func (s *Server) handleDeleteCard(_ context.Context, _ *mcp.CallToolRequest, in 
 		rel = strings.TrimSpace(in.Path)
 	}
 	if rel == "" {
-		return nil, DeleteCardOutput{}, errors.New("rel_path is required")
+		return nil, DeleteCardOutput{}, errors.New("rel_path is required: pass a bundle-relative card path (for example, insights/<slug>.md or graveyard/<slug>.md)")
 	}
 	perm, err := s.engine().DeleteCard(rel)
 	if err != nil {
@@ -1365,7 +1365,7 @@ func (s *Server) handleDeleteCard(_ context.Context, _ *mcp.CallToolRequest, in 
 func (s *Server) handleDeleteAll(_ context.Context, _ *mcp.CallToolRequest, in DeleteAllInput) (*mcp.CallToolResult, DeleteAllOutput, error) {
 	kind := strings.TrimSpace(in.Kind)
 	if kind == "" {
-		return nil, DeleteAllOutput{}, errors.New("kind is required")
+		return nil, DeleteAllOutput{}, errors.New("kind is required: pass one of atlas, insights, episodes, all, or graveyard")
 	}
 	count, perm, err := s.engine().DeleteAllCards(kind)
 	if err != nil {
@@ -1466,7 +1466,7 @@ func (s *Server) handleDigDeeper(_ context.Context, req *mcp.CallToolRequest, in
 		rel = strings.TrimSpace(in.Path)
 	}
 	if rel == "" {
-		return nil, RunStepOutput{}, errors.New("rel_path is required")
+		return nil, RunStepOutput{}, errors.New("rel_path is required: pass a bundle-relative card path to investigate (for example, insights/<slug>.md or atlas/<slug>.md)")
 	}
 
 	out, err := s.startAsyncRun(req, "dig_deeper", fmt.Sprintf("Digging deeper into %s", rel), nil, func(runCtx context.Context, _ string, onProgress engine.ProgressFunc) (string, error) {
@@ -1521,7 +1521,7 @@ func (s *Server) handleSetSchedule(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 	if in.Enabled {
 		if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
-			return nil, SetScheduleOutput{}, fmt.Errorf("invalid schedule time %02d:%02d", hour, minute)
+			return nil, SetScheduleOutput{}, fmt.Errorf("invalid schedule time %02d:%02d: hour must be 0-23 and minute must be 0-59 (24h HH:MM, for example 03:30)", hour, minute)
 		}
 		msg, err = s.cfg.InstallSchedule(hour, minute, s.cfg.OKFDir, binPath, s.cfg.DataDir)
 		if err != nil {

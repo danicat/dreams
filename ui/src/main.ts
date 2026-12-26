@@ -603,21 +603,14 @@ function toAuthStatusSnapshot(
   };
 }
 
-function inferToastTone(msg: string): ToastTone {
-  if (/\b(fail|failed|error|unavailable|could not)\b/i.test(msg)) {
-    return 'danger';
-  }
-  if (/\b(saved|completed|combined|revived|copied|enabled|repaired|recorded|revised)\b/i.test(msg)) {
-    return 'success';
-  }
-  return 'info';
-}
+type AppToastTone = 'info' | 'success' | 'error';
 
-function showToast(msg: string, tone?: ToastTone, title?: string): void {
+function showToast(msg: string, tone: AppToastTone, title?: string): void {
   const trimmed = msg.trim();
   if (!trimmed) return;
+  const kitTone: ToastTone = tone === 'error' ? 'danger' : tone;
   showKitToast({
-    tone: tone ?? inferToastTone(trimmed),
+    tone: kitTone,
     title,
     message: trimmed,
   });
@@ -1353,7 +1346,11 @@ async function loadAppConfig(): Promise<void> {
       }
     }
   } catch (err) {
-    showToast(`App config check failed: ${errorText(err)}`);
+    showToast(
+      `Could not load Dreams settings (${errorText(err)}). Reopen Settings or click Refresh to try again.`,
+      'error',
+      'Could not load settings',
+    );
   }
   render();
 }
@@ -1415,7 +1412,11 @@ async function loadMemoryGraph(opts?: { force?: boolean }): Promise<void> {
     state.memoryGraph = res?.graph ?? null;
   } catch (err) {
     if (reqSeq === graphLoadSeq && isAtlasGraphView()) {
-      showToast(`Failed to load memory graph: ${errorText(err)}`);
+      showToast(
+        `Could not load the memory graph (${errorText(err)}). Switch to List view or click Refresh to retry.`,
+        'error',
+        'Could not load memory graph',
+      );
     }
   } finally {
     if (reqSeq === graphLoadSeq) {
@@ -1523,9 +1524,13 @@ async function startDigDeeper(relPath: string): Promise<void> {
           logs: [],
         };
     startRunPolling();
-    showToast('Started deep dive');
+    showToast('Deep dive started.', 'info');
   } catch (err) {
-    showToast(`Dig deeper failed: ${errorText(err)}`);
+    showToast(
+      `Could not start the deep dive (${errorText(err)}). Check App AI in Settings and try again.`,
+      'error',
+      'Could not start deep dive',
+    );
   }
   render();
 }
@@ -1583,11 +1588,16 @@ async function setNightlySchedule(enabled: boolean): Promise<void> {
     showToast(
       res?.message ||
         (nextConfigured
-          ? `Nightly schedule enabled (${pad2(state.scheduleHour)}:${pad2(state.scheduleMinute)})`
-          : 'Nightly schedule disabled'),
+          ? `Nightly schedule enabled (${pad2(state.scheduleHour)}:${pad2(state.scheduleMinute)}).`
+          : 'Nightly schedule disabled.'),
+      'success',
     );
   } catch (err) {
-    showToast(`Schedule update failed: ${errorText(err)}`);
+    showToast(
+      `Could not update the nightly schedule (${errorText(err)}). Check the schedule time and try again.`,
+      'error',
+      'Could not update schedule',
+    );
   } finally {
     state.scheduleBusy = false;
     render();
@@ -1603,15 +1613,27 @@ async function saveSettings(): Promise<void> {
   const chosenNap = normalizeModelId(napModelCard.getModelId());
   const chosenDeepResearch = normalizeModelId(deepResearchModelCard.getModelId());
   if (!isValidModelId(chosenConsolidation)) {
-    showToast('Enter a valid Consolidation model ID before saving.', 'danger', 'Invalid model ID');
+    showToast(
+      'Enter a valid Consolidation model ID (letters, numbers, hyphens, or slashes) before saving.',
+      'error',
+      'Invalid model ID',
+    );
     return;
   }
   if (!isValidModelId(chosenNap)) {
-    showToast('Enter a valid Nap model ID before saving.', 'danger', 'Invalid model ID');
+    showToast(
+      'Enter a valid Nap model ID (letters, numbers, hyphens, or slashes) before saving.',
+      'error',
+      'Invalid model ID',
+    );
     return;
   }
   if (!isValidModelId(chosenDeepResearch)) {
-    showToast('Enter a valid Deep Research model ID before saving.', 'danger', 'Invalid model ID');
+    showToast(
+      'Enter a valid Deep Research model ID (letters, numbers, hyphens, or slashes) before saving.',
+      'error',
+      'Invalid model ID',
+    );
     return;
   }
   state.settingsSaving = true;
@@ -1681,7 +1703,11 @@ async function saveSettings(): Promise<void> {
       message: `Saved ${chosenConsolidation} and preferences to settings.json.`,
     });
   } catch (err) {
-    showToast(`Save settings failed: ${errorText(err)}`, 'danger', 'Save failed');
+    showToast(
+      `Could not save settings (${errorText(err)}). Check the Projects folder path and model IDs, then try again.`,
+      'error',
+      'Could not save settings',
+    );
   } finally {
     state.settingsSaving = false;
     renderSettingsPrefs();
@@ -1706,11 +1732,23 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
           default_prompts?: Record<string, string>;
         };
       }>('dreams_routine', { action: 'get' }).catch((err) => {
-        if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
+        if (!background) {
+          showToast(
+            `Could not load the routine pipeline (${errorText(err)}). Click Refresh or reopen Dreams to retry.`,
+            'error',
+            'Could not load routine',
+          );
+        }
         return null;
       }),
       callTool<{ config?: AppConfigInfo }>('dreams_config', { action: 'get' }).catch((err) => {
-        if (!background) showToast(`Failed to load app config: ${errorText(err)}`);
+        if (!background) {
+          showToast(
+            `Could not load Dreams settings (${errorText(err)}). Open Settings or click Refresh to retry.`,
+            'error',
+            'Could not load settings',
+          );
+        }
         return null;
       }),
       pollRunStatusOnce(!state.activeJobId || state.runState?.status !== 'running'),
@@ -1731,7 +1769,13 @@ async function loadRoutine(opts?: { background?: boolean }): Promise<void> {
       renderSettingsPrefs();
     }
   } catch (err) {
-    if (!background) showToast(`Failed to load routine: ${errorText(err)}`);
+    if (!background) {
+      showToast(
+        `Could not load the routine pipeline (${errorText(err)}). Click Refresh to retry.`,
+        'error',
+        'Could not load routine',
+      );
+    }
   }
   if (state.tab === 'routine') {
     render();
@@ -1767,8 +1811,9 @@ async function bootHydration(): Promise<void> {
   await Promise.all([refreshAuthSettingsSilent(), hydrateWorkspaceData()]);
 }
 
-async function saveRoutineEager(): Promise<void> {
-  if (!state.pipeline) return;
+async function saveRoutineEager(): Promise<boolean> {
+  if (!state.pipeline) return false;
+  let saved = false;
   try {
     const res = await callTool<{ saved?: { pipeline?: PipelineConfig } }>('dreams_routine', {
       action: 'save',
@@ -1777,10 +1822,16 @@ async function saveRoutineEager(): Promise<void> {
     if (res?.saved?.pipeline) {
       state.pipeline = res.saved.pipeline;
     }
+    saved = true;
   } catch (err) {
-    showToast(`Save failed: ${errorText(err)}`);
+    showToast(
+      `Could not save routine changes (${errorText(err)}). Review your stage settings and try again.`,
+      'error',
+      'Could not save routine',
+    );
   }
   render();
+  return saved;
 }
 
 async function runStep(stepId: string): Promise<void> {
@@ -1846,10 +1897,11 @@ async function runStep(stepId: string): Promise<void> {
     startRunPolling();
     showToast(
       stepId === 'all'
-        ? 'Started full Dream routine'
+        ? 'Started full Dream routine.'
         : stepId === 'nap'
-          ? 'Started initial nap'
-          : `Started ${stepId}`,
+          ? 'Started initial nap.'
+          : `Started ${stepId}.`,
+      'info',
     );
   } catch (err) {
     state.runState = {
@@ -1857,7 +1909,11 @@ async function runStep(stepId: string): Promise<void> {
       step: stepId,
       error: errorText(err),
     };
-    showToast(`Could not start run: ${errorText(err)}`);
+    showToast(
+      `Could not start ${stepId} (${errorText(err)}). Check App AI in Settings and try again.`,
+      'error',
+      'Could not start run',
+    );
   }
   render();
 }
@@ -1873,7 +1929,7 @@ async function cancelRun(): Promise<void> {
       jobId = jobs.find((j) => j.state === 'running')?.id || '';
     }
     if (!jobId) {
-      showToast('No active job to cancel');
+      showToast('No active run to cancel.', 'info');
       return;
     }
     state.activeJobId = jobId;
@@ -1885,10 +1941,14 @@ async function cancelRun(): Promise<void> {
     if (snap && typeof snap.id === 'string') {
       state.runState = jobSnapshotToRunState(snap, state.runState?.step || '');
     }
-    showToast('Cancellation requested');
+    showToast('Cancellation requested.', 'info');
     await pollRunStatusOnce();
   } catch (err) {
-    showToast(`Cancel failed: ${errorText(err)}`);
+    showToast(
+      `Could not cancel the active run (${errorText(err)}). Refresh the Routine tab to check its current status.`,
+      'error',
+      'Could not cancel run',
+    );
   }
 }
 
@@ -2094,7 +2154,11 @@ async function loadMemoryAndStats(opts?: {
     }
   } catch (err) {
     if (reqSeq === memoryLoadSeq) {
-      showToast(`Failed to load memory: ${errorText(err)}`);
+      showToast(
+        `Could not load memory cards (${errorText(err)}). Click Refresh to retry.`,
+        'error',
+        'Could not load memory cards',
+      );
     }
   } finally {
     if (reqSeq === memoryLoadSeq) {
@@ -2118,7 +2182,11 @@ async function openCard(relPath: string): Promise<void> {
       state.selectedCard = res?.card ?? null;
     }
   } catch (err) {
-    showToast(`Read card failed: ${errorText(err)}`);
+    showToast(
+      `Could not open ${relPath} (${errorText(err)}). Return to the list and click Refresh to check if the card still exists.`,
+      'error',
+      'Could not open card',
+    );
   } finally {
     state.cardLoading = false;
     render();
@@ -2151,7 +2219,8 @@ async function combineSelectedInsights(): Promise<void> {
     state.selectedCardPaths = [];
     state.combineGuidance = '';
     showToast(
-      `Combined into "${res?.title || res?.slug || 'new insight'}" (${archivedCount} moved to Graveyard)`,
+      `Combined into "${res?.title || res?.slug || 'new insight'}" (${archivedCount} moved to Graveyard).`,
+      'success',
     );
     invalidateMemoryCaches();
     await loadMemoryAndStats({ forceStats: true });
@@ -2159,7 +2228,11 @@ async function combineSelectedInsights(): Promise<void> {
       await openCard(res.rel_path);
     }
   } catch (err) {
-    showToast(`Combine failed: ${errorText(err)}`);
+    showToast(
+      `Could not combine the selected insights (${errorText(err)}). Confirm at least two active insights are selected and App AI is configured in Settings.`,
+      'error',
+      'Could not combine insights',
+    );
   } finally {
     state.combineRunning = false;
     render();
@@ -2169,14 +2242,18 @@ async function combineSelectedInsights(): Promise<void> {
 async function reviveCard(slug: string): Promise<void> {
   try {
     await callTool('dreams_memory', { action: 'revive', slug });
-    showToast(`Revived ${slug}`);
+    showToast(`Revived ${slug}.`, 'success');
     state.selectedCard = null;
     state.selectedRelPath = '';
     state.confirmDeleteRel = '';
     invalidateMemoryCaches();
     await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
-    showToast(`Revive failed: ${errorText(err)}`);
+    showToast(
+      `Could not revive ${slug} (${errorText(err)}). Refresh the Graveyard list and try again.`,
+      'error',
+      'Could not revive card',
+    );
   }
 }
 
@@ -2194,11 +2271,15 @@ async function deleteCard(relPath: string): Promise<void> {
       state.detailReturnStack = [];
     }
     state.confirmDeleteRel = '';
-    showToast(isGraveyard ? 'Deleted forever' : 'Moved to graveyard');
+    showToast(isGraveyard ? 'Card deleted permanently.' : 'Moved card to Graveyard.', 'success');
     invalidateMemoryCaches();
     await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
-    showToast(`Delete failed: ${errorText(err)}`);
+    showToast(
+      `Could not delete ${relPath} (${errorText(err)}). Refresh the list and try again.`,
+      'error',
+      'Could not delete card',
+    );
   }
 }
 
@@ -2214,11 +2295,18 @@ async function deleteAllInCurrentLayer(): Promise<void> {
     state.selectedCard = null;
     state.detailReturnStack = [];
     state.confirmDeleteAllKind = '';
-    showToast(kind === 'graveyard' ? 'Graveyard emptied' : `Moved all ${kind} to graveyard`);
+    showToast(
+      kind === 'graveyard' ? 'Graveyard emptied.' : `Moved all ${kind} cards to Graveyard.`,
+      'success',
+    );
     invalidateMemoryCaches();
     await loadMemoryAndStats({ forceStats: true });
   } catch (err) {
-    showToast(`Delete all failed: ${errorText(err)}`);
+    showToast(
+      `Could not clear ${kind} cards (${errorText(err)}). Refresh the list and try again.`,
+      'error',
+      'Could not clear cards',
+    );
   }
 }
 
@@ -3895,7 +3983,9 @@ function bindEvents(root: HTMLElement): void {
     const trimmed = state.stagePromptDraft.trim();
     const def = (state.defaultPrompts[id] || '').trim();
     step.prompt = trimmed === def ? '' : trimmed;
-    void saveRoutineEager().then(() => showToast('Stage settings saved'));
+    void saveRoutineEager().then((ok) => {
+      if (ok) showToast('Stage settings saved.', 'success');
+    });
   });
 
   root.querySelector<HTMLButtonElement>('[data-action="reset-stage-prompt"]')?.addEventListener('click', (ev) => {
@@ -3905,7 +3995,9 @@ function bindEvents(root: HTMLElement): void {
     if (!step) return;
     step.prompt = '';
     state.stagePromptDraft = state.defaultPrompts[id] || '';
-    void saveRoutineEager().then(() => showToast('Reset prompt to default'));
+    void saveRoutineEager().then((ok) => {
+      if (ok) showToast('Reset stage prompt to default.', 'info');
+    });
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-action="run-step"]').forEach((el) => {
@@ -4045,8 +4137,14 @@ function bindEvents(root: HTMLElement): void {
     const md = state.selectedCard?.raw || state.selectedCard?.body || '';
     void navigator.clipboard
       .writeText(md)
-      .then(() => showToast('Copied Markdown to clipboard'))
-      .catch(() => showToast('Copy failed'));
+      .then(() => showToast('Copied Markdown to clipboard.', 'success'))
+      .catch(() =>
+        showToast(
+          'Could not copy Markdown to the clipboard. Select and copy the card text directly, or allow clipboard access for this view.',
+          'error',
+          'Clipboard unavailable',
+        ),
+      );
   });
 
   root.querySelector('[data-action="close-detail"]')?.addEventListener('click', () => {
@@ -4139,7 +4237,11 @@ async function boot(): Promise<void> {
     await bootHydration();
   } catch (err) {
     syncShell();
-    showToast(`Host connection unavailable: ${errorText(err)}`);
+    showToast(
+      `Could not connect to the Dreams host (${errorText(err)}). Reopen Dreams from your host app to reconnect.`,
+      'error',
+      'Host connection unavailable',
+    );
   }
 }
 
