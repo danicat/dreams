@@ -828,3 +828,28 @@ func TestStoreSecurityBoundariesLifecycleAndRecall(t *testing.T) {
 		t.Fatalf("DeleteCard(graveyard/broken.md) = (%v, %v), want (true, nil)", perm2, err)
 	}
 }
+
+func TestBuildManifestIncludesEpisodesAndUpdatedAt(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	manifest, err := store.BuildManifest(root)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	if manifest.UpdatedAt == "" {
+		t.Fatal("manifest.UpdatedAt is empty")
+	}
+	if len(manifest.Atlas) == 0 || manifest.Atlas[0].UpdatedAt == "" {
+		t.Fatalf("expected atlas entry with UpdatedAt, got %+v", manifest.Atlas)
+	}
+	if len(manifest.Episodes) == 0 {
+		t.Fatalf("expected manifest.Episodes to include seeded episodes, got empty")
+	}
+	ep := manifest.Episodes[0]
+	if ep.Path == "" || ep.UpdatedAt == "" || len(ep.Territories) == 0 {
+		t.Fatalf("unexpected manifest episode entry: %+v", ep)
+	}
+	if len(manifest.Insights) == 0 || manifest.Insights[0].UpdatedAt == "" {
+		t.Fatalf("expected insight entry with UpdatedAt, got %+v", manifest.Insights)
+	}
+}

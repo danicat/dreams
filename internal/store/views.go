@@ -42,6 +42,19 @@ type AtlasEntry struct {
 	WhenToRead       string   `json:"when_to_read"`
 	WorkspaceMarkers []string `json:"workspace_markers"`
 	ADRTitles        []string `json:"adr_titles"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+}
+
+// EpisodeEntry is a precomputed episodic session record in manifest.json.
+type EpisodeEntry struct {
+	Slug        string   `json:"slug"`
+	Path        string   `json:"path"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	WhenToRead  string   `json:"when_to_read"`
+	Salience    string   `json:"salience,omitempty"`
+	Territories []string `json:"territories"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
 }
 
 // InsightEntry is a precomputed active insight record in manifest.json.
@@ -61,15 +74,42 @@ type InsightEntry struct {
 	Territories       []string           `json:"territories"`
 	PromotionEligible bool               `json:"promotion_eligible,omitempty"`
 	PromotionNote     *okf.PromotionNote `json:"promotion_note,omitempty"`
+	UpdatedAt         string             `json:"updated_at,omitempty"`
 }
 
-// Manifest is the precomputed JSON index consumed by the SessionStart hook and visualizer.
+// Manifest is the precomputed JSON index consumed by the SessionStart / PreInvocation hooks and visualizer.
 type Manifest struct {
 	OKFVersion     string         `json:"okf_version"`
 	UpdatedAt      string         `json:"updated_at"`
 	Atlas          []AtlasEntry   `json:"atlas"`
+	Episodes       []EpisodeEntry `json:"episodes,omitempty"`
 	Insights       []InsightEntry `json:"insights"`
 	GraveyardCount int            `json:"graveyard_count"`
+}
+
+func docUpdatedAtISO(doc Doc) string {
+	var best time.Time
+	if !doc.ModTime.IsZero() {
+		best = doc.ModTime.UTC()
+	}
+	if doc.Meta.Generated != nil {
+		raw := strings.TrimSpace(doc.Meta.Generated.At)
+		if raw != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				if parsed.UTC().After(best) {
+					best = parsed.UTC()
+				}
+			} else if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+				if parsed.UTC().After(best) {
+					best = parsed.UTC()
+				}
+			}
+		}
+	}
+	if best.IsZero() {
+		return ""
+	}
+	return best.Format(time.RFC3339)
 }
 
 // BuildManifest scans the OKF bundle at root and builds the precomputed Manifest.
@@ -118,6 +158,7 @@ func BuildManifest(root string) (Manifest, error) {
 			WhenToRead:       okf.CleanTrigger(doc.Meta.WhenToRead, 200),
 			WorkspaceMarkers: markers,
 			ADRTitles:        adrs,
+			UpdatedAt:        docUpdatedAtISO(doc),
 		})
 	}
 
@@ -187,6 +228,7 @@ func BuildManifest(root string) (Manifest, error) {
 			Territories:       terrs,
 			PromotionEligible: doc.Meta.Score >= score.PromotionThreshold,
 			PromotionNote:     doc.Meta.Promotion,
+			UpdatedAt:         docUpdatedAtISO(doc),
 		})
 	}
 	sort.Slice(insightEntries, func(i, j int) bool {
@@ -205,6 +247,51 @@ func BuildManifest(root string) (Manifest, error) {
 		return insightEntries[i].Slug < insightEntries[j].Slug
 	})
 
+	epDocs, err := ListDocs(filepath.Join(root, "episodes"))
+	if err != nil {
+		return Manifest{}, err
+	}
+	episodeEntries := make([]EpisodeEntry, 0, len(epDocs))
+	for _, doc := range epDocs {
+		if doc.Meta.Status == "archived" || doc.Meta.Status == "graveyard" {
+			continue
+		}
+		terrSet := make(map[string]struct{})
+		for _, t := range doc.Meta.Territories {
+			if strings.TrimSpace(t) == "" {
+				continue
+			}
+			canon := okf.CanonicalizeTerritory(t)
+			if _, arch := archivedSlugs[canon]; !arch && canon != "" {
+				terrSet[canon] = struct{}{}
+			}
+		}
+		title := doc.Meta.Title
+		if title == "" {
+			title = doc.Slug
+		}
+		sal := strings.TrimSpace(doc.Meta.Salience)
+		if sal == "" {
+			sal = "notable"
+		}
+		episodeEntries = append(episodeEntries, EpisodeEntry{
+			Slug:        doc.Slug,
+			Path:        "episodes/" + doc.Name,
+			Title:       title,
+			Description: okf.CleanSummary(doc.Meta.Description, 220),
+			WhenToRead:  okf.CleanTrigger(doc.Meta.WhenToRead, 200),
+			Salience:    sal,
+			Territories: sortedKeys(terrSet),
+			UpdatedAt:   docUpdatedAtISO(doc),
+		})
+	}
+	sort.Slice(episodeEntries, func(i, j int) bool {
+		if episodeEntries[i].UpdatedAt != episodeEntries[j].UpdatedAt {
+			return episodeEntries[i].UpdatedAt > episodeEntries[j].UpdatedAt
+		}
+		return episodeEntries[i].Slug > episodeEntries[j].Slug
+	})
+
 	graveDocs, err := ListDocs(filepath.Join(root, "graveyard"))
 	if err != nil {
 		return Manifest{}, err
@@ -214,6 +301,7 @@ func BuildManifest(root string) (Manifest, error) {
 		OKFVersion:     okf.Version,
 		UpdatedAt:      utcNowISO(),
 		Atlas:          atlasEntries,
+		Episodes:       episodeEntries,
 		Insights:       insightEntries,
 		GraveyardCount: len(graveDocs),
 	}, nil

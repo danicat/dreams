@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeManifest(t *testing.T, okfDir string, doc manifestDoc) {
@@ -297,5 +298,326 @@ func TestBuildSessionStartFallbackMarkersAndTrimUnder3200(t *testing.T) {
 	// Telemetry must not be written when DREAM_DISABLE_TELEMETRY=1.
 	if _, err := os.Stat(filepath.Join(okfDir, "telemetry.jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("telemetry.jsonl should not exist when disabled")
+	}
+}
+
+func TestBuildPreInvocationWatermarkAndDeltaRefresh(t *testing.T) {
+	isolateHookEnv(t)
+	okfDir := t.TempDir()
+	stateDir := t.TempDir()
+	wsDir := filepath.Join(t.TempDir(), "dreams")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T03:00:00Z",
+		Atlas: []manifestAtlas{
+			{
+				Slug:        "dreams",
+				Path:        "atlas/dreams.md",
+				Title:       "Dreams",
+				WhenToRead:  "Working in dreams repo",
+				Description: "Core architecture",
+				UpdatedAt:   "2026-12-26T02:00:00Z",
+			},
+		},
+		Insights: []manifestInsight{
+			{
+				Slug:        "old-insight",
+				Path:        "insights/old-insight.md",
+				Title:       "Old Insight",
+				Origin:      "internal",
+				WhenToRead:  "Old trigger",
+				Description: "Already present before session start",
+				Territories: []string{"dreams"},
+				UpdatedAt:   "2026-12-25T20:00:00Z",
+			},
+		},
+	})
+
+	startPayload, _ := json.Marshal(map[string]any{
+		"sessionId":      "sess-long-running",
+		"workspacePaths": []string{wsDir},
+	})
+	if _, err := BuildSessionStartWithState(startPayload, okfDir, stateDir, "dreams"); err != nil {
+		t.Fatalf("BuildSessionStartWithState: %v", err)
+	}
+
+	// Verify watermark file created with 0600 permissions under stateDir/hook_state.
+	wmPath := filepath.Join(stateDir, "hook_state", "sess-long-running.json")
+	st, err := os.Stat(wmPath)
+	if err != nil {
+		t.Fatalf("stat watermark: %v", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("watermark perm = %o, want 0600", st.Mode().Perm())
+	}
+
+	// 1. Unchanged manifest must short-circuit to {} in <5ms.
+	preTurn0, _ := json.Marshal(map[string]any{
+		"sessionId":      "sess-long-running",
+		"workspacePaths": []string{wsDir},
+		"invocationNum":  0,
+	})
+	start := time.Now()
+	out, err := BuildPreInvocation(preTurn0, okfDir, stateDir, "dreams")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("BuildPreInvocation unchanged: %v", err)
+	}
+	if string(out) != "{}" {
+		t.Fatalf("unchanged PreInvocation = %s, want {}", string(out))
+	}
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("unchanged PreInvocation took %v, expected sub-5ms fast path", elapsed)
+	}
+
+	// 2. Consolidation lands new atlas update, episode, and insight (plus untouched old insight).
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T04:00:00Z",
+		Atlas: []manifestAtlas{
+			{
+				Slug:        "dreams",
+				Path:        "atlas/dreams.md",
+				Title:       "Dreams",
+				WhenToRead:  "Working in dreams repo",
+				ADRTitles:   []string{"PreInvocation Watermark Refresh"},
+				UpdatedAt:   "2026-12-26T03:55:00Z",
+			},
+			{
+				Slug:      "dreams",
+				Path:      "../escape.md",
+				Title:     "Escaped Atlas",
+				UpdatedAt: "2026-12-26T03:59:00Z",
+			},
+		},
+		Episodes: []manifestEpisode{
+			{
+				Slug:        "20261226_tb0160",
+				Path:        "episodes/20261226_tb0160.md",
+				Title:       "Hook Watermark Session",
+				Description: "Implemented PreInvocation delta refresh.",
+				WhenToRead:  "Continuing hook refresh work",
+				Salience:    "high",
+				Territories: []string{"dreams"},
+				UpdatedAt:   "2026-12-26T03:58:00Z",
+			},
+		},
+		Insights: []manifestInsight{
+			{
+				Slug:        "old-insight",
+				Path:        "insights/old-insight.md",
+				Title:       "Old Insight",
+				Origin:      "internal",
+				WhenToRead:  "Old trigger",
+				Description: "Already present before session start",
+				Territories: []string{"dreams"},
+				UpdatedAt:   "2026-12-25T20:00:00Z",
+			},
+			{
+				Slug:        "new-insight",
+				Path:        "insights/new-insight.md",
+				Title:       "Delta Refresh Pattern",
+				Origin:      "external",
+				ProofTier:   "T1",
+				WhenToRead:  "Refreshing memory inside long-running sessions",
+				Description: "Check manifest watermark before injecting deltas.",
+				Territories: []string{"dreams"},
+				UpdatedAt:   "2026-12-26T03:59:00Z",
+			},
+		},
+	})
+
+	// 3. Sub-turn invocation (invocationNum > 0) must short-circuit to {} even when manifest advanced.
+	preTurnSub, _ := json.Marshal(map[string]any{
+		"sessionId":      "sess-long-running",
+		"workspacePaths": []string{wsDir},
+		"invocationNum":  1,
+	})
+	outSub, err := BuildPreInvocation(preTurnSub, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation invocationNum=1: %v", err)
+	}
+	if string(outSub) != "{}" {
+		t.Fatalf("invocationNum=1 PreInvocation = %s, want {}", string(outSub))
+	}
+
+	// 4. Next turn start (invocationNum=0) injects compact delta across atlas, episodes, insights.
+	outRefresh, err := BuildPreInvocation(preTurn0, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation refresh: %v", err)
+	}
+	step := decodeHookStep(t, outRefresh)
+	msg := step.SystemMessage
+	for _, want := range []string{
+		"# Dream Memory Refresh",
+		"Updated Atlas Architecture and Traps",
+		"PreInvocation Watermark Refresh",
+		"Updated Episodes",
+		"**Hook Watermark Session** [high]",
+		"Read when: Continuing hook refresh work",
+		"Updated Insights",
+		"**Delta Refresh Pattern** [external · T1]",
+		"Read when: Refreshing memory inside long-running sessions",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refresh message missing %q:\n%s", want, msg)
+		}
+	}
+	for _, forbid := range []string{"Old Insight", "Escaped Atlas", "escape.md"} {
+		if strings.Contains(msg, forbid) {
+			t.Errorf("refresh message should not contain %q:\n%s", forbid, msg)
+		}
+	}
+	if n := len([]rune(msg)); n > MaxInjectChars {
+		t.Fatalf("refresh message length = %d runes, want <= %d", n, MaxInjectChars)
+	}
+	if step.Metadata == nil || !strings.Contains(step.Metadata.UserMarkdown, "Dream Memory Refreshed") {
+		t.Fatalf("expected refresh user_markdown metadata, got %+v", step.Metadata)
+	}
+
+	// 5. Next turn with same manifest must immediately return {} (watermark advanced).
+	outRepeat, err := BuildPreInvocation(preTurn0, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation repeat: %v", err)
+	}
+	if string(outRepeat) != "{}" {
+		t.Fatalf("repeat PreInvocation = %s, want {}", string(outRepeat))
+	}
+
+	// 6. Unrelated territory consolidation advances watermark silently and returns {}.
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T05:00:00Z",
+		Atlas: []manifestAtlas{
+			{
+				Slug:      "dreams",
+				Path:      "atlas/dreams.md",
+				Title:     "Dreams",
+				UpdatedAt: "2026-12-26T03:55:00Z",
+			},
+			{
+				Slug:      "other-repo",
+				Path:      "atlas/other-repo.md",
+				Title:     "Other Repo",
+				UpdatedAt: "2026-12-26T04:55:00Z",
+			},
+		},
+	})
+	outUnrelated, err := BuildPreInvocation(preTurn0, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation unrelated: %v", err)
+	}
+	if string(outUnrelated) != "{}" {
+		t.Fatalf("unrelated territory PreInvocation = %s, want {}", string(outUnrelated))
+	}
+	wm, ok, err := readSessionWatermark(okfDir, stateDir, "sess-long-running")
+	if err != nil || !ok || wm.ManifestUpdatedAt != "2026-12-26T05:00:00Z" {
+		t.Fatalf("expected watermark advanced to 05:00:00Z, got (%+v, %v, %v)", wm, ok, err)
+	}
+}
+
+func TestBuildPreInvocationUnscopedManagerAndExclusions(t *testing.T) {
+	isolateHookEnv(t)
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	okfDir := t.TempDir()
+	stateDir := t.TempDir()
+
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T03:00:00Z",
+		Atlas: []manifestAtlas{
+			{Slug: "tabby", Path: "atlas/tabby.md", Title: "Tabby", UpdatedAt: "2026-12-26T02:00:00Z"},
+		},
+	})
+
+	// 1. First PreInvocation with no prior watermark arms baseline and returns {}.
+	mgrPayload, _ := json.Marshal(map[string]any{
+		"conversationId": "mgr-conv-1",
+		"invocationNum":  0,
+	})
+	outInit, err := BuildPreInvocation(mgrPayload, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation baseline init: %v", err)
+	}
+	if string(outInit) != "{}" {
+		t.Fatalf("baseline init = %s, want {}", string(outInit))
+	}
+
+	// 2. New consolidation in any territory surfaces for unscoped Manager session.
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T04:00:00Z",
+		Atlas: []manifestAtlas{
+			{Slug: "tabby", Path: "atlas/tabby.md", Title: "Tabby", WhenToRead: "Managing Tabby boards", UpdatedAt: "2026-12-26T03:30:00Z"},
+		},
+		Episodes: []manifestEpisode{
+			{Slug: "ep-1", Path: "episodes/ep-1.md", Title: "Wave 8 Dispatch", Description: "Coordinated PO sessions.", Territories: []string{"tabby"}, UpdatedAt: "2026-12-26T03:45:00Z"},
+		},
+	})
+	outMgr, err := BuildPreInvocation(mgrPayload, okfDir, stateDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildPreInvocation unscoped manager: %v", err)
+	}
+	msg := decodeSystemMessage(t, outMgr)
+	if !strings.Contains(msg, "**Tabby**") || !strings.Contains(msg, "**Wave 8 Dispatch**") || !strings.Contains(msg, "Read when:") {
+		t.Fatalf("unexpected unscoped manager refresh:\n%s", msg)
+	}
+
+	// 3. Subagent and DreamEngine sessions remain excluded on PreInvocation.
+	subTF := filepath.Join(t.TempDir(), "sub.jsonl")
+	_ = os.WriteFile(subTF, []byte(`{"step_index":0,"source":"SYSTEM","type":"USER_INPUT","content":"subagent"}`+"\n"), 0o600)
+	dreamTF := filepath.Join(t.TempDir(), "dream.jsonl")
+	_ = os.WriteFile(dreamTF, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"[DREAM_ENGINE_SESSION] run"}`+"\n"), 0o600)
+	for _, tf := range []string{subTF, dreamTF} {
+		payload, _ := json.Marshal(map[string]any{"sessionId": "ignored-sess", "transcriptPath": tf, "invocationNum": 0})
+		out, err := BuildPreInvocation(payload, okfDir, stateDir, "dreams")
+		if err != nil || string(out) != "{}" {
+			t.Fatalf("expected {} for %s, got (%s, %v)", tf, string(out), err)
+		}
+	}
+
+	// 4. Malformed JSON fails fast.
+	if _, err := BuildPreInvocation([]byte(`{bad json`), okfDir, stateDir, "dreams"); err == nil {
+		t.Fatal("expected error on invalid PreInvocation JSON")
+	}
+}
+
+func TestComputeRefreshDeltaValidationAndScoping(t *testing.T) {
+	isolateHookEnv(t)
+	okfDir := t.TempDir()
+
+	// Invalid since must fail fast with RFC3339 guidance.
+	if _, err := ComputeRefreshDelta(okfDir, "yesterday", "", nil); err == nil || !strings.Contains(err.Error(), "RFC3339") {
+		t.Fatalf("expected RFC3339 error for bad since, got %v", err)
+	}
+
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-26T04:00:00Z",
+		Atlas: []manifestAtlas{
+			{Slug: "dreams", Path: "atlas/dreams.md", Title: "Dreams", UpdatedAt: "2026-12-26T03:30:00Z"},
+			{Slug: "catwalk", Path: "atlas/catwalk.md", Title: "Catwalk", UpdatedAt: "2026-12-26T03:30:00Z"},
+		},
+		Episodes: []manifestEpisode{
+			{Slug: "ep-d", Path: "episodes/ep-d.md", Title: "Dreams Ep", Territories: []string{"dreams"}, UpdatedAt: "2026-12-26T03:40:00Z"},
+			{Slug: "ep-c", Path: "episodes/ep-c.md", Title: "Catwalk Ep", Territories: []string{"catwalk"}, UpdatedAt: "2026-12-26T03:40:00Z"},
+		},
+	})
+
+	scoped, err := ComputeRefreshDelta(okfDir, "2026-12-26T03:00:00Z", "dreams", nil)
+	if err != nil {
+		t.Fatalf("ComputeRefreshDelta scoped: %v", err)
+	}
+	if !scoped.Changed || len(scoped.Atlas) != 1 || len(scoped.Episodes) != 1 || scoped.Total != 2 {
+		t.Fatalf("unexpected scoped delta: %+v", scoped)
+	}
+	if scoped.Atlas[0].Slug != "dreams" || scoped.Episodes[0].Slug != "ep-d" {
+		t.Fatalf("territory scoping leaked other repo: %+v", scoped)
+	}
+
+	unchanged, err := ComputeRefreshDelta(okfDir, "2026-12-26T04:00:00Z", "dreams", nil)
+	if err != nil {
+		t.Fatalf("ComputeRefreshDelta unchanged: %v", err)
+	}
+	if unchanged.Changed || unchanged.Total != 0 {
+		t.Fatalf("expected unchanged delta, got %+v", unchanged)
 	}
 }

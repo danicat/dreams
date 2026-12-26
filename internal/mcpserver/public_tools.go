@@ -25,6 +25,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/danicat/dreams/internal/engine"
+	"github.com/danicat/dreams/internal/hook"
 	"github.com/danicat/dreams/internal/store"
 )
 
@@ -32,13 +33,15 @@ import (
 
 // DreamsMemoryInput configures the model-visible dreams_memory tool.
 type DreamsMemoryInput struct {
-	Action    string `json:"action" jsonschema:"Action: list, read, search, graph, stats, revive, delete, or delete_all"`
+	Action    string `json:"action" jsonschema:"Action: list, read, search, refresh, graph, stats, revive, delete, or delete_all"`
 	Kind      string `json:"kind,omitempty" jsonschema:"Layer filter for list or delete_all: atlas, insights, episodes, graveyard, or all"`
 	RelPath   string `json:"rel_path,omitempty" jsonschema:"Bundle-relative card path for read or delete (e.g. insights/my-card.md)"`
 	Path      string `json:"path,omitempty" jsonschema:"Alias for rel_path"`
 	Slug      string `json:"slug,omitempty" jsonschema:"Graveyard card slug for revive"`
 	Query     string `json:"query,omitempty" jsonschema:"Keyword search query for search"`
-	Territory string `json:"territory,omitempty" jsonschema:"Optional project territory slug filter for list or search"`
+	Territory string `json:"territory,omitempty" jsonschema:"Optional project territory slug filter for list, search, or refresh"`
+	Since     string `json:"since,omitempty" jsonschema:"Optional RFC3339 manifest watermark timestamp for refresh (e.g. 2026-12-26T03:00:00Z)"`
+	Workspace string `json:"workspace,omitempty" jsonschema:"Optional workspace directory path to scope refresh cards"`
 	ShowAll   bool   `json:"show_all,omitempty" jsonschema:"Return the full root memory index for search"`
 	Limit     int    `json:"limit,omitempty" jsonschema:"Optional maximum number of cards to return for list"`
 	Days      int    `json:"days,omitempty" jsonschema:"Trailing window in days for stats (0 = all history)"`
@@ -52,6 +55,7 @@ type DreamsMemoryOutput struct {
 	List      *ListMemoryOutput   `json:"list,omitempty"`
 	Card      *ReadCardOutput     `json:"card,omitempty"`
 	Search    *store.RecallResult `json:"search,omitempty"`
+	Refresh   *hook.RefreshResult `json:"refresh,omitempty"`
 	Graph     *MemoryGraphData    `json:"graph,omitempty"`
 	Stats     *GetStatsOutput     `json:"stats,omitempty"`
 	Revive    *ReviveCardOutput   `json:"revive,omitempty"`
@@ -135,7 +139,7 @@ func (s *Server) registerPublicTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "dreams_memory",
 		Title:       "Dreams Memory",
-		Description: "Browse, read, search, graph, view telemetry stats, revive, or delete Dreams memory cards across atlas, insights, episodes, and graveyard. Requires confirm: true for permanent graveyard deletes and delete_all.",
+		Description: "Browse, read, search, refresh deltas since a watermark, graph, view telemetry stats, revive, or delete Dreams memory cards across atlas, insights, episodes, and graveyard. Requires confirm: true for permanent graveyard deletes and delete_all.",
 	}, s.handleDreamsMemory)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
@@ -206,6 +210,17 @@ func (s *Server) handleDreamsMemory(ctx context.Context, req *mcp.CallToolReques
 		}
 		return nil, DreamsMemoryOutput{Action: action, Search: &res}, nil
 
+	case "refresh":
+		var workspaceRoots []string
+		if ws := strings.TrimSpace(in.Workspace); ws != "" {
+			workspaceRoots = []string{ws}
+		}
+		res, err := hook.ComputeRefreshDelta(s.cfg.OKFDir, in.Since, in.Territory, workspaceRoots)
+		if err != nil {
+			return nil, DreamsMemoryOutput{}, err
+		}
+		return nil, DreamsMemoryOutput{Action: action, Refresh: &res}, nil
+
 	case "graph":
 		_, out, err := s.handleGetMemoryGraph(ctx, req, EmptyInput{})
 		if err != nil {
@@ -263,7 +278,7 @@ func (s *Server) handleDreamsMemory(ctx context.Context, req *mcp.CallToolReques
 		return nil, DreamsMemoryOutput{Action: action, DeleteAll: &out}, nil
 
 	default:
-		return nil, DreamsMemoryOutput{}, fmt.Errorf("unsupported dreams_memory action %q; expected one of: list, read, search, graph, stats, revive, delete, delete_all", in.Action)
+		return nil, DreamsMemoryOutput{}, fmt.Errorf("unsupported dreams_memory action %q; expected one of: list, read, search, refresh, graph, stats, revive, delete, delete_all", in.Action)
 	}
 }
 

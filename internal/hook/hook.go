@@ -18,6 +18,8 @@
 package hook
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +40,8 @@ const (
 	MaxInjectChars = 3200
 	// MaxAtlas caps the number of atlas territory cards injected per session.
 	MaxAtlas = 2
+	// MaxEpisodes caps the number of updated episode cards surfaced per refresh.
+	MaxEpisodes = 4
 	// MaxInsights caps the number of unified insight cards injected per session.
 	MaxInsights = 6
 )
@@ -73,6 +77,7 @@ type systemMessageBody struct {
 type manifestDoc struct {
 	UpdatedAt string            `json:"updated_at"`
 	Atlas     []manifestAtlas   `json:"atlas"`
+	Episodes  []manifestEpisode `json:"episodes,omitempty"`
 	Insights  []manifestInsight `json:"insights"`
 }
 
@@ -84,6 +89,18 @@ type manifestAtlas struct {
 	WhenToRead       string   `json:"when_to_read"`
 	WorkspaceMarkers []string `json:"workspace_markers"`
 	ADRTitles        []string `json:"adr_titles"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+}
+
+type manifestEpisode struct {
+	Slug        string   `json:"slug"`
+	Path        string   `json:"path"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	WhenToRead  string   `json:"when_to_read"`
+	Salience    string   `json:"salience,omitempty"`
+	Territories []string `json:"territories"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
 }
 
 type manifestInsight struct {
@@ -96,6 +113,44 @@ type manifestInsight struct {
 	Score       int      `json:"score"`
 	ProofTier   string   `json:"proof_tier"`
 	Territories []string `json:"territories"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+// RefreshCard describes a single updated atlas, episode, or insight card
+// surfaced by a memory refresh delta.
+type RefreshCard struct {
+	Kind        string   `json:"kind"`
+	Slug        string   `json:"slug"`
+	RelPath     string   `json:"rel_path"`
+	AbsPath     string   `json:"abs_path"`
+	Title       string   `json:"title"`
+	Description string   `json:"description,omitempty"`
+	WhenToRead  string   `json:"when_to_read,omitempty"`
+	Origin      string   `json:"origin,omitempty"`
+	ProofTier   string   `json:"proof_tier,omitempty"`
+	Salience    string   `json:"salience,omitempty"`
+	Territories []string `json:"territories,omitempty"`
+	ADRTitles   []string `json:"adr_titles,omitempty"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+// RefreshResult holds the current manifest watermark and any atlas, episode,
+// or insight cards updated after Since.
+type RefreshResult struct {
+	ManifestUpdatedAt string        `json:"manifest_updated_at"`
+	Since             string        `json:"since,omitempty"`
+	Changed           bool          `json:"changed"`
+	ScopedTerritories []string      `json:"scoped_territories,omitempty"`
+	Atlas             []RefreshCard `json:"atlas,omitempty"`
+	Episodes          []RefreshCard `json:"episodes,omitempty"`
+	Insights          []RefreshCard `json:"insights,omitempty"`
+	Total             int           `json:"total"`
+}
+
+type sessionWatermark struct {
+	SessionID         string `json:"session_id"`
+	ManifestUpdatedAt string `json:"manifest_updated_at"`
+	UpdatedAt         string `json:"updated_at"`
 }
 
 type injectTelemetryEvent struct {
@@ -104,6 +159,7 @@ type injectTelemetryEvent struct {
 	SessionID       string   `json:"session_id"`
 	Workspace       string   `json:"workspace"`
 	AtlasOffered    []string `json:"atlas_offered"`
+	EpisodesOffered []string `json:"episodes_offered,omitempty"`
 	InsightsOffered []string `json:"insights_offered"`
 }
 
@@ -119,6 +175,13 @@ type matchedInsight struct {
 // RunSessionStart reads the SessionStart JSON payload from r, builds the
 // injection response for okfDir, and writes the JSON response to w.
 func RunSessionStart(r io.Reader, w io.Writer, okfDir string) error {
+	return RunSessionStartWithState(r, w, okfDir, "")
+}
+
+// RunSessionStartWithState reads the SessionStart JSON payload from r, builds
+// the injection response for okfDir, records the session's initial manifest
+// watermark under stateDir, and writes the JSON response to w.
+func RunSessionStartWithState(r io.Reader, w io.Writer, okfDir, stateDir string) error {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return fmt.Errorf("read session start input: %w", err)
@@ -127,7 +190,7 @@ func RunSessionStart(r io.Reader, w io.Writer, okfDir string) error {
 	if err != nil || strings.TrimSpace(binPath) == "" {
 		binPath = "dreams"
 	}
-	out, err := BuildSessionStart(raw, okfDir, binPath)
+	out, err := BuildSessionStartWithState(raw, okfDir, stateDir, binPath)
 	if err != nil {
 		return err
 	}
@@ -138,6 +201,14 @@ func RunSessionStart(r io.Reader, w io.Writer, okfDir string) error {
 // BuildSessionStart computes the SessionStart hook JSON response from
 // inputJSON using the precomputed manifest.json in okfDir.
 func BuildSessionStart(inputJSON []byte, okfDir string, binPath string) ([]byte, error) {
+	return BuildSessionStartWithState(inputJSON, okfDir, "", binPath)
+}
+
+// BuildSessionStartWithState computes the SessionStart hook JSON response from
+// inputJSON using manifest.json in okfDir and records the initial per-session
+// manifest watermark under stateDir (defaulting to okfDir/.hook_state when
+// stateDir is empty).
+func BuildSessionStartWithState(inputJSON []byte, okfDir, stateDir, binPath string) ([]byte, error) {
 	input, err := parseHookInput(inputJSON)
 	if err != nil {
 		return nil, fmt.Errorf("parse session start payload: %w", err)
@@ -162,11 +233,349 @@ func BuildSessionStart(inputJSON []byte, okfDir string, binPath string) ([]byte,
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return nil, fmt.Errorf("parse manifest %s: %w", manifestPath, err)
 	}
-	if len(manifest.Atlas) == 0 && len(manifest.Insights) == 0 {
+	if sid := resolveSessionID(input); sid != "" && strings.TrimSpace(manifest.UpdatedAt) != "" {
+		_ = writeSessionWatermark(okfDir, stateDir, sid, strings.TrimSpace(manifest.UpdatedAt))
+	}
+	if len(manifest.Atlas) == 0 && len(manifest.Episodes) == 0 && len(manifest.Insights) == 0 {
 		return marshalMessage(renderUninitializedMessage(okfDir, binPath), "")
 	}
 
 	return buildInjection(input, manifest, okfDir, binPath, false)
+}
+
+// RunPreInvocation reads the PreInvocation JSON payload from r, checks whether
+// manifest.json has advanced since the session's recorded watermark, and writes
+// either `{}` (no-op) or a compact delta refresh injection to w.
+func RunPreInvocation(r io.Reader, w io.Writer, okfDir, stateDir string) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("read pre-invocation input: %w", err)
+	}
+	binPath, err := os.Executable()
+	if err != nil || strings.TrimSpace(binPath) == "" {
+		binPath = "dreams"
+	}
+	out, err := BuildPreInvocation(raw, okfDir, stateDir, binPath)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(out, '\n'))
+	return err
+}
+
+// BuildPreInvocation evaluates the per-session manifest watermark and returns
+// `{}` when unchanged, on sub-turn invocations (invocationNum > 0), or for
+// subagent/DreamEngine sessions. When new consolidations landed after the
+// session's watermark, it advances the watermark and returns a compact
+// `# Dream Memory Refresh` injection covering updated atlas/, episodes/, and
+// insights/ cards.
+func BuildPreInvocation(inputJSON []byte, okfDir, stateDir, binPath string) ([]byte, error) {
+	input, err := parseHookInput(inputJSON)
+	if err != nil {
+		return nil, fmt.Errorf("parse pre-invocation payload: %w", err)
+	}
+	if input.InvocationNum != nil && *input.InvocationNum > 0 {
+		return []byte("{}"), nil
+	}
+	if binPath == "" {
+		binPath = "dreams"
+	}
+	if isSubagentOrDreamSession(input.TranscriptPath) {
+		return []byte("{}"), nil
+	}
+
+	sid := resolveSessionID(input)
+	if sid == "" {
+		return []byte("{}"), nil
+	}
+
+	manifestPath := filepath.Join(okfDir, "manifest.json")
+	manifestBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []byte("{}"), nil
+		}
+		return nil, fmt.Errorf("read manifest %s: %w", manifestPath, err)
+	}
+
+	var manifest manifestDoc
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return nil, fmt.Errorf("parse manifest %s: %w", manifestPath, err)
+	}
+	currentUpdatedAt := strings.TrimSpace(manifest.UpdatedAt)
+	if currentUpdatedAt == "" {
+		return []byte("{}"), nil
+	}
+
+	wm, exists, err := readSessionWatermark(okfDir, stateDir, sid)
+	if err != nil {
+		return nil, fmt.Errorf("read session watermark: %w", err)
+	}
+	if !exists {
+		if err := writeSessionWatermark(okfDir, stateDir, sid, currentUpdatedAt); err != nil {
+			return nil, fmt.Errorf("initialize session watermark: %w", err)
+		}
+		return []byte("{}"), nil
+	}
+
+	prevUpdatedAt := strings.TrimSpace(wm.ManifestUpdatedAt)
+	if prevUpdatedAt == currentUpdatedAt {
+		return []byte("{}"), nil
+	}
+	if prevUpdatedAt != "" && !isAfterTimestamp(currentUpdatedAt, prevUpdatedAt) {
+		return []byte("{}"), nil
+	}
+
+	rawWS := parseWorkspacePaths(input.WorkspacePaths)
+	if input.CWD != "" && !containsString(rawWS, input.CWD) {
+		rawWS = append(rawWS, input.CWD)
+	}
+	workspaceRoots := filterWorkspaceRoots(rawWS)
+
+	delta, err := computeRefreshDeltaFromManifest(manifest, okfDir, prevUpdatedAt, "", workspaceRoots)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := writeSessionWatermark(okfDir, stateDir, sid, currentUpdatedAt); err != nil {
+		return nil, fmt.Errorf("update session watermark: %w", err)
+	}
+	if delta.Total == 0 {
+		return []byte("{}"), nil
+	}
+
+	return buildRefreshInjection(input, delta, okfDir, binPath, workspaceRoots)
+}
+
+// ComputeRefreshDelta computes updated atlas/, episodes/, and insights/ cards
+// from manifest.json in okfDir strictly newer than since (RFC3339). When since
+// is empty, it returns the current manifest watermark and matching cards.
+// Scoping applies explicit territory first, then workspaceRoots, and falls back
+// to cross-territory refresh when neither is provided (unscoped sessions).
+func ComputeRefreshDelta(okfDir, since, territory string, workspaceRoots []string) (RefreshResult, error) {
+	trimmedSince := strings.TrimSpace(since)
+	if trimmedSince != "" {
+		if _, err := parseRFC3339(trimmedSince); err != nil {
+			return RefreshResult{}, fmt.Errorf("invalid since timestamp %q; expected RFC3339 format (e.g. 2026-12-26T00:00:00Z)", trimmedSince)
+		}
+	}
+
+	manifestPath := filepath.Join(okfDir, "manifest.json")
+	manifestBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RefreshResult{Since: trimmedSince, Changed: false}, nil
+		}
+		return RefreshResult{}, fmt.Errorf("read manifest %s: %w", manifestPath, err)
+	}
+
+	var manifest manifestDoc
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return RefreshResult{}, fmt.Errorf("parse manifest %s: %w", manifestPath, err)
+	}
+
+	filteredWS := filterWorkspaceRoots(workspaceRoots)
+	return computeRefreshDeltaFromManifest(manifest, okfDir, trimmedSince, territory, filteredWS)
+}
+
+func computeRefreshDeltaFromManifest(manifest manifestDoc, okfDir, since, territory string, workspaceRoots []string) (RefreshResult, error) {
+	currentUpdatedAt := strings.TrimSpace(manifest.UpdatedAt)
+	res := RefreshResult{
+		ManifestUpdatedAt: currentUpdatedAt,
+		Since:             since,
+	}
+	if currentUpdatedAt == "" {
+		return res, nil
+	}
+
+	var sinceTime time.Time
+	hasSince := since != ""
+	if hasSince {
+		var err error
+		sinceTime, err = parseRFC3339(since)
+		if err != nil {
+			return RefreshResult{}, fmt.Errorf("invalid since timestamp %q; expected RFC3339 format (e.g. 2026-12-26T00:00:00Z)", since)
+		}
+		if currentUpdatedAt == since {
+			return res, nil
+		}
+		if manifestTime, err := parseRFC3339(currentUpdatedAt); err == nil && !manifestTime.After(sinceTime) {
+			return res, nil
+		}
+		res.Changed = true
+	}
+
+	rootHandle, err := fsutil.OpenRoot(okfDir)
+	if err != nil {
+		return RefreshResult{}, fmt.Errorf("open dreams root %s: %w", okfDir, err)
+	}
+	defer rootHandle.Close()
+	absRoot := resolveDir(okfDir)
+
+	scoped := false
+	scopedSlugs := make(map[string]struct{})
+	if trimmedTerr := strings.TrimSpace(territory); trimmedTerr != "" {
+		if terr := okf.CanonicalizeTerritory(trimmedTerr); terr != "" {
+			scoped = true
+			scopedSlugs[terr] = struct{}{}
+		}
+	} else if len(workspaceRoots) > 0 {
+		scoped = true
+		for _, a := range matchAtlas(manifest.Atlas, workspaceRoots) {
+			if slug := okf.CanonicalizeTerritory(a.Slug); slug != "" {
+				scopedSlugs[slug] = struct{}{}
+			}
+		}
+		if len(scopedSlugs) == 0 {
+			for _, wp := range workspaceRoots {
+				if base := okf.CanonicalizeTerritory(filepath.Base(wp)); base != "" {
+					scopedSlugs[base] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if len(scopedSlugs) > 0 {
+		res.ScopedTerritories = make([]string, 0, len(scopedSlugs))
+		for s := range scopedSlugs {
+			res.ScopedTerritories = append(res.ScopedTerritories, s)
+		}
+		sort.Strings(res.ScopedTerritories)
+	}
+
+	for _, a := range manifest.Atlas {
+		if len(res.Atlas) >= MaxAtlas {
+			break
+		}
+		slug := okf.CanonicalizeTerritory(a.Slug)
+		if scoped {
+			if _, ok := scopedSlugs[slug]; !ok {
+				continue
+			}
+		}
+		if !cardUpdatedAfter(a.UpdatedAt, currentUpdatedAt, sinceTime, hasSince) {
+			continue
+		}
+		absPath, ok := safeCardPath(absRoot, rootHandle, a.Path)
+		if !ok {
+			continue
+		}
+		res.Atlas = append(res.Atlas, RefreshCard{
+			Kind:        "atlas",
+			Slug:        a.Slug,
+			RelPath:     a.Path,
+			AbsPath:     absPath,
+			Title:       okf.SafeInline(a.Title, 100),
+			Description: okf.SafeInline(a.Description, 220),
+			WhenToRead:  okf.SafeInline(a.WhenToRead, 200),
+			ADRTitles:   a.ADRTitles,
+			UpdatedAt:   effectiveUpdatedAt(a.UpdatedAt, currentUpdatedAt),
+		})
+	}
+
+	for _, ep := range manifest.Episodes {
+		if len(res.Episodes) >= MaxEpisodes {
+			break
+		}
+		if scoped && !intersectsTerritories(ep.Territories, scopedSlugs) {
+			continue
+		}
+		if !cardUpdatedAfter(ep.UpdatedAt, currentUpdatedAt, sinceTime, hasSince) {
+			continue
+		}
+		absPath, ok := safeCardPath(absRoot, rootHandle, ep.Path)
+		if !ok {
+			continue
+		}
+		res.Episodes = append(res.Episodes, RefreshCard{
+			Kind:        "episode",
+			Slug:        ep.Slug,
+			RelPath:     ep.Path,
+			AbsPath:     absPath,
+			Title:       okf.SafeInline(ep.Title, 100),
+			Description: okf.SafeInline(ep.Description, 220),
+			WhenToRead:  okf.SafeInline(ep.WhenToRead, 200),
+			Salience:    okf.SafeInline(ep.Salience, 16),
+			Territories: ep.Territories,
+			UpdatedAt:   effectiveUpdatedAt(ep.UpdatedAt, currentUpdatedAt),
+		})
+	}
+
+	for _, ins := range manifest.Insights {
+		if len(res.Insights) >= MaxInsights {
+			break
+		}
+		if scoped && !intersectsTerritories(ins.Territories, scopedSlugs) {
+			continue
+		}
+		if !cardUpdatedAfter(ins.UpdatedAt, currentUpdatedAt, sinceTime, hasSince) {
+			continue
+		}
+		absPath, ok := safeCardPath(absRoot, rootHandle, ins.Path)
+		if !ok {
+			continue
+		}
+		res.Insights = append(res.Insights, RefreshCard{
+			Kind:        "insight",
+			Slug:        ins.Slug,
+			RelPath:     ins.Path,
+			AbsPath:     absPath,
+			Title:       okf.SafeInline(ins.Title, 100),
+			Description: okf.SafeInline(ins.Description, 220),
+			WhenToRead:  okf.SafeInline(ins.WhenToRead, 200),
+			Origin:      okf.SafeInline(ins.Origin, 16),
+			ProofTier:   okf.SafeInline(ins.ProofTier, 8),
+			Territories: ins.Territories,
+			UpdatedAt:   effectiveUpdatedAt(ins.UpdatedAt, currentUpdatedAt),
+		})
+	}
+
+	res.Total = len(res.Atlas) + len(res.Episodes) + len(res.Insights)
+	if !hasSince {
+		res.Changed = res.Total > 0
+	}
+	return res, nil
+}
+
+func buildRefreshInjection(input SessionStartInput, delta RefreshResult, okfDir, binPath string, workspaceRoots []string) ([]byte, error) {
+	absRoot := resolveDir(okfDir)
+	keptAtlas := delta.Atlas
+	keptEpisodes := delta.Episodes
+	keptInsights := delta.Insights
+
+	message := renderRefreshMessage(absRoot, binPath, keptAtlas, keptEpisodes, keptInsights, delta.ScopedTerritories)
+	for len([]rune(message)) > MaxInjectChars && len(keptInsights) > 0 {
+		keptInsights = keptInsights[:len(keptInsights)-1]
+		message = renderRefreshMessage(absRoot, binPath, keptAtlas, keptEpisodes, keptInsights, delta.ScopedTerritories)
+	}
+	for len([]rune(message)) > MaxInjectChars && len(keptEpisodes) > 0 {
+		keptEpisodes = keptEpisodes[:len(keptEpisodes)-1]
+		message = renderRefreshMessage(absRoot, binPath, keptAtlas, keptEpisodes, keptInsights, delta.ScopedTerritories)
+	}
+	for len([]rune(message)) > MaxInjectChars && len(keptAtlas) > 1 {
+		keptAtlas = keptAtlas[:len(keptAtlas)-1]
+		message = renderRefreshMessage(absRoot, binPath, keptAtlas, keptEpisodes, keptInsights, delta.ScopedTerritories)
+	}
+
+	atlasPaths := make([]string, 0, len(keptAtlas))
+	for _, a := range keptAtlas {
+		atlasPaths = append(atlasPaths, a.RelPath)
+	}
+	episodePaths := make([]string, 0, len(keptEpisodes))
+	for _, ep := range keptEpisodes {
+		episodePaths = append(episodePaths, ep.RelPath)
+	}
+	insightPaths := make([]string, 0, len(keptInsights))
+	for _, ins := range keptInsights {
+		insightPaths = append(insightPaths, ins.RelPath)
+	}
+
+	if os.Getenv("DREAM_DISABLE_TELEMETRY") != "1" {
+		appendTelemetryEvent(okfDir, "refresh", input, workspaceRoots, atlasPaths, episodePaths, insightPaths)
+	}
+
+	userMD := formatRefreshUserMarkdown(keptAtlas, keptEpisodes, keptInsights)
+	return marshalMessage(message, userMD)
 }
 
 func buildInjection(input SessionStartInput, manifest manifestDoc, okfDir, binPath string, isRefresh bool) ([]byte, error) {
@@ -539,6 +948,9 @@ func safeCardPath(absRoot string, rootHandle *os.Root, relPath string) (string, 
 
 func intersectsTerritories(territories []string, matched map[string]struct{}) bool {
 	for _, t := range territories {
+		if strings.TrimSpace(t) == "" {
+			continue
+		}
 		if _, ok := matched[okf.CanonicalizeTerritory(t)]; ok {
 			return true
 		}
@@ -678,6 +1090,18 @@ func appendInjectTelemetry(
 	atlasOffered []string,
 	insightsOffered []string,
 ) {
+	appendTelemetryEvent(okfDir, "inject", input, workspaceRoots, atlasOffered, nil, insightsOffered)
+}
+
+func appendTelemetryEvent(
+	okfDir string,
+	eventName string,
+	input SessionStartInput,
+	workspaceRoots []string,
+	atlasOffered []string,
+	episodesOffered []string,
+	insightsOffered []string,
+) {
 	sid := resolveSessionID(input)
 	wsLabel := "(unscoped)"
 	if len(workspaceRoots) > 0 {
@@ -692,10 +1116,11 @@ func appendInjectTelemetry(
 
 	ev := injectTelemetryEvent{
 		TS:              time.Now().UTC().Format("2006-01-02T15:04:05Z"),
-		Event:           "inject",
+		Event:           eventName,
 		SessionID:       sid,
 		Workspace:       wsLabel,
 		AtlasOffered:    atlasOffered,
+		EpisodesOffered: episodesOffered,
 		InsightsOffered: insightsOffered,
 	}
 	data, err := json.Marshal(ev)
@@ -703,6 +1128,254 @@ func appendInjectTelemetry(
 		return
 	}
 	_ = fsutil.AppendJSONL(filepath.Join(okfDir, "telemetry.jsonl"), []string{string(data) + "\n"})
+}
+
+func renderRefreshMessage(
+	absRoot string,
+	binPath string,
+	atlasCards []RefreshCard,
+	episodeCards []RefreshCard,
+	insightCards []RefreshCard,
+	scopedTerritories []string,
+) string {
+	indexPath := filepath.Join(absRoot, "index.md")
+	lines := []string{
+		"# Dream Memory Refresh",
+		"Dreams consolidated new memories since this session started. Call `read_file` on an updated file below whenever your current task matches its `Read when` trigger:",
+	}
+	sec := 1
+	if len(atlasCards) > 0 {
+		lines = append(lines, "", fmt.Sprintf("## %d. Updated Atlas Architecture and Traps", sec))
+		sec++
+		for _, a := range atlasCards {
+			wtr := a.WhenToRead
+			if wtr == "" {
+				wtr = "Working on " + a.Slug
+			}
+			var cleanADRs []string
+			for _, adr := range a.ADRTitles {
+				if c := okf.SafeInline(adr, 120); c != "" {
+					cleanADRs = append(cleanADRs, c)
+				}
+			}
+			covers := strings.Join(cleanADRs, "; ")
+			if covers == "" {
+				covers = a.Description
+			}
+			title := a.Title
+			if title == "" {
+				title = a.Slug
+			}
+			lines = append(lines, fmt.Sprintf("- **%s** (`%s`)", title, a.AbsPath))
+			lines = append(lines, "  - Read when: "+wtr)
+			if covers != "" {
+				lines = append(lines, "  - Covers: "+covers)
+			}
+		}
+	}
+	if len(episodeCards) > 0 {
+		lines = append(lines, "", fmt.Sprintf("## %d. Updated Episodes", sec))
+		sec++
+		for _, ep := range episodeCards {
+			title := ep.Title
+			if title == "" {
+				title = ep.Slug
+			}
+			tag := ""
+			if ep.Salience != "" {
+				tag = " [" + ep.Salience + "]"
+			}
+			wtr := ep.WhenToRead
+			if wtr == "" {
+				if len(ep.Territories) > 0 {
+					wtr = "Continuing recent session work on " + strings.Join(ep.Territories, ", ")
+				} else {
+					wtr = "Continuing recent session work"
+				}
+			}
+			lines = append(lines, fmt.Sprintf("- **%s**%s (`%s`)", title, tag, ep.AbsPath))
+			lines = append(lines, "  - Read when: "+wtr)
+			if ep.Description != "" {
+				lines = append(lines, "  - Covers: "+ep.Description)
+			}
+		}
+	}
+	if len(insightCards) > 0 {
+		lines = append(lines, "", fmt.Sprintf("## %d. 💡 Updated Insights", sec))
+		sec++
+		for _, ins := range insightCards {
+			var badges []string
+			if ins.Origin != "" {
+				badges = append(badges, ins.Origin)
+			}
+			if ins.ProofTier != "" {
+				badges = append(badges, ins.ProofTier)
+			}
+			tag := ""
+			if len(badges) > 0 {
+				tag = " [" + strings.Join(badges, " · ") + "]"
+			}
+			title := ins.Title
+			if title == "" {
+				title = ins.Slug
+			}
+			wtr := ins.WhenToRead
+			if wtr == "" {
+				wtr = "Matching patterns in " + title
+			}
+			lines = append(lines, fmt.Sprintf("- **%s**%s (`%s`)", title, tag, ins.AbsPath))
+			lines = append(lines, "  - Read when: "+wtr)
+			if ins.Description != "" {
+				lines = append(lines, "  - Covers: "+ins.Description)
+			}
+		}
+	}
+
+	slugHint := "<project>"
+	if len(scopedTerritories) > 0 {
+		slugHint = scopedTerritories[0]
+	}
+	lines = append(lines,
+		"",
+		fmt.Sprintf("## %d. On-Demand Refresh & Recall", sec),
+		fmt.Sprintf("- Call `dreams_memory(action=\"refresh\", since=\"...\")` for later deltas, read `%s`, or run `%s recall --territory %s`.", indexPath, binPath, slugHint),
+	)
+	return strings.Join(lines, "\n")
+}
+
+func formatRefreshUserMarkdown(atlasCards, episodeCards, insightCards []RefreshCard) string {
+	var parts []string
+	appendCard := func(c RefreshCard) {
+		label := c.Title
+		if label == "" {
+			label = filepath.Base(c.RelPath)
+		}
+		link := fmt.Sprintf("[%s](file://%s)", label, filepath.ToSlash(c.AbsPath))
+		if c.ProofTier != "" {
+			link += fmt.Sprintf(" (`%s`)", c.ProofTier)
+		}
+		parts = append(parts, link)
+	}
+	for _, a := range atlasCards {
+		appendCard(a)
+	}
+	for _, ep := range episodeCards {
+		appendCard(ep)
+	}
+	for _, ins := range insightCards {
+		appendCard(ins)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("🔄 **Dream Memory Refreshed**: %s", strings.Join(parts, " · "))
+}
+
+func parseRFC3339(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("parse RFC3339 timestamp %q", raw)
+}
+
+func isAfterTimestamp(candidate, baseline string) bool {
+	candTime, errC := parseRFC3339(candidate)
+	baseTime, errB := parseRFC3339(baseline)
+	if errC != nil || errB != nil {
+		return candidate != baseline
+	}
+	return candTime.After(baseTime)
+}
+
+func effectiveUpdatedAt(cardUpdatedAt, manifestUpdatedAt string) string {
+	if s := strings.TrimSpace(cardUpdatedAt); s != "" {
+		return s
+	}
+	return strings.TrimSpace(manifestUpdatedAt)
+}
+
+func cardUpdatedAfter(cardUpdatedAt, manifestUpdatedAt string, sinceTime time.Time, hasSince bool) bool {
+	if !hasSince {
+		return true
+	}
+	raw := effectiveUpdatedAt(cardUpdatedAt, manifestUpdatedAt)
+	if raw == "" {
+		return false
+	}
+	t, err := parseRFC3339(raw)
+	if err != nil {
+		return false
+	}
+	return t.After(sinceTime)
+}
+
+func watermarkLocation(okfDir, stateDir, sessionID string) (rootDir, relPath string) {
+	safeFile := safeSessionFilename(sessionID) + ".json"
+	if s := strings.TrimSpace(stateDir); s != "" {
+		return s, "hook_state/" + safeFile
+	}
+	return okfDir, ".hook_state/" + safeFile
+}
+
+func safeSessionFilename(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	var b strings.Builder
+	needsHash := false
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			if b.Len() < 64 {
+				b.WriteRune(r)
+			} else {
+				needsHash = true
+			}
+		} else {
+			needsHash = true
+		}
+	}
+	prefix := b.String()
+	if prefix == "" {
+		prefix = "session"
+		needsHash = true
+	}
+	if needsHash {
+		sum := sha256.Sum256([]byte(trimmed))
+		return prefix + "-" + hex.EncodeToString(sum[:6])
+	}
+	return prefix
+}
+
+func readSessionWatermark(okfDir, stateDir, sessionID string) (sessionWatermark, bool, error) {
+	rootDir, relPath := watermarkLocation(okfDir, stateDir, sessionID)
+	fullPath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sessionWatermark{}, false, nil
+		}
+		return sessionWatermark{}, false, err
+	}
+	var wm sessionWatermark
+	if err := json.Unmarshal(raw, &wm); err != nil {
+		return sessionWatermark{}, false, fmt.Errorf("parse watermark %s: %w", fullPath, err)
+	}
+	return wm, true, nil
+}
+
+func writeSessionWatermark(okfDir, stateDir, sessionID, manifestUpdatedAt string) error {
+	rootDir, relPath := watermarkLocation(okfDir, stateDir, sessionID)
+	wm := sessionWatermark{
+		SessionID:         sessionID,
+		ManifestUpdatedAt: manifestUpdatedAt,
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+	data, err := json.Marshal(wm)
+	if err != nil {
+		return err
+	}
+	return fsutil.AtomicWriteInRoot(rootDir, relPath, append(data, '\n'), 0o600)
 }
 
 func containsString(slice []string, target string) bool {

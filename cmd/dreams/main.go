@@ -135,6 +135,7 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		fmt.Fprintln(stderr, "")
 		fmt.Fprintln(stderr, "Commands (defaults to MCP stdio server when omitted):")
 		fmt.Fprintln(stderr, "  hook session-start   Run low-latency SessionStart hook")
+	fmt.Fprintln(stderr, "  hook pre-invocation  Run low-latency PreInvocation memory refresh hook")
 		fmt.Fprintln(stderr, "  run                  Run Dream consolidation pipeline")
 		fmt.Fprintln(stderr, "  recall               Search or browse consolidated memory cards")
 		fmt.Fprintln(stderr, "  trace                Trace a card back to episodes and raw transcript turns")
@@ -165,7 +166,7 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 
 	switch cmd {
 	case "hook":
-		return cmdHook(cmdArgs, resolvedOKF, stdin, stdout, stderr)
+		return cmdHook(cmdArgs, resolvedOKF, dataDir, stdin, stdout, stderr)
 	case "run":
 		return cmdRun(ctx, cmdArgs, resolvedOKF, resolvedBrain, dataDir, stdout, stderr)
 	case "recall":
@@ -189,16 +190,29 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}
 }
 
-func cmdHook(args []string, okfDir string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "session-start" {
-		fmt.Fprintln(stderr, "Usage: dreams hook session-start")
+func cmdHook(args []string, okfDir, dataDir string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "Usage: dreams hook <session-start|pre-invocation>")
 		return 2
 	}
-	if err := hook.RunSessionStart(stdin, stdout, okfDir); err != nil {
-		fmt.Fprintf(stderr, "hook session-start error: %v\n", err)
-		return 1
+	switch args[0] {
+	case "session-start":
+		if err := hook.RunSessionStartWithState(stdin, stdout, okfDir, dataDir); err != nil {
+			fmt.Fprintf(stderr, "hook session-start error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "pre-invocation":
+		if err := hook.RunPreInvocation(stdin, stdout, okfDir, dataDir); err != nil {
+			fmt.Fprintf(stderr, "hook pre-invocation error: %v\n", err)
+			return 1
+		}
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown hook subcommand %q; expected session-start or pre-invocation\n", args[0])
+		fmt.Fprintln(stderr, "Usage: dreams hook <session-start|pre-invocation>")
+		return 2
 	}
-	return 0
 }
 
 func cmdRun(ctx context.Context, args []string, okfDir, brainDir, dataDir string, stdout, stderr io.Writer) int {

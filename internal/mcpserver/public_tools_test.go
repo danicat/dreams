@@ -690,3 +690,160 @@ func TestPublicTools_UnconfiguredAppAIFailsFast(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicTools_DreamsMemoryRefresh(t *testing.T) {
+	okfDir := t.TempDir()
+	brainDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+	baseAtlas := `---
+okf_version: "0.3"
+type: territory
+status: active
+title: Dreams Architecture
+description: Core architecture rules for Dreams.
+when_to_read: When changing Dreams MCP tools.
+generated:
+  at: "2026-12-20T03:00:00Z"
+---
+# Dreams Architecture
+`
+	if err := os.WriteFile(filepath.Join(okfDir, "atlas", "dreams.md"), []byte(baseAtlas), 0o600); err != nil {
+		t.Fatalf("write atlas: %v", err)
+	}
+	baseInsight := `---
+okf_version: "0.3"
+type: insight
+origin: internal
+status: active
+title: Alpha Insight
+description: Alpha cross-project playbook for parity.
+when_to_read: When designing compact MCP tools.
+score: 120
+territories: [dreams]
+generated:
+  at: "2026-12-20T03:00:00Z"
+---
+# Alpha Insight
+`
+	if err := os.WriteFile(filepath.Join(okfDir, "insights", "alpha.md"), []byte(baseInsight), 0o600); err != nil {
+		t.Fatalf("write insight: %v", err)
+	}
+	if _, err := store.RenderBundleViews(okfDir, true); err != nil {
+		t.Fatalf("RenderBundleViews: %v", err)
+	}
+
+	_, cs, cleanup := connectPublicClient(t, okfDir, brainDir, dataDir, &blockingPublicLLM{})
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. Initial baseline refresh (empty since) returns watermark + matching cards.
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "refresh", "territory": "dreams"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(refresh baseline) failed: err=%v res=%+v", err, res)
+	}
+	baseOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if baseOut.Refresh == nil || baseOut.Refresh.ManifestUpdatedAt == "" || baseOut.Refresh.Total == 0 {
+		t.Fatalf("expected populated baseline refresh, got %+v", baseOut.Refresh)
+	}
+	watermark := baseOut.Refresh.ManifestUpdatedAt
+
+	// 2. Refresh with unchanged watermark returns changed=false and total=0.
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "refresh", "since": watermark, "territory": "dreams"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(refresh unchanged) failed: err=%v res=%+v", err, res)
+	}
+	sameOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if sameOut.Refresh == nil || sameOut.Refresh.Changed || sameOut.Refresh.Total != 0 {
+		t.Fatalf("expected unchanged refresh, got %+v", sameOut.Refresh)
+	}
+
+	// 3. Add a new episode + insight strictly newer than watermark, rebuild manifest, and pull delta.
+	newEp := `---
+okf_version: "0.3"
+type: episode
+status: active
+title: Refresh MCP Episode
+description: Verified on-demand refresh over MCP.
+when_to_read: Checking recent MCP memory refreshes.
+salience: high
+territories: [dreams]
+generated:
+  at: "2099-01-01T00:00:00Z"
+---
+# Refresh MCP Episode
+`
+	if err := os.WriteFile(filepath.Join(okfDir, "episodes", "20261226_refresh_mcp.md"), []byte(newEp), 0o600); err != nil {
+		t.Fatalf("write episode: %v", err)
+	}
+	newIns := `---
+okf_version: "0.3"
+type: insight
+origin: internal
+status: active
+title: On-Demand Delta Refresh
+description: Persistent agents call dreams_memory(action=refresh, since=...).
+when_to_read: Pulling newly consolidated memories mid-session.
+score: 85
+territories: [dreams]
+generated:
+  at: "2099-01-01T00:00:00Z"
+---
+# On-Demand Delta Refresh
+`
+	if err := os.WriteFile(filepath.Join(okfDir, "insights", "on-demand-refresh.md"), []byte(newIns), 0o600); err != nil {
+		t.Fatalf("write insight: %v", err)
+	}
+	if _, err := store.RenderBundleViews(okfDir, true); err != nil {
+		t.Fatalf("RenderBundleViews after update: %v", err)
+	}
+	manifestPath := filepath.Join(okfDir, "manifest.json")
+	rawM, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawM, &m); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	m["updated_at"] = "2099-01-01T00:00:05Z"
+	newM, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(manifestPath, newM, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "refresh", "since": watermark, "territory": "dreams"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("dreams_memory(refresh delta) failed: err=%v res=%+v", err, res)
+	}
+	deltaOut := decodeStructured[mcpserver.DreamsMemoryOutput](t, res)
+	if deltaOut.Refresh == nil || !deltaOut.Refresh.Changed {
+		t.Fatalf("expected changed=true delta, got %+v", deltaOut.Refresh)
+	}
+	if len(deltaOut.Refresh.Episodes) != 1 || deltaOut.Refresh.Episodes[0].Title != "Refresh MCP Episode" {
+		t.Fatalf("expected 1 refreshed episode, got %+v", deltaOut.Refresh.Episodes)
+	}
+	if len(deltaOut.Refresh.Insights) != 1 || deltaOut.Refresh.Insights[0].Title != "On-Demand Delta Refresh" {
+		t.Fatalf("expected 1 refreshed insight, got %+v", deltaOut.Refresh.Insights)
+	}
+
+	// 4. Malformed since fails fast.
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "refresh", "since": "not-a-timestamp"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected error on invalid since timestamp")
+	}
+}

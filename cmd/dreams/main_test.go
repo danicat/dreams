@@ -377,3 +377,99 @@ func TestCLIRunUsesSettingsJSONAndIgnoresLegacyConfigJSON(t *testing.T) {
 		t.Fatalf("expected non-zero exit on corrupt settings.json, stdout=%s", stdout.String())
 	}
 }
+
+func TestCLIHookPreInvocationLifecycle(t *testing.T) {
+	isolateCLIEnv(t)
+	okfDir := t.TempDir()
+	dataDir := t.TempDir()
+	seedTestBundle(t, okfDir)
+
+	// 1. Unknown hook subcommand fails fast with exit code 2.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "hook", "unknown"}, strings.NewReader(`{}`), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("unknown hook exit = %d, want 2", code)
+		}
+	}
+
+	// 2. session-start records initial watermark.
+	sessionPayload := `{"sessionId":"cli-sess-1","invocationNum":0}`
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "hook", "session-start"}, strings.NewReader(sessionPayload), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("hook session-start exit = %d, stderr = %s", code, stderr.String())
+		}
+	}
+
+	// 3. Immediate pre-invocation with unchanged manifest returns {}.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "hook", "pre-invocation"}, strings.NewReader(sessionPayload), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("hook pre-invocation unchanged exit = %d, stderr = %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "{}" {
+			t.Fatalf("unchanged pre-invocation stdout = %q, want {}", got)
+		}
+	}
+
+	// 4. Write a new episode + insight strictly after the initial watermark and rebuild manifest.
+	err := okf.WriteDoc(okfDir, "episodes/20261226_refresh_cli.md", okf.CardMeta{
+		OKFVersion:  okf.Version,
+		Type:        "episode",
+		Status:      "active",
+		Title:       "CLI Refresh Episode",
+		Description: "Captured after session start.",
+		WhenToRead:  "Testing CLI pre-invocation refresh",
+		Salience:    "high",
+		Territories: []string{"dreams"},
+		Generated:   &okf.GeneratedInfo{At: "2099-01-01T00:00:00Z"},
+	}, "# CLI Refresh Episode\n\nBody.\n")
+	if err != nil {
+		t.Fatalf("write episode: %v", err)
+	}
+	if _, err := store.RenderBundleViews(okfDir, true); err != nil {
+		t.Fatalf("RenderBundleViews: %v", err)
+	}
+	// Advance manifest.json updated_at deterministically to avoid same-second timestamp collision.
+	manifestPath := filepath.Join(okfDir, "manifest.json")
+	rawM, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawM, &m); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	m["updated_at"] = "2099-01-01T00:00:01Z"
+	newM, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(manifestPath, newM, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	// 5. Next pre-invocation injects the delta refresh.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "hook", "pre-invocation"}, strings.NewReader(sessionPayload), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("hook pre-invocation refresh exit = %d, stderr = %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Dream Memory Refresh") || !strings.Contains(stdout.String(), "CLI Refresh Episode") {
+			t.Fatalf("unexpected pre-invocation refresh output:\n%s", stdout.String())
+		}
+	}
+
+	// 6. Follow-up pre-invocation returns {} again.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"--data-dir", dataDir, "--okf-dir", okfDir, "hook", "pre-invocation"}, strings.NewReader(sessionPayload), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("hook pre-invocation second pass exit = %d, stderr = %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "{}" {
+			t.Fatalf("second pre-invocation stdout = %q, want {}", got)
+		}
+	}
+}
