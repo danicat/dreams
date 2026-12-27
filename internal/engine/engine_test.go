@@ -979,3 +979,115 @@ func TestConsolidationAndNapNeverDecayOrAutoArchiveInsights(t *testing.T) {
 		t.Fatalf("expected low-signal preserved in insights at score 0 after disconfirmation, got %+v", insights[1])
 	}
 }
+
+func TestAssociativePhaseSymbolOnlyTerritoryDefaultsToGeneral(t *testing.T) {
+	okfDir := filepath.Join(t.TempDir(), "dreams")
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatalf("EnsureBundle: %v", err)
+	}
+
+	ep1 := "20261201_sessa_s0-10"
+	ep2 := "20261202_sessb_s0-10"
+	for _, ep := range []struct {
+		id   string
+		terr string
+	}{
+		{ep1, "alpha"},
+		{ep2, "beta"},
+	} {
+		if err := okf.WriteDoc(okfDir, "episodes/"+ep.id+".md", okf.CardMeta{
+			Type:        "episode",
+			Title:       "Session " + ep.terr,
+			Description: "Notes for " + ep.terr,
+			Territories: []string{ep.terr},
+			Salience:    "notable",
+		}, "# Session\n"); err != nil {
+			t.Fatalf("write episode %s: %v", ep.id, err)
+		}
+	}
+	if err := SaveState(okfDir, State{PendingEpisodes: []string{ep1, ep2}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	if err := okf.WriteDoc(okfDir, "insights/existing-card.md", okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Existing Card",
+		Description: "Pre-existing card for disconfirmation fallback test.",
+		Status:      "active",
+		Score:       70,
+		Territories: []string{"alpha"},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: ep1, Date: "2026-12-01", Evidence: "direct", Territory: "alpha"},
+		},
+	}, "# Existing Card\n"); err != nil {
+		t.Fatalf("write existing-card: %v", err)
+	}
+
+	fake := &fakeLLM{
+		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "patterns") {
+				return llm.JSONResponse{Data: map[string]any{
+					"patterns": []any{
+						map[string]any{
+							"slug":         "symbol-fallback",
+							"title":        "Symbol Fallback Pattern",
+							"description":  "Tests symbol-only receipt territory fallback.",
+							"when_to_read": "Testing associative territory fallback.",
+							"receipts": []any{
+								map[string]any{"episode_id": ep1, "evidence": "direct", "territory": "---", "takeaway": "Symbol-only input."},
+								map[string]any{"episode_id": ep2, "evidence": "direct", "territory": "alpha", "takeaway": "Valid territory."},
+							},
+						},
+					},
+					"disconfirmations": []any{
+						map[string]any{
+							"slug":       "existing-card",
+							"episode_id": ep2,
+							"territory":  "---",
+							"reason":     "Disconfirmed with symbol-only territory.",
+						},
+					},
+				}}, nil
+			}
+			return llm.JSONResponse{Data: map[string]any{}}, nil
+		},
+	}
+
+	eng, err := New(Config{OKFDir: okfDir, BrainDir: brainDir, LLM: fake})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if _, err := eng.RunStep(context.Background(), StepAssociative, StepOpts{AsOf: "2026-12-02"}, nil); err != nil {
+		t.Fatalf("RunStep(associative): %v", err)
+	}
+
+	meta, _, err := okf.ReadDoc(filepath.Join(okfDir, "insights", "symbol-fallback.md"))
+	if err != nil {
+		t.Fatalf("ReadDoc(symbol-fallback.md): %v", err)
+	}
+	var gotTerrs []string
+	for _, ev := range meta.EvidenceEvents {
+		gotTerrs = append(gotTerrs, ev.Territory)
+	}
+	if len(gotTerrs) != 2 || gotTerrs[0] != "general" || gotTerrs[1] != "alpha" {
+		t.Fatalf("expected symbol-only receipt territory to fall back to \"general\", got %+v", gotTerrs)
+	}
+
+	disMeta, _, err := okf.ReadDoc(filepath.Join(okfDir, "insights", "existing-card.md"))
+	if err != nil {
+		t.Fatalf("ReadDoc(existing-card.md): %v", err)
+	}
+	foundDis := false
+	for _, ev := range disMeta.EvidenceEvents {
+		if ev.Disconfirmed {
+			foundDis = true
+			if ev.Territory != "general" {
+				t.Fatalf("expected symbol-only disconfirmation territory to fall back to \"general\", got %q", ev.Territory)
+			}
+		}
+	}
+	if !foundDis {
+		t.Fatalf("expected disconfirmation event on existing-card, got %+v", disMeta.EvidenceEvents)
+	}
+}

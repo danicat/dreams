@@ -65,9 +65,7 @@ var GenericWorkspaceMarkers = map[string]struct{}{
 	"analytics": {}, "campaigns": {}, "games": {}, "launchagents": {},
 }
 
-// Slugify converts text to a lowercase hyphen-delimited slug capped at maxLen
-// characters (default 64 when maxLen <= 0). Empty inputs return "untitled".
-func Slugify(text string, maxLen int) string {
+func slugifyRaw(text string, maxLen int) string {
 	if maxLen <= 0 {
 		maxLen = 64
 	}
@@ -76,15 +74,22 @@ func Slugify(text string, maxLen int) string {
 	if len(slug) > maxLen {
 		slug = strings.Trim(slug[:maxLen], "-")
 	}
-	if slug == "" {
-		return "untitled"
-	}
 	return slug
 }
 
+// Slugify converts text to a lowercase hyphen-delimited slug capped at maxLen
+// characters (default 64 when maxLen <= 0). Empty inputs return "untitled".
+func Slugify(text string, maxLen int) string {
+	if slug := slugifyRaw(text, maxLen); slug != "" {
+		return slug
+	}
+	return "untitled"
+}
+
 // CanonicalizeTerritory slugifies raw and maps the "dream" alias to "dreams".
+// Empty, whitespace-only, or symbol-only inputs return "" rather than "untitled".
 func CanonicalizeTerritory(raw string) string {
-	slug := Slugify(raw, 64)
+	slug := slugifyRaw(raw, 64)
 	if canon, ok := territoryAliases[slug]; ok {
 		return canon
 	}

@@ -162,6 +162,11 @@ func TestHelpersParity(t *testing.T) {
 	if got := okf.CanonicalizeTerritory("Other Repo"); got != "other-repo" {
 		t.Errorf("CanonicalizeTerritory(Other Repo) = %q, want other-repo", got)
 	}
+	for _, emptyIn := range []string{"", "   ", "\t\n", "---", "!!!", "   ---   "} {
+		if got := okf.CanonicalizeTerritory(emptyIn); got != "" {
+			t.Errorf("CanonicalizeTerritory(%q) = %q, want empty string", emptyIn, got)
+		}
+	}
 
 	if got := okf.SafeInline("## Heading\nline2\tmore", 100); got != "Heading line2 more" {
 		t.Errorf("SafeInline = %q", got)

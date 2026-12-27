@@ -303,6 +303,13 @@ func TestPublicTools_DreamsMemory(t *testing.T) {
 	if err == nil && !res.IsError {
 		t.Fatalf("expected error on empty dreams_memory(search)")
 	}
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dreams_memory",
+		Arguments: map[string]any{"action": "search", "territory": "---"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected error on symbol-only territory dreams_memory(search)")
+	}
 
 	// 4. graph
 	res, err = cs.CallTool(ctx, &mcp.CallToolParams{

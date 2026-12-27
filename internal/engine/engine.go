@@ -1643,7 +1643,7 @@ func (e *Engine) runAssociativePhase(
 				EpisodeID:    epID,
 				ObservedDate: okf.EpisodeDateFromID(epID, asOf),
 				Evidence:     "direct",
-				Territory:    okf.CanonicalizeTerritory(firstNonEmptyStr(strField(dis, "territory"), "general")),
+				Territory:    firstNonEmptyStr(okf.CanonicalizeTerritory(strField(dis, "territory")), "general"),
 				Disconfirmed: true,
 				Takeaway:     reason,
 			})
@@ -1696,7 +1696,7 @@ func (e *Engine) runAssociativePhase(
 				EpisodeID:    epID,
 				ObservedDate: okf.EpisodeDateFromID(epID, asOf),
 				Evidence:     okf.NormalizeEvidence(strField(rc, "evidence"), "direct"),
-				Territory:    okf.CanonicalizeTerritory(firstNonEmptyStr(strField(rc, "territory"), "general")),
+				Territory:    firstNonEmptyStr(okf.CanonicalizeTerritory(strField(rc, "territory")), "general"),
 				Disconfirmed: disconf,
 				Takeaway:     okf.SanitizeProse(strField(rc, "takeaway")),
 			}

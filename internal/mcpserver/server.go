@@ -611,7 +611,7 @@ func (s *Server) registerTools() error {
 
 func (s *Server) handleOpenDreams(_ context.Context, _ *mcp.CallToolRequest, in OpenDreamsInput) (*mcp.CallToolResult, OpenDreamsOutput, error) {
 	card := strings.TrimSpace(in.Card)
-	territory := strings.TrimSpace(in.Territory)
+	territory := okf.CanonicalizeTerritory(in.Territory)
 	tab := strings.ToLower(strings.TrimSpace(in.Tab))
 	view := strings.ToLower(strings.TrimSpace(in.View))
 	switch view {

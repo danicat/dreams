@@ -186,23 +186,29 @@ func TestServerHandlersInputValidationAndHelpers(t *testing.T) {
 
 	// handleOpenDreams tab routing and message selection.
 	cases := []struct {
-		in      OpenDreamsInput
-		wantTab string
-		wantMsg string
+		in       OpenDreamsInput
+		wantTab  string
+		wantTerr string
+		wantMsg  string
 	}{
-		{OpenDreamsInput{Tab: "memory"}, "insights", "Opened Dreams (insights tab)."},
-		{OpenDreamsInput{Card: "episodes/20261201_a.md"}, "episodes", "Opened Dreams on card episodes/20261201_a.md."},
-		{OpenDreamsInput{Card: "atlas/dreams.md"}, "atlas", "Opened Dreams on card atlas/dreams.md."},
-		{OpenDreamsInput{Territory: "dreams"}, "insights", "Opened Dreams filtered to territory dreams."},
-		{OpenDreamsInput{Tab: "skills"}, "insights", "Opened Dreams (insights tab)."},
+		{OpenDreamsInput{Tab: "memory"}, "insights", "", "Opened Dreams (insights tab)."},
+		{OpenDreamsInput{Card: "episodes/20261201_a.md"}, "episodes", "", "Opened Dreams on card episodes/20261201_a.md."},
+		{OpenDreamsInput{Card: "atlas/dreams.md"}, "atlas", "", "Opened Dreams on card atlas/dreams.md."},
+		{OpenDreamsInput{Territory: "dream"}, "insights", "dreams", "Opened Dreams filtered to territory dreams."},
+		{OpenDreamsInput{Territory: "---"}, "insights", "", "Opened Dreams (insights tab)."},
+		{OpenDreamsInput{Tab: "skills"}, "insights", "", "Opened Dreams (insights tab)."},
 	}
 	for _, tc := range cases {
 		res, out, err := srv.handleOpenDreams(context.Background(), nil, tc.in)
-		if err != nil || out.Tab != tc.wantTab {
-			t.Errorf("handleOpenDreams(%+v) = (%+v, %v), want tab=%q", tc.in, out, err, tc.wantTab)
+		if err != nil || out.Tab != tc.wantTab || out.Territory != tc.wantTerr {
+			t.Errorf("handleOpenDreams(%+v) = (%+v, %v), want tab=%q territory=%q", tc.in, out, err, tc.wantTab, tc.wantTerr)
 		}
 		if res == nil || len(res.Content) == 0 {
 			t.Errorf("handleOpenDreams(%+v) missing content", tc.in)
+			continue
+		}
+		if txt, ok := res.Content[0].(*mcp.TextContent); !ok || txt.Text != tc.wantMsg {
+			t.Errorf("handleOpenDreams(%+v) content = %+v, want %q", tc.in, res.Content[0], tc.wantMsg)
 		}
 	}
 

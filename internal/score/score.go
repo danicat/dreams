@@ -128,21 +128,21 @@ func Compute(events []Event, asOf time.Time) Result {
 				continue
 			}
 
-			terrTrim := strings.TrimSpace(ev.Territory)
+			canon := okf.CanonicalizeTerritory(ev.Territory)
 			famKey := "_unscoped"
-			if terrTrim != "" {
-				famKey = okf.CanonicalizeTerritory(terrTrim)
+			if canon != "" {
+				famKey = canon
 			}
 			pts := EvidencePoints(evLevel)
 			if pts > dayTerrBest[famKey] {
 				dayTerrBest[famKey] = pts
 			}
-			if terrTrim != "" {
-				if _, seen := seenTerritories[famKey]; !seen {
+			if canon != "" {
+				if _, seen := seenTerritories[canon]; !seen {
 					if len(seenTerritories) > 0 {
-						dayTerrBonus[famKey] = true
+						dayTerrBonus[canon] = true
 					}
-					seenTerritories[famKey] = struct{}{}
+					seenTerritories[canon] = struct{}{}
 				}
 			}
 		}

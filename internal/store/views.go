@@ -185,10 +185,11 @@ func BuildManifest(root string) (Manifest, error) {
 		events := score.EventsFromOKF(doc.Meta.EvidenceEvents, time.Time{})
 		directSet := make(map[string]struct{})
 		for _, ev := range events {
-			if ev.Territory != "" && !ev.Disconfirmed && ev.Evidence == "direct" {
-				canon := okf.CanonicalizeTerritory(ev.Territory)
-				if _, arch := archivedSlugs[canon]; !arch {
-					directSet[canon] = struct{}{}
+			if !ev.Disconfirmed && ev.Evidence == "direct" {
+				if canon := okf.CanonicalizeTerritory(ev.Territory); canon != "" {
+					if _, arch := archivedSlugs[canon]; !arch {
+						directSet[canon] = struct{}{}
+					}
 				}
 			}
 		}
@@ -196,12 +197,10 @@ func BuildManifest(root string) (Manifest, error) {
 		if len(terrs) == 0 {
 			fbSet := make(map[string]struct{})
 			for _, t := range doc.Meta.Territories {
-				if strings.TrimSpace(t) == "" {
-					continue
-				}
-				canon := okf.CanonicalizeTerritory(t)
-				if _, arch := archivedSlugs[canon]; !arch {
-					fbSet[canon] = struct{}{}
+				if canon := okf.CanonicalizeTerritory(t); canon != "" {
+					if _, arch := archivedSlugs[canon]; !arch {
+						fbSet[canon] = struct{}{}
+					}
 				}
 			}
 			terrs = sortedKeys(fbSet)
@@ -258,12 +257,10 @@ func BuildManifest(root string) (Manifest, error) {
 		}
 		terrSet := make(map[string]struct{})
 		for _, t := range doc.Meta.Territories {
-			if strings.TrimSpace(t) == "" {
-				continue
-			}
-			canon := okf.CanonicalizeTerritory(t)
-			if _, arch := archivedSlugs[canon]; !arch && canon != "" {
-				terrSet[canon] = struct{}{}
+			if canon := okf.CanonicalizeTerritory(t); canon != "" {
+				if _, arch := archivedSlugs[canon]; !arch {
+					terrSet[canon] = struct{}{}
+				}
 			}
 		}
 		title := doc.Meta.Title

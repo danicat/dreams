@@ -218,4 +218,13 @@ func TestScoreBoundariesAndLifecycleThresholds(t *testing.T) {
 	if len(okfBack) != 3 || okfBack[0].Episode != "20261103_ep_a" || okfBack[1].Episode != "20261103_ep_z" || okfBack[2].Episode != "no_date_ep" || okfBack[2].Date != "2026-12-01" {
 		t.Errorf("ToOKFEvents order/dates = %+v", okfBack)
 	}
+
+	// Symbol-only territory ("---") must collapse into "_unscoped" just like "".
+	sym := score.Compute([]score.Event{
+		{EpisodeID: "20261101_a", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: "---"},
+		{EpisodeID: "20261101_b", ObservedDate: d(2026, 11, 1), Evidence: "direct", Territory: ""},
+	}, d(2026, 11, 1))
+	if sym.Score != 35 || sym.DistinctTerritories != 0 {
+		t.Errorf("symbol-only territory score = %+v, want score=35 distinctTerr=0", sym)
+	}
 }

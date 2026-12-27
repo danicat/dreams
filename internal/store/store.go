@@ -555,8 +555,11 @@ func ReviveFromGraveyard(root, slug, asOfISO string, boostDate *time.Time) (stri
 
 	if strings.ToLower(strings.TrimSpace(meta.Origin)) != "external" || len(meta.EvidenceEvents) > 0 {
 		terr := "general"
-		if len(meta.Territories) > 0 && strings.TrimSpace(meta.Territories[0]) != "" {
-			terr = strings.TrimSpace(meta.Territories[0])
+		for _, rawTerr := range meta.Territories {
+			if canon := okf.CanonicalizeTerritory(rawTerr); canon != "" {
+				terr = canon
+				break
+			}
 		}
 
 		events := score.EventsFromOKF(meta.EvidenceEvents, effDate)

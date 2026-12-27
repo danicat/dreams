@@ -104,8 +104,7 @@ func Recall(root, query, territory string, showAll bool) (RecallResult, error) {
 		}, nil
 	}
 
-	if strings.TrimSpace(territory) != "" {
-		slug := okf.CanonicalizeTerritory(territory)
+	if slug := okf.CanonicalizeTerritory(territory); slug != "" {
 		lines := []string{fmt.Sprintf("# Recall: %s", slug)}
 
 		hasAtlas := false
@@ -431,10 +430,7 @@ func ListCards(root, kind, territory string, limit int) ([]CardSummary, error) {
 		targetKinds = []string{kClean}
 	}
 
-	canonTerr := ""
-	if strings.TrimSpace(territory) != "" {
-		canonTerr = okf.CanonicalizeTerritory(territory)
-	}
+	canonTerr := okf.CanonicalizeTerritory(territory)
 
 	var (
 		epDocsLoaded bool
@@ -912,6 +908,9 @@ func resolveSupportingEpisodes(root string, meta okf.CardMeta, epIndex map[strin
 }
 
 func hasTerritory(territories []string, canonTarget string) bool {
+	if canonTarget == "" {
+		return false
+	}
 	for _, t := range territories {
 		if okf.CanonicalizeTerritory(t) == canonTarget {
 			return true

@@ -26,6 +26,7 @@ import (
 
 	"github.com/danicat/dreams/internal/engine"
 	"github.com/danicat/dreams/internal/hook"
+	"github.com/danicat/dreams/internal/okf"
 	"github.com/danicat/dreams/internal/store"
 )
 
@@ -200,7 +201,7 @@ func (s *Server) handleDreamsMemory(ctx context.Context, req *mcp.CallToolReques
 
 	case "search":
 		q := strings.TrimSpace(in.Query)
-		terr := strings.TrimSpace(in.Territory)
+		terr := okf.CanonicalizeTerritory(in.Territory)
 		if q == "" && terr == "" && !in.ShowAll {
 			return nil, DreamsMemoryOutput{}, errors.New("search requires query, territory, or show_all: true")
 		}

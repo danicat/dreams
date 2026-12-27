@@ -414,11 +414,9 @@ func computeRefreshDeltaFromManifest(manifest manifestDoc, okfDir, since, territ
 
 	scoped := false
 	scopedSlugs := make(map[string]struct{})
-	if trimmedTerr := strings.TrimSpace(territory); trimmedTerr != "" {
-		if terr := okf.CanonicalizeTerritory(trimmedTerr); terr != "" {
-			scoped = true
-			scopedSlugs[terr] = struct{}{}
-		}
+	if terr := okf.CanonicalizeTerritory(territory); terr != "" {
+		scoped = true
+		scopedSlugs[terr] = struct{}{}
 	} else if len(workspaceRoots) > 0 {
 		scoped = true
 		for _, a := range matchAtlas(manifest.Atlas, workspaceRoots) {
@@ -948,11 +946,10 @@ func safeCardPath(absRoot string, rootHandle *os.Root, relPath string) (string, 
 
 func intersectsTerritories(territories []string, matched map[string]struct{}) bool {
 	for _, t := range territories {
-		if strings.TrimSpace(t) == "" {
-			continue
-		}
-		if _, ok := matched[okf.CanonicalizeTerritory(t)]; ok {
-			return true
+		if canon := okf.CanonicalizeTerritory(t); canon != "" {
+			if _, ok := matched[canon]; ok {
+				return true
+			}
 		}
 	}
 	return false

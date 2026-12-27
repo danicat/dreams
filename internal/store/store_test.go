@@ -853,3 +853,83 @@ func TestBuildManifestIncludesEpisodesAndUpdatedAt(t *testing.T) {
 		t.Fatalf("expected insight entry with UpdatedAt, got %+v", manifest.Insights)
 	}
 }
+
+func TestSymbolOnlyTerritoryRecallAndManifest(t *testing.T) {
+	root, _ := seedTestBundle(t)
+
+	if err := okf.WriteDoc(root, "insights/symbol-terr.md", okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Symbol Territory Card",
+		Description: "Has symbol-only territory metadata.",
+		Status:      "active",
+		Score:       70,
+		Territories: []string{"---", "   "},
+		EvidenceEvents: []okf.EvidenceEvent{
+			{Episode: "20261201_sess1_s0-10", Date: "2026-12-01", Evidence: "direct", Territory: "---"},
+		},
+	}, "# Symbol Territory Card\n"); err != nil {
+		t.Fatalf("write symbol insight: %v", err)
+	}
+
+	res, err := store.Recall(root, "", "---", false)
+	if err != nil {
+		t.Fatalf("Recall(---): %v", err)
+	}
+	if res.Mode != "empty" || res.Hits != 0 || res.Territory != "" {
+		t.Fatalf("Recall(---) = %+v, want empty mode with 0 hits", res)
+	}
+
+	manifest, err := store.BuildManifest(root)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	foundSymbolCard := false
+	for _, ins := range manifest.Insights {
+		if ins.Slug == "symbol-terr" {
+			foundSymbolCard = true
+			if len(ins.Territories) != 0 {
+				t.Fatalf("expected symbol-terr territories to be empty, got %+v", ins.Territories)
+			}
+		}
+		for _, terr := range ins.Territories {
+			if terr == "" {
+				t.Fatalf("BuildManifest emitted empty territory on %s: %+v", ins.Slug, ins.Territories)
+			}
+		}
+	}
+	if !foundSymbolCard {
+		t.Fatalf("expected symbol-terr insight in manifest.Insights, got %+v", manifest.Insights)
+	}
+
+	// ReviveFromGraveyard skips symbol-only territories, canonicalises aliases, and defaults to "general".
+	for _, tc := range []struct {
+		slug     string
+		terrs    []string
+		wantTerr string
+	}{
+		{"revive-alias", []string{"---", "dream"}, "dreams"},
+		{"revive-general", []string{"---", "   "}, "general"},
+	} {
+		if err := okf.WriteDoc(root, "graveyard/"+tc.slug+".md", okf.CardMeta{
+			Type:        "insight",
+			Origin:      "internal",
+			Title:       tc.slug,
+			Status:      "graveyard",
+			Territories: tc.terrs,
+		}, "# "+tc.slug+"\n"); err != nil {
+			t.Fatalf("write graveyard/%s: %v", tc.slug, err)
+		}
+		dst, err := store.ReviveFromGraveyard(root, tc.slug, "2026-12-20T00:00:00Z", nil)
+		if err != nil {
+			t.Fatalf("ReviveFromGraveyard(%s): %v", tc.slug, err)
+		}
+		meta, _, err := okf.ReadDoc(dst)
+		if err != nil {
+			t.Fatalf("ReadDoc(%s): %v", dst, err)
+		}
+		if len(meta.EvidenceEvents) == 0 || meta.EvidenceEvents[len(meta.EvidenceEvents)-1].Territory != tc.wantTerr {
+			t.Fatalf("ReviveFromGraveyard(%s) events = %+v, want last territory %q", tc.slug, meta.EvidenceEvents, tc.wantTerr)
+		}
+	}
+}

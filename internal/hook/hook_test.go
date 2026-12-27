@@ -620,4 +620,13 @@ func TestComputeRefreshDeltaValidationAndScoping(t *testing.T) {
 	if unchanged.Changed || unchanged.Total != 0 {
 		t.Fatalf("expected unchanged delta, got %+v", unchanged)
 	}
+
+	// Symbol-only territory ("---") must match "" and fall through to workspaceRoots scoping.
+	wsFallthrough, err := ComputeRefreshDelta(okfDir, "2026-12-26T03:00:00Z", "---", []string{"/tmp/ws/dreams"})
+	if err != nil {
+		t.Fatalf("ComputeRefreshDelta symbol territory fallthrough: %v", err)
+	}
+	if !wsFallthrough.Changed || len(wsFallthrough.Atlas) != 1 || wsFallthrough.Atlas[0].Slug != "dreams" {
+		t.Fatalf("expected symbol-only territory to fall back to workspaceRoots scoping, got %+v", wsFallthrough)
+	}
 }
