@@ -12,7 +12,8 @@
   "homepage": "https://danicat.dev",
   "repository": "https://github.com/danicat/dreams",
   "suggestedPrompts": [
-    "Open Dreams to configure my nightly routine and run an initial nap",
-    "Open Dreams to browse my project memory, insights, and usage stats"
+    "Show what I learned from my recent coding sessions",
+    "Search past sessions for architecture decisions in this repo",
+    "Set up my nightly memory schedule"
   ]
 }
