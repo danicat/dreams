@@ -119,8 +119,9 @@ func (fakeSkillLLM) DeepResearch(_ context.Context, _ llm.DeepResearchRequest) (
 
 func (fakeSkillLLM) ListModels(_ context.Context, prefix string) ([]llm.ModelInfo, error) {
 	return []llm.ModelInfo{
-		{ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon"},
-		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+		{ID: "fake-model-beta", DisplayName: "Fake Model Beta"},
+		{ID: "fake-model-alpha", DisplayName: "Fake Model Alpha"},
+		{ID: "fake-model-fast", DisplayName: "Fake Model Fast"},
 	}, nil
 }
 
@@ -638,7 +639,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("dreams_config(list_models) failed: err=%v res=%+v", err, modelsRes)
 	}
 	modelsRaw, _ := json.Marshal(modelsRes.StructuredContent)
-	if !strings.Contains(string(modelsRaw), `"gemini-4-neon"`) {
+	if !strings.Contains(string(modelsRaw), `"fake-model-alpha"`) {
 		t.Fatalf("unexpected models response: %s", string(modelsRaw))
 	}
 
@@ -661,7 +662,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		Name: "dreams_config",
 		Arguments: map[string]any{
 			"action":           "save",
-			"default_model":    "gemini-4-neon",
+			"default_model":    "fake-model-alpha",
 			"projects_dir":     customProjects,
 			"theme_preference": "dark",
 		},
@@ -670,7 +671,7 @@ func TestAppToolsEndToEnd(t *testing.T) {
 		t.Fatalf("dreams_config(save) failed: err=%v res=%+v", err, saveSetRes)
 	}
 	rawSettings, _ := json.Marshal(saveSetRes.StructuredContent)
-	if !strings.Contains(string(rawSettings), `"default_model":"gemini-4-neon"`) ||
+	if !strings.Contains(string(rawSettings), `"default_model":"fake-model-alpha"`) ||
 		!strings.Contains(string(rawSettings), `"theme_preference":"dark"`) {
 		t.Fatalf("dreams_config(save) missing saved preferences: %s", string(rawSettings))
 	}
@@ -1219,7 +1220,7 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 		Arguments: map[string]any{
 			"action":           "save",
 			"theme_preference": "dark",
-			"default_model":    "gemini-4-neon",
+			"default_model":    "fake-model-alpha",
 			"projects_dir":     "~/projects",
 		},
 	})
@@ -1232,7 +1233,7 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 		t.Fatalf("unmarshal dreams_config(save): %v (raw=%s)", err, string(sRaw))
 	}
 	savedOut := *savedEnv.Config
-	if savedOut.ThemePreference != "dark" || savedOut.Config.ThemePreference != "dark" || savedOut.Config.DefaultModel != "gemini-4-neon" || savedOut.SettingsPath != wantSettingsPath {
+	if savedOut.ThemePreference != "dark" || savedOut.Config.ThemePreference != "dark" || savedOut.Config.DefaultModel != "fake-model-alpha" || savedOut.SettingsPath != wantSettingsPath {
 		t.Errorf("unexpected saved AppConfigOutput: %+v", savedOut)
 	}
 
@@ -1259,7 +1260,7 @@ func TestServer_OpenDreamsTabsSettingsStoreAndFreshness(t *testing.T) {
 	if err := json.Unmarshal(c2Raw, &cfgEnv2); err != nil || cfgEnv2.Config == nil {
 		t.Fatalf("unmarshal dreams_config(get) after restart: %v (raw=%s)", err, string(c2Raw))
 	}
-	if cfgEnv2.Config.ThemePreference != "dark" || cfgEnv2.Config.Config.DefaultModel != "gemini-4-neon" {
+	if cfgEnv2.Config.ThemePreference != "dark" || cfgEnv2.Config.Config.DefaultModel != "fake-model-alpha" {
 		t.Errorf("cold-boot AppConfigOutput lost settings: %+v", cfgEnv2.Config)
 	}
 }
@@ -1330,7 +1331,7 @@ func TestServer_TestModelTool(t *testing.T) {
 		cs, cleanup := newServerClient(t, dataDir, provider)
 		defer cleanup()
 
-		const wantModel = "gemini-4-neon"
+		const wantModel = "fake-model-alpha"
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
 			Name:      "dreams_config",
 			Arguments: map[string]any{"action": "test_model", "model": "  " + wantModel + "  "},
@@ -1368,7 +1369,7 @@ func TestServer_TestModelTool(t *testing.T) {
 			t.Fatalf("write .env: %v", err)
 		}
 
-		const missingModel = "gemini-99-nonexistent"
+		const missingModel = "fake-model-missing-404"
 		var calls int
 		provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, modelID string) error {
 			calls++
@@ -1447,7 +1448,7 @@ func TestServer_TestModelTool(t *testing.T) {
 
 		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
 			Name:      "dreams_config",
-			Arguments: map[string]any{"action": "test_model", "model": "gemini-4-neon"},
+			Arguments: map[string]any{"action": "test_model", "model": "fake-model-alpha"},
 		})
 		if err != nil {
 			t.Fatalf("expected tool ErrorResult, got protocol error: %v", err)
@@ -1491,8 +1492,8 @@ func TestServer_TestModelTool(t *testing.T) {
 			Name: "dreams_config",
 			Arguments: map[string]any{
 				"action":        "save",
-				"default_model": "  gemini-4-neon  ",
-				"nap_model":     "  gemini-4-hydrogen  ",
+				"default_model": "  fake-model-alpha  ",
+				"nap_model":     "  fake-model-fast  ",
 			},
 		})
 		if err != nil || okRes.IsError {
@@ -1503,7 +1504,7 @@ func TestServer_TestModelTool(t *testing.T) {
 		if err := json.Unmarshal(raw, &env); err != nil || env.Config == nil {
 			t.Fatalf("unmarshal DreamsConfigOutput(save): %v (raw=%s)", err, string(raw))
 		}
-		if env.Config.Config.DefaultModel != "gemini-4-neon" || env.Config.Config.NapModel != "gemini-4-hydrogen" {
+		if env.Config.Config.DefaultModel != "fake-model-alpha" || env.Config.Config.NapModel != "fake-model-fast" {
 			t.Fatalf("unexpected saved models: default=%q nap=%q", env.Config.Config.DefaultModel, env.Config.Config.NapModel)
 		}
 
@@ -1602,11 +1603,11 @@ func TestServer_StrictSettingsJSONIgnoresLegacyConfigJSON(t *testing.T) {
 		Name: "dreams_config",
 		Arguments: map[string]any{
 			"action":                 "save",
-			"default_model":          "gemini-4-argon",
-			"nap_model":              "gemini-4-hydrogen",
+			"default_model":          "fake-model-beta",
+			"nap_model":              "fake-model-fast",
 			"default_thinking_level": "high",
 			"nap_thinking_level":     "low",
-			"deep_research_agent":    "deep-research-preview-04-2026",
+			"deep_research_agent":    "fake-agent-deep",
 			"projects_dir":           freshProjects,
 			"theme_preference":       "light",
 		},

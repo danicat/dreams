@@ -64,7 +64,7 @@ func TestDryRunWithoutCredentials(t *testing.T) {
 	}
 
 	resp, err := cli.GenerateJSON(context.Background(), JSONRequest{
-		Model:         "gemini-4-neon",
+		Model:         "fake-model-alpha",
 		Prompt:        "hello world",
 		ThinkingLevel: DefaultThinkingLevel,
 		Grounded:      true,
@@ -79,8 +79,8 @@ func TestDryRunWithoutCredentials(t *testing.T) {
 	if resp.Data["_dry_run"] != true {
 		t.Fatalf("expected _dry_run=true, got %#v", resp.Data["_dry_run"])
 	}
-	if resp.Data["model"] != "gemini-4-neon" {
-		t.Fatalf("expected model=gemini-4-neon, got %#v", resp.Data["model"])
+	if resp.Data["model"] != "fake-model-alpha" {
+		t.Fatalf("expected model=fake-model-alpha, got %#v", resp.Data["model"])
 	}
 	if len(resp.Raw) == 0 {
 		t.Fatalf("expected non-empty raw JSON in dry run")
@@ -154,7 +154,7 @@ func TestGenerateJSONGroundedAndCitations(t *testing.T) {
 	}
 
 	resp, err := cli.GenerateJSON(context.Background(), JSONRequest{
-		Model:             "gemini-4-neon",
+		Model:             "fake-model-alpha",
 		SystemInstruction: "You are a test extractor.",
 		Prompt:            "Analyze this delta.",
 		Schema:            MapSchema(),
@@ -165,7 +165,7 @@ func TestGenerateJSONGroundedAndCitations(t *testing.T) {
 		t.Fatalf("GenerateJSON() error = %v", err)
 	}
 
-	if !strings.Contains(capturedPath, "gemini-4-neon:generateContent") {
+	if !strings.Contains(capturedPath, "fake-model-alpha:generateContent") {
 		t.Fatalf("unexpected request path %q", capturedPath)
 	}
 
@@ -313,8 +313,8 @@ func TestDeepResearchPollingAndCitations(t *testing.T) {
 			if body["background"] != true {
 				t.Errorf("expected background=true, got %#v", body["background"])
 			}
-			if body["agent"] != "deep-research-preview-04-2026" {
-				t.Errorf("unexpected agent %#v", body["agent"])
+			if body["agent"] != DefaultDeepResearchAgent() {
+				t.Errorf("unexpected agent %#v, want %q", body["agent"], DefaultDeepResearchAgent())
 			}
 			_, _ = w.Write([]byte(`{"id":"dr-run-123","status":"queued"}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/interactions/dr-run-123"):
@@ -940,5 +940,83 @@ func TestDeepResearchFailFastOn400(t *testing.T) {
 	}
 	if createCalls.Load() != 1 || retries != 0 {
 		t.Fatalf("400 must fail fast: createCalls=%d retries=%d, want 1 and 0", createCalls.Load(), retries)
+	}
+}
+
+func TestDefaultModelsAndListModelsUnfiltered(t *testing.T) {
+	t.Setenv("DREAM_MODEL", "")
+	t.Setenv("DREAM_NAP_MODEL", "")
+	t.Setenv("DREAM_DEEP_RESEARCH_AGENT", "")
+
+	if got := DefaultModel(); got != defaultModelValue || got == "" {
+		t.Fatalf("DefaultModel() = %q, want non-empty %q", got, defaultModelValue)
+	}
+	if got := DefaultNapModel(); got != defaultNapModelValue || got == "" {
+		t.Fatalf("DefaultNapModel() = %q, want non-empty %q", got, defaultNapModelValue)
+	}
+	if got := DefaultDeepResearchAgent(); got != defaultDeepResearchAgentValue || got == "" {
+		t.Fatalf("DefaultDeepResearchAgent() = %q, want non-empty %q", got, defaultDeepResearchAgentValue)
+	}
+
+	// Verify env overrides take precedence over compiled defaults.
+	t.Setenv("DREAM_MODEL", "fake-override-main")
+	t.Setenv("DREAM_NAP_MODEL", "fake-override-nap")
+	t.Setenv("DREAM_DEEP_RESEARCH_AGENT", "fake-override-agent")
+	if got := DefaultModel(); got != "fake-override-main" {
+		t.Fatalf("DefaultModel() env override = %q, want fake-override-main", got)
+	}
+	if got := DefaultNapModel(); got != "fake-override-nap" {
+		t.Fatalf("DefaultNapModel() env override = %q, want fake-override-nap", got)
+	}
+	if got := DefaultDeepResearchAgent(); got != "fake-override-agent" {
+		t.Fatalf("DefaultDeepResearchAgent() env override = %q, want fake-override-agent", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		payload := map[string]any{
+			"models": []map[string]any{
+				{"name": "models/fake-model-fast", "displayName": "Fake Fast"},
+				{"name": "models/fake-model-alpha", "displayName": "Fake Alpha"},
+				{"name": "models/fake-model-beta", "displayName": "Fake Beta"},
+				{"name": "models/other-vendor-x", "displayName": "Other Vendor X"},
+				{"name": "publishers/google/models/custom-tuned-v1", "displayName": "Custom Tuned"},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(context.Background(),
+		WithAPIKey("test-api-key-value"),
+		WithBaseURL(srv.URL),
+		WithAPIVersion("v1beta"),
+		WithHTTPClient(srv.Client()),
+	)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	// Default ListModels("") returns EVERY model from the live API unfiltered (API is source of truth).
+	models, err := cli.ListModels(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListModels('') error = %v", err)
+	}
+	gotIDs := make([]string, 0, len(models))
+	for _, m := range models {
+		gotIDs = append(gotIDs, m.ID)
+	}
+	wantIDs := []string{"custom-tuned-v1", "fake-model-alpha", "fake-model-beta", "fake-model-fast", "other-vendor-x"}
+	if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+		t.Fatalf("unfiltered ListModels('') = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Explicit prefix filters only when caller explicitly requests it.
+	fastOnly, err := cli.ListModels(context.Background(), "fake-model-fast")
+	if err != nil {
+		t.Fatalf("ListModels('fake-model-fast') error = %v", err)
+	}
+	if len(fastOnly) != 1 || fastOnly[0].ID != "fake-model-fast" {
+		t.Fatalf("ListModels('fake-model-fast') = %+v, want [fake-model-fast]", fastOnly)
 	}
 }

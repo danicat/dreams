@@ -343,7 +343,7 @@ func TestCLIRunUsesSettingsJSONAndIgnoresLegacyConfigJSON(t *testing.T) {
 		t.Fatalf("NewSettingsStore: %v", err)
 	}
 	if _, err := setup.SaveSettings(st, setup.RuntimeConfig{
-		DefaultModel: "gemini-4-argon",
+		DefaultModel: "fake-model-alpha",
 		ProjectsDir:  filepath.Join(t.TempDir(), "projects"),
 	}); err != nil {
 		t.Fatalf("SaveSettings: %v", err)

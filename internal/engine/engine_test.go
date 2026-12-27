@@ -60,7 +60,7 @@ func (f *fakeLLM) DeepResearch(_ context.Context, req llm.DeepResearchRequest) (
 }
 
 func (f *fakeLLM) ListModels(_ context.Context, _ string) ([]llm.ModelInfo, error) {
-	return []llm.ModelInfo{{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"}}, nil
+	return []llm.ModelInfo{{ID: "fake-model-alpha", DisplayName: "Fake Model Alpha"}}, nil
 }
 
 func (f *fakeLLM) CheckAuth(_ context.Context) llm.AuthStatus {
@@ -641,7 +641,7 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 	pipeCfg := DefaultPipelineConfig()
 	for i := range pipeCfg.Steps {
 		if pipeCfg.Steps[i].ID == StepSpatial {
-			pipeCfg.Steps[i].Model = "gemini-4-carbon"
+			pipeCfg.Steps[i].Model = "fake-model-beta"
 			pipeCfg.Steps[i].ThinkingLevel = "low"
 		}
 	}
@@ -675,7 +675,7 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 	_, err = eng.RunStep(context.Background(), StepSpatial, StepOpts{
 		AsOf:                 "2026-12-08",
 		Territories:          []string{"alpha"},
-		DefaultModel:         "gemini-4-neon",
+		DefaultModel:         "fake-model-alpha",
 		DefaultThinkingLevel: "high",
 	}, func(ev ProgressEvent) {
 		if ev.Message != "" {
@@ -685,8 +685,8 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunStep (default precedence): %v", err)
 	}
-	if gotModel != "gemini-4-carbon" || gotThinking != "low" {
-		t.Fatalf("got (model=%q, thinking=%q), want (gemini-4-carbon, low)", gotModel, gotThinking)
+	if gotModel != "fake-model-beta" || gotThinking != "low" {
+		t.Fatalf("got (model=%q, thinking=%q), want (fake-model-beta, low)", gotModel, gotThinking)
 	}
 	joined := strings.Join(logs, "\n")
 	if !strings.Contains(joined, "Consolidating 1 territories") || !strings.Contains(joined, "1/1 updated atlas/alpha.md") {
@@ -697,16 +697,16 @@ func TestStepModelThinkingPrecedenceAndSpatialProgressLogs(t *testing.T) {
 	_, err = eng.RunStep(context.Background(), StepSpatial, StepOpts{
 		AsOf:                 "2026-12-08",
 		Territories:          []string{"alpha"},
-		Model:                "gemini-4-argon",
+		Model:                "fake-model-fast",
 		ThinkingLevel:        "xhigh",
-		DefaultModel:         "gemini-4-neon",
+		DefaultModel:         "fake-model-alpha",
 		DefaultThinkingLevel: "high",
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunStep (explicit override): %v", err)
 	}
-	if gotModel != "gemini-4-argon" || gotThinking != "xhigh" {
-		t.Fatalf("explicit override got (model=%q, thinking=%q), want (gemini-4-argon, xhigh)", gotModel, gotThinking)
+	if gotModel != "fake-model-fast" || gotThinking != "xhigh" {
+		t.Fatalf("explicit override got (model=%q, thinking=%q), want (fake-model-fast, xhigh)", gotModel, gotThinking)
 	}
 }
 

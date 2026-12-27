@@ -160,18 +160,18 @@ func TestSettingsRoundTripAndStrictStorage(t *testing.T) {
 	}
 	customProjects := filepath.Join(home, "code")
 	saved, err := SaveSettings(store, RuntimeConfig{
-		DefaultModel:         "gemini-4-argon",
-		NapModel:             "gemini-4-hydrogen",
+		DefaultModel:         "fake-model-alpha",
+		NapModel:             "fake-model-fast",
 		DefaultThinkingLevel: "high",
 		NapThinkingLevel:     "low",
-		DeepResearchAgent:    "deep-research-preview-04-2026",
+		DeepResearchAgent:    "fake-agent-deep",
 		ProjectsDir:          customProjects,
 		ThemePreference:      "dark",
 	})
 	if err != nil {
 		t.Fatalf("SaveSettings: %v", err)
 	}
-	if saved.DefaultModel != "gemini-4-argon" || saved.ProjectsDir != customProjects || saved.ThemePreference != "dark" {
+	if saved.DefaultModel != "fake-model-alpha" || saved.NapModel != "fake-model-fast" || saved.ProjectsDir != customProjects || saved.ThemePreference != "dark" {
 		t.Fatalf("unexpected saved config: %+v", saved)
 	}
 

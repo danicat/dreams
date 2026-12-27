@@ -509,9 +509,10 @@ type SaveSettingsInput struct {
 	ThemePreference      *string `json:"theme_preference,omitempty"`
 }
 
-// ListModelsInput filters live Gemini models by family prefix.
+// ListModelsInput optionally filters live Gemini models by an explicit prefix.
+// Empty returns every model from the live Gemini Models API unfiltered.
 type ListModelsInput struct {
-	FamilyPrefix string `json:"family_prefix,omitempty" jsonschema:"Model family prefix filter (default gemini-4)"`
+	FamilyPrefix string `json:"family_prefix,omitempty" jsonschema:"Optional model ID prefix filter (empty returns all live models unfiltered)"`
 	Refresh      bool   `json:"refresh,omitempty" jsonschema:"Bypass the 10-minute in-memory cache"`
 }
 
@@ -541,7 +542,7 @@ type TestModelOutput struct {
 type DigDeeperInput struct {
 	RelPath       string `json:"rel_path,omitempty" jsonschema:"Bundle-relative card path to investigate"`
 	Path          string `json:"path,omitempty" jsonschema:"Alias for rel_path"`
-	Model         string `json:"model,omitempty" jsonschema:"Optional model override (default gemini-4-argon)"`
+	Model         string `json:"model,omitempty" jsonschema:"Optional model override (default gemini-4-neon)"`
 	ThinkingLevel string `json:"thinking_level,omitempty" jsonschema:"Optional thinking level override (default high)"`
 	Focus         string `json:"focus,omitempty" jsonschema:"Optional user focus question"`
 }
@@ -1380,14 +1381,11 @@ func (s *Server) handleDeleteAll(_ context.Context, _ *mcp.CallToolRequest, in D
 
 func (s *Server) handleListModels(ctx context.Context, _ *mcp.CallToolRequest, in ListModelsInput) (*mcp.CallToolResult, ListModelsOutput, error) {
 	prefix := strings.TrimSpace(in.FamilyPrefix)
-	if prefix == "" {
-		prefix = "gemini-4"
-	}
 
 	snap, _ := s.authStore.Reload()
 	authRev := snap.Revision()
 	s.mu.Lock()
-	if !in.Refresh && s.modelsCachePrefix == prefix && s.modelsCacheAuthRev == authRev && len(s.modelsCache) > 0 && time.Since(s.modelsCacheAt) < 10*time.Minute {
+	if !in.Refresh && s.modelsCachePrefix == prefix && s.modelsCacheAuthRev == authRev && !s.modelsCacheAt.IsZero() && len(s.modelsCache) > 0 && time.Since(s.modelsCacheAt) < 10*time.Minute {
 		cached := append([]llm.ModelInfo(nil), s.modelsCache...)
 		s.mu.Unlock()
 		return nil, ListModelsOutput{

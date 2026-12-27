@@ -108,11 +108,11 @@ Confirm the output shows `Gemini auth: OK` before running an initial nap or open
 | Transcript root | `~/.gemini/antigravity/brain` | `--brain-dir <path>` |
 | Standard pass model | `gemini-4-neon` (`medium` thinking) | `DREAM_MODEL`, `--map-model`, `--spatial-model`, `--associative-model`, `--research-model`, `--thinking-level` |
 | Deep Research agent | `deep-research-preview-04-2026` (max `2` / run) | `DREAM_DEEP_RESEARCH_AGENT`, `--deep-research-agent`, `--max-deep-research <N>`, `--no-research` |
-| Fast `--nap` model | `gemini-4-hydrogen` (`low` thinking, skips Diamond 2) | `DREAM_NAP_MODEL`, `--nap` |
+| Fast `--nap` model | `gemini-helium` (`low` thinking, skips Diamond 2) | `DREAM_NAP_MODEL`, `--nap` |
 | Parallel workers | `4` | `--workers <N>` |
 | Local telemetry | Enabled (`telemetry.jsonl`) | `DREAM_DISABLE_TELEMETRY=1` |
 
-> **Thinking budget note**: Avoid high thinking budgets on large Associative Reduce passes; `medium` (on `gemini-4-neon`) or `low` (on `gemini-4-hydrogen`) completes reliably without exhausting the output token ceiling.
+> **Thinking budget note**: Avoid high thinking budgets on large Associative Reduce passes; `medium` (on `gemini-4-neon`) or `low` (on `gemini-helium`) completes reliably without exhausting the output token ceiling.
 
 ### Bootstrapping memory on first install
 
@@ -122,7 +122,7 @@ On a brand-new installation with an existing session history, run a **fast nap**
 # Preview qualifying session deltas without calling Gemini
 node "<PLUGIN_DIR>/bin/launch.mjs" run --dry-run
 
-# Fast initial bootstrap (gemini-4-hydrogen, low thinking, skips Diamond 2)
+# Fast initial bootstrap (gemini-helium, low thinking, skips Diamond 2)
 node "<PLUGIN_DIR>/bin/launch.mjs" run --nap
 ```
 

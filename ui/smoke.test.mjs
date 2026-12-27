@@ -95,12 +95,6 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           expectHidden: ".kit-settings-scope-bar",
         },
         {
-          name: "settings-model-picker-select-preset",
-          click: '[data-dr-step-model="consolidation"] .kit-model-preset-btn[data-model-id="gemini-4-argon"]',
-          expectVisible:
-            '[data-dr-step-model="consolidation"] .kit-model-preset-btn[data-model-id="gemini-4-argon"][aria-pressed="true"]',
-        },
-        {
           name: "settings-toggle-dark-appearance",
           click: 'button[data-action="set-theme-pref"][data-theme-pref="dark"]',
           expectVisible:
@@ -382,11 +376,11 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
         last_run_step: "consolidate",
         theme_preference: "system",
         config: {
-          default_model: "gemini-4-neon",
-          nap_model: "gemini-4-hydrogen",
+          default_model: "fake-model-alpha",
+          nap_model: "fake-model-fast",
           default_thinking_level: "medium",
           nap_thinking_level: "low",
-          deep_research_agent: "deep-research-preview-04-2026",
+          deep_research_agent: "fake-agent-deep",
           projects_dir: "/Users/demo/projects",
         },
       },
@@ -539,7 +533,16 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
               }
               reply(source, msg.id, { action, config: FIXTURE.appConfig });
             } else if (action === "list_models") {
-              reply(source, msg.id, { action, models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] } });
+              reply(source, msg.id, {
+                action,
+                models: {
+                  models: [
+                    { id: "fake-model-alpha", display_name: "Fake Model Alpha" },
+                    { id: "fake-model-beta", display_name: "Fake Model Beta" },
+                    { id: "fake-model-fast", display_name: "Fake Model Fast" },
+                  ],
+                },
+              });
             } else if (action === "test_model") {
               const model = typeof args.model === "string" ? args.model.trim() : "";
               if (!model || model === "nonexistent-model-404") {
@@ -855,7 +858,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           assert.equal(await appFrame.evaluate(() => window.__rafPending), 0);
 
           // 5. Settings -> 3 unified Dream step model selectors (Consolidation, Nap, Deep Research),
-          // single bottom sticky Save footer, zero gemini-2.5-* presets, read-only Test, and atomic Save
+          // single bottom sticky Save footer, ZERO hardcoded preset chips, live Test save gate, and unobstructed toasts
           await frame.locator('button[aria-label="Settings"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "visible", timeout: 5000 });
           assert.equal(
@@ -872,18 +875,12 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
               1,
               `Expected inline read-only Test button in "${stepKey}"`,
             );
-            assert.ok(
-              (await stepCard.locator(".kit-model-preset-btn").count()) >= 3,
-              `Expected preset chips in "${stepKey}"`,
+            assert.equal(
+              await stepCard.locator(".kit-model-preset-btn").count(),
+              0,
+              `Must NOT render hardcoded preset chips in "${stepKey}"`,
             );
           }
-
-          // Zero stale gemini-2.5-* presets allowed across all 3 step selectors
-          assert.equal(
-            await frame.locator('.kit-model-preset-btn[data-model-id*="gemini-2.5"]').count(),
-            0,
-            "Must not render stale gemini-2.5-* presets in any Dream model selector",
-          );
 
           // Strictly ONE Save button in Settings (no per-card model Save button), mounted as LAST child below Storage
           assert.equal(
@@ -926,23 +923,39 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             if (body) body.scrollTop = 0;
           });
 
-          // Pick Consolidation preset + Nap preset -> updates inputs and marks dirty WITHOUT saving
+          // Edit Consolidation + Nap model IDs -> marks dirty and BLOCKS Save until live Test passes
           const consolidationCard = frame.locator('[data-dr-step-model="consolidation"]');
           const napCard = frame.locator('[data-dr-step-model="nap"]');
           const deepResearchCard = frame.locator('[data-dr-step-model="deep_research"]');
+          const toastHost = frame.locator(".kit-toast-host");
           const savesBeforeModelPick = await page.evaluate(() => window.__configSaveCalls.length);
-          await consolidationCard.locator('.kit-model-preset-btn[data-model-id="gemini-4-argon"]').click();
-          assert.equal(await consolidationCard.locator(".kit-model-input").inputValue(), "gemini-4-argon");
-          await napCard.locator('.kit-model-preset-btn[data-model-id="gemini-4-neon"]').click();
-          assert.equal(await napCard.locator(".kit-model-input").inputValue(), "gemini-4-neon");
+          await consolidationCard.locator(".kit-model-input").fill("fake-model-beta");
+          await napCard.locator(".kit-model-input").fill("fake-model-alpha");
           await frame.locator("#dr-settings-dirty-hint").waitFor({ state: "visible", timeout: 5000 });
+          const dirtyHintText = (await frame.locator("#dr-settings-dirty-hint").textContent()) || "";
+          assert.ok(
+            dirtyHintText.includes("Test"),
+            `Expected Test-before-saving hint, got: ${dirtyHintText}`,
+          );
           assert.equal(
             await page.evaluate(() => window.__configSaveCalls.length),
             savesBeforeModelPick,
-            "Selecting model presets must NOT auto-save",
+            "Typing model IDs must NOT auto-save",
           );
 
-          // Click inline read-only Test on Consolidation AND Deep Research -> verifies live without saving
+          // Clicking Save before running live Test MUST fail fast without writing settings.json
+          await frame.locator('#dr-save-settings-btn[data-action="save-settings"]').click();
+          await toastHost.locator('.kit-toast[data-kit-toast-id="settings-test-required"]').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeModelPick,
+            "Save must be blocked until modified models pass live Test",
+          );
+
+          // Run inline live Test on Consolidation, Nap, and Deep Research -> verifies live without saving
           await consolidationCard.locator('button[data-kit-model-action="test"]').click();
           await consolidationCard.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
             state: "visible",
@@ -950,9 +963,14 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           });
           const okTestText = (await consolidationCard.locator('[data-kit-model-status="true"]').textContent()) || "";
           assert.ok(
-            okTestText.includes("gemini-4-argon") && okTestText.includes("accessible"),
+            okTestText.includes("fake-model-beta") && okTestText.includes("accessible"),
             `Expected live model test success message, got: ${okTestText}`,
           );
+          await napCard.locator('button[data-kit-model-action="test"]').click();
+          await napCard.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
+            state: "visible",
+            timeout: 5000,
+          });
           await deepResearchCard.locator('button[data-kit-model-action="test"]').click();
           await deepResearchCard.locator('[data-kit-model-status="true"].kit-status-success').waitFor({
             state: "visible",
@@ -964,17 +982,46 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             "Read-only Test buttons must NOT save settings",
           );
 
-          // Click single bottom Save -> persists all 3 step models atomically and shows top-layer toast
+          // Now click single bottom Save -> persists all 3 step models atomically and shows unobstructed top-right toast
           await frame.locator('#dr-save-settings-btn[data-action="save-settings"]').click();
-          const toastHost = frame.locator(".kit-toast-host");
           await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').waitFor({
             state: "visible",
             timeout: 5000,
           });
           const toastText = (await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').textContent()) || "";
           assert.ok(
-            toastText.includes("gemini-4-argon"),
+            toastText.includes("fake-model-beta"),
             `Expected saved model in top-layer toast, got: ${toastText}`,
+          );
+
+          // Geometry gate: toast MUST NOT overlap the Settings dialog or sticky Cancel/Save footer
+          const toastClearance = await appFrame.evaluate(() => {
+            const toast = document
+              .querySelector(".kit-toast-host")
+              ?.shadowRoot?.querySelector('.kit-toast[data-kit-toast-id="settings-saved"]');
+            const sr = document.querySelector(".kit-settings-host")?.shadowRoot;
+            const dlg = sr?.querySelector("dialog.kit-settings-dialog");
+            const footer = sr?.querySelector('footer[data-dr-settings-footer="true"]');
+            if (!toast || !dlg || !footer) return { ok: false, reason: "missing toast/dialog/footer" };
+            const tr = toast.getBoundingClientRect();
+            const dr = dlg.getBoundingClientRect();
+            const fr = footer.getBoundingClientRect();
+            const intersects = (a, b) =>
+              !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+            return {
+              ok: !intersects(tr, dr) && !intersects(tr, fr) && fr.bottom <= dr.bottom + 1,
+              overlapsDialog: intersects(tr, dr),
+              overlapsFooter: intersects(tr, fr),
+              footerClipped: fr.bottom > dr.bottom + 1,
+              toastRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right },
+              dialogRect: { top: dr.top, bottom: dr.bottom, left: dr.left, right: dr.right },
+              footerRect: { top: fr.top, bottom: fr.bottom, left: fr.left, right: fr.right },
+            };
+          });
+          assert.equal(
+            toastClearance.ok,
+            true,
+            `Toast must NOT overlap Settings dialog or footer: ${JSON.stringify(toastClearance)}`,
           );
 
           if (SCREENSHOTS_DIR) {
@@ -1000,7 +1047,8 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             });
           }
 
-          // Enter nonexistent-model-404 in Consolidation and click Test -> verify zero-fallback error!
+          // Enter nonexistent-model-404 in Consolidation and click Test -> verify zero-fallback error & Save stays blocked!
+          const savesBeforeFailedTest = await page.evaluate(() => window.__configSaveCalls.length);
           await consolidationCard.locator(".kit-model-input").fill("nonexistent-model-404");
           await consolidationCard.locator('button[data-kit-model-action="test"]').click();
           await consolidationCard.locator('[data-kit-model-status="true"].kit-status-error').waitFor({
@@ -1012,6 +1060,12 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             errTestText.includes("404") || errTestText.includes("not found"),
             `Expected zero-fallback 404 model test error, got: ${errTestText}`,
           );
+          await frame.locator('#dr-save-settings-btn[data-action="save-settings"]').click();
+          assert.equal(
+            await page.evaluate(() => window.__configSaveCalls.length),
+            savesBeforeFailedTest,
+            "Save must remain blocked after a failed live model Test",
+          );
 
           // Closing while dirty (untested invalid model in input) prompts Unsaved changes -> Discard reverts cleanly
           await frame.locator('button[aria-label="Close settings"]').click();
@@ -1019,14 +1073,10 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           await frame.locator('button[data-action="confirm-discard-changes"]').click();
           await frame.locator("dialog.kit-settings-dialog[open]").waitFor({ state: "hidden", timeout: 5000 });
 
-          // Dismiss top-layer toast cleanly before switching to Routine
-          const dismissToastBtn = toastHost.locator('button[aria-label="Dismiss notification"]');
-          if ((await dismissToastBtn.count()) > 0) {
-            await dismissToastBtn.click();
-            await toastHost.locator('.kit-toast[data-kit-toast-id="settings-saved"]').waitFor({
-              state: "hidden",
-              timeout: 5000,
-            });
+          // Dismiss any visible top-layer toasts cleanly before switching to Routine
+          const dismissToastBtns = toastHost.locator('button[aria-label="Dismiss notification"]');
+          while ((await dismissToastBtns.count()) > 0) {
+            await dismissToastBtns.first().click();
           }
 
           // 6. Routine tab shows kit InlineNoticeBanner alert for Exit 78 + Repair schedule + Last run
@@ -1175,7 +1225,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
           });
           const saveCalls = await page.evaluate(() => window.__configSaveCalls);
           const lastSave = saveCalls[saveCalls.length - 1];
-          assert.equal(lastSave?.default_model, "gemini-4-argon");
+          assert.equal(lastSave?.default_model, "fake-model-beta");
           assert.equal(lastSave?.theme_preference, theme);
           assert.equal(lastSave?.projects_dir, "/Users/demo/code");
           // Now pristine -> Close settings closes immediately with zero prompt
@@ -1234,8 +1284,8 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             theme_preference: typeof args?.theme_preference === "string" ? args.theme_preference : "system",
             settings_path: "/tmp/dreams/settings.json",
             config: {
-              default_model: "gemini-4-neon",
-              nap_model: "gemini-4-hydrogen",
+              default_model: "fake-model-alpha",
+              nap_model: "fake-model-fast",
               projects_dir: "/tmp/projects",
             },
           };
@@ -1243,7 +1293,7 @@ describe("Dreams MCP App dist/index.html smoke checks", () => {
             return { action, config: baseConfig };
           }
           if (action === "list_models") {
-            return { action, models: { models: [{ id: "gemini-4-neon", display_name: "Gemini 4 Neon" }] } };
+            return { action, models: { models: [{ id: "fake-model-alpha", display_name: "Fake Model Alpha" }] } };
           }
           return { action };
         },

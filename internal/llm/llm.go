@@ -41,14 +41,14 @@ import (
 )
 
 const (
-	defaultModelValue              = "gemini-4-neon"
-	defaultNapModelValue           = "gemini-4-hydrogen"
-	defaultDeepResearchAgentValue  = "deep-research-preview-04-2026"
-	defaultGenerateTimeout         = 5 * time.Minute
-	defaultDeepResearchPoll        = 10 * time.Second
-	defaultDeepResearchTimeout     = 10 * time.Minute
-	defaultInteractionsAPIVersion  = "v1beta"
-	DefaultThinkingLevel           = "medium"
+	defaultModelValue             = "gemini-4-neon"
+	defaultNapModelValue          = "gemini-helium"
+	defaultDeepResearchAgentValue = "deep-research-preview-04-2026"
+	defaultGenerateTimeout        = 5 * time.Minute
+	defaultDeepResearchPoll       = 10 * time.Second
+	defaultDeepResearchTimeout    = 10 * time.Minute
+	defaultInteractionsAPIVersion = "v1beta"
+	DefaultThinkingLevel          = "medium"
 )
 
 // DefaultModel returns the configured model from DREAM_MODEL or the default.
@@ -335,13 +335,12 @@ func (c *GenAIClient) CheckAuth(_ context.Context) AuthStatus {
 	return c.inlineSnapshot().Status()
 }
 
-// ListModels queries the live Gemini Models API and returns models matching
-// familyPrefix (default "gemini-4"), sorted by ID.
+// ListModels queries the live Gemini Models API and returns models sorted by ID.
+// When familyPrefix is empty, every model returned by the live API is returned
+// unfiltered (the API is the single source of truth). When a caller explicitly
+// passes familyPrefix, results are filtered strictly by that prefix.
 func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]ModelInfo, error) {
 	prefix := strings.ToLower(strings.TrimSpace(familyPrefix))
-	if prefix == "" {
-		prefix = "gemini-4"
-	}
 	client, err := c.sdkClient(ctx)
 	if err != nil {
 		return nil, err
@@ -372,7 +371,10 @@ func (c *GenAIClient) ListModels(ctx context.Context, familyPrefix string) ([]Mo
 			} else {
 				id = strings.TrimPrefix(id, "models/")
 			}
-			if id == "" || !strings.HasPrefix(strings.ToLower(id), prefix) {
+			if id == "" {
+				continue
+			}
+			if prefix != "" && !strings.HasPrefix(strings.ToLower(id), prefix) {
 				continue
 			}
 			if _, dup := seen[id]; dup {

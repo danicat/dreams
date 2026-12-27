@@ -90,7 +90,7 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 		return DigDeeperResult{}, fmt.Errorf("load dig_deeper.md: %w", err)
 	}
 
-	model := firstNonEmptyStr(opts.Model, "gemini-4-argon")
+	model := firstNonEmptyStr(opts.Model, llm.DefaultModel())
 	thinking := firstNonEmptyStr(opts.ThinkingLevel, "high")
 
 	var userPrompt strings.Builder

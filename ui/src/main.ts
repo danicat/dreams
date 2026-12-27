@@ -24,11 +24,11 @@ import {
   createInlineNoticeBanner,
   createModelSelector,
   createSettingsDialog,
+  createToastRegion,
   getDefaultModalStack,
   initKitTooltips,
   isValidModelId,
   normalizeModelId,
-  showToast as showKitToast,
   type AuthBackend,
   type AuthStatusSnapshot,
   type HostContextLike,
@@ -605,11 +605,27 @@ function toAuthStatusSnapshot(
 
 type AppToastTone = 'info' | 'success' | 'error';
 
-function showToast(msg: string, tone: AppToastTone, title?: string): void {
+const dreamsToastRegion = createToastRegion({ document });
+{
+  const toastRoot = dreamsToastRegion.shadowRoot;
+  if (toastRoot) {
+    const toastPosStyle = document.createElement('style');
+    toastPosStyle.textContent = `
+      .kit-toast-region {
+        inset: 12px 12px auto auto !important;
+        width: min(420px, calc(100vw - 24px)) !important;
+      }
+    `;
+    toastRoot.appendChild(toastPosStyle);
+  }
+}
+
+function showToast(msg: string, tone: AppToastTone, title?: string, id?: string): void {
   const trimmed = msg.trim();
   if (!trimmed) return;
   const kitTone: ToastTone = tone === 'error' ? 'danger' : tone;
-  showKitToast({
+  dreamsToastRegion.show({
+    id,
     tone: kitTone,
     title,
     message: trimmed,
@@ -734,16 +750,29 @@ async function requireAppAIAuth(reason: string): Promise<boolean> {
 }
 
 const DEFAULT_CONSOLIDATION_MODEL = 'gemini-4-neon';
-const DEFAULT_NAP_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_NAP_MODEL = 'gemini-helium';
 const DEFAULT_DEEP_RESEARCH_AGENT = 'deep-research-preview-04-2026';
 
 const unsavedChangesDialog = createUnsavedChangesDialog(document);
+
+const verifiedStepModels: Record<'consolidation' | 'nap' | 'deep_research', string | null> = {
+  consolidation: null,
+  nap: null,
+  deep_research: null,
+};
+
+function clearVerifiedStepModels(): void {
+  verifiedStepModels.consolidation = null;
+  verifiedStepModels.nap = null;
+  verifiedStepModels.deep_research = null;
+}
 
 function resetSettingsDraftFromSaved(): void {
   if (state.themePreference !== state.savedThemePreference) {
     applyThemePreference(state.savedThemePreference);
   }
   state.settingsDirty = false;
+  clearVerifiedStepModels();
   if (state.appConfig) {
     syncAppConfigToState(state.appConfig, false);
   } else {
@@ -796,6 +825,7 @@ const settingsDialog = createSettingsDialog({
   },
   onOpen: () => {
     state.settingsDirty = false;
+    clearVerifiedStepModels();
     if (state.appConfig) {
       syncAppConfigToState(state.appConfig, false);
     }
@@ -854,7 +884,6 @@ function createDreamStepModelCard(opts: {
   title: string;
   defaultModel: string;
   description: string;
-  presets: Array<{ id: string; label: string; description: string }>;
   onModelChange: (modelId: string) => void;
   thinkingSelectId?: string;
   onThinkingChange?: (level: string) => void;
@@ -863,13 +892,19 @@ function createDreamStepModelCard(opts: {
     title: opts.title,
     defaultModel: opts.defaultModel,
     description: opts.description,
-    presets: opts.presets,
+    presets: [],
     scope: 'global',
     onSave: async () => {
       // Unified Save lives strictly in the sticky bottom Settings modal footer.
       await saveSettings();
     },
-    onTest: runLiveModelTest,
+    onTest: async (modelId) => {
+      const normalized = normalizeModelId(modelId);
+      const res = await runLiveModelTest(normalized);
+      verifiedStepModels[opts.stepKey] = res.ok ? normalized : null;
+      syncSettingsFooterState();
+      return res;
+    },
   });
 
   selector.element.setAttribute('data-dr-step-model', opts.stepKey);
@@ -880,20 +915,14 @@ function createDreamStepModelCard(opts: {
   if (inputEl) {
     inputEl.setAttribute('list', 'dr-model-list');
     inputEl.addEventListener('input', () => {
-      opts.onModelChange(selector.getModelId());
+      const cur = normalizeModelId(selector.getModelId());
+      if (verifiedStepModels[opts.stepKey] !== cur) {
+        verifiedStepModels[opts.stepKey] = null;
+      }
+      opts.onModelChange(cur);
       syncSettingsFooterState();
     });
   }
-  selector.element
-    .querySelectorAll<HTMLButtonElement>('.kit-model-preset-btn')
-    .forEach((btn) => {
-      btn.addEventListener('click', () => {
-        queueMicrotask(() => {
-          opts.onModelChange(selector.getModelId());
-          syncSettingsFooterState();
-        });
-      });
-    });
 
   let thinkingSelect: HTMLSelectElement | null = null;
   if (opts.thinkingSelectId && opts.onThinkingChange) {
@@ -946,24 +975,7 @@ const consolidationModelCard = createDreamStepModelCard({
   title: 'Consolidation Model',
   defaultModel: DEFAULT_CONSOLIDATION_MODEL,
   description:
-    'Model used for nightly Dreams consolidation. Test verifies the exact ID live with zero fallback.',
-  presets: [
-    {
-      id: 'gemini-4-neon',
-      label: 'gemini-4-neon',
-      description: 'Default Dreams consolidation model',
-    },
-    {
-      id: 'gemini-4-hydrogen',
-      label: 'gemini-4-hydrogen',
-      description: 'Fast lightweight Gemini 4 model',
-    },
-    {
-      id: 'gemini-4-argon',
-      label: 'gemini-4-argon',
-      description: 'Higher-reasoning Gemini 4 model',
-    },
-  ],
+    'Model used for nightly Dreams consolidation. Enter any live model ID and run Test before saving changes.',
   onModelChange: (id) => {
     state.settingsForm.default_model = id;
   },
@@ -978,24 +990,7 @@ const napModelCard = createDreamStepModelCard({
   title: 'Nap Model',
   defaultModel: DEFAULT_NAP_MODEL,
   description:
-    'Model used for fast Nap passes. Test verifies the exact ID live with zero fallback.',
-  presets: [
-    {
-      id: 'gemini-4-hydrogen',
-      label: 'gemini-4-hydrogen',
-      description: 'Default fast model for Nap passes',
-    },
-    {
-      id: 'gemini-4-neon',
-      label: 'gemini-4-neon',
-      description: 'Balanced Dreams consolidation model',
-    },
-    {
-      id: 'gemini-4-argon',
-      label: 'gemini-4-argon',
-      description: 'Higher-reasoning Gemini 4 model',
-    },
-  ],
+    'Model used for fast Nap passes. Enter any live model ID and run Test before saving changes.',
   onModelChange: (id) => {
     state.settingsForm.nap_model = id;
   },
@@ -1010,24 +1005,7 @@ const deepResearchModelCard = createDreamStepModelCard({
   title: 'Deep Research Model',
   defaultModel: DEFAULT_DEEP_RESEARCH_AGENT,
   description:
-    'Agent or model used for Deep Research runs. Test verifies the exact ID live with zero fallback.',
-  presets: [
-    {
-      id: 'deep-research-preview-04-2026',
-      label: 'deep-research-preview-04-2026',
-      description: 'Default Deep Research agent',
-    },
-    {
-      id: 'gemini-4-argon',
-      label: 'gemini-4-argon',
-      description: 'Higher-reasoning Gemini 4 model',
-    },
-    {
-      id: 'gemini-4-neon',
-      label: 'gemini-4-neon',
-      description: 'Balanced Gemini 4 model',
-    },
-  ],
+    'Agent or model used for Deep Research runs. Enter any live agent or model ID and run Test before saving changes.',
   onModelChange: (id) => {
     state.settingsForm.deep_research_agent = id;
   },
@@ -1051,6 +1029,13 @@ let settingsCancelBtnEl: HTMLButtonElement | null = null;
   const settingsRoot = settingsDialog.shadowRoot ?? settingsDialog.dialog;
   const footerStyle = document.createElement('style');
   footerStyle.textContent = `
+    .kit-settings-dialog {
+      margin: 112px auto 16px auto !important;
+      max-height: calc(100vh - 128px) !important;
+    }
+    .kit-settings-shell {
+      max-height: calc(100vh - 128px) !important;
+    }
     .kit-settings-footer {
       box-sizing: border-box;
       display: flex;
@@ -1066,6 +1051,9 @@ let settingsCancelBtnEl: HTMLButtonElement | null = null;
       font-size: 12px;
       font-weight: 500;
       color: var(--ui-text-secondary);
+    }
+    .kit-settings-dirty-badge[data-dr-test-required="true"] {
+      color: var(--ui-warning-fg);
     }
     .kit-settings-footer-actions {
       display: flex;
@@ -1231,10 +1219,70 @@ function hasUnsavedSettingsChanges(): boolean {
   );
 }
 
+interface UnverifiedModelItem {
+  stepKey: 'consolidation' | 'nap' | 'deep_research';
+  label: string;
+  modelId: string;
+  card: DreamStepModelCardHandle;
+}
+
+function getUnverifiedModifiedModels(): UnverifiedModelItem[] {
+  const c = state.appConfig?.config;
+  const checks: Array<{
+    stepKey: 'consolidation' | 'nap' | 'deep_research';
+    label: string;
+    saved: string;
+    card: DreamStepModelCardHandle;
+  }> = [
+    {
+      stepKey: 'consolidation',
+      label: 'Consolidation Model',
+      saved: normalizeModelId(c?.default_model || DEFAULT_CONSOLIDATION_MODEL),
+      card: consolidationModelCard,
+    },
+    {
+      stepKey: 'nap',
+      label: 'Nap Model',
+      saved: normalizeModelId(c?.nap_model || DEFAULT_NAP_MODEL),
+      card: napModelCard,
+    },
+    {
+      stepKey: 'deep_research',
+      label: 'Deep Research Model',
+      saved: normalizeModelId(c?.deep_research_agent || DEFAULT_DEEP_RESEARCH_AGENT),
+      card: deepResearchModelCard,
+    },
+  ];
+  const pending: UnverifiedModelItem[] = [];
+  for (const item of checks) {
+    const chosen = normalizeModelId(item.card.getModelId());
+    if (chosen !== item.saved && verifiedStepModels[item.stepKey] !== chosen) {
+      pending.push({
+        stepKey: item.stepKey,
+        label: item.label,
+        modelId: chosen,
+        card: item.card,
+      });
+    }
+  }
+  return pending;
+}
+
 function syncSettingsFooterState(): void {
   state.settingsDirty = hasUnsavedSettingsChanges();
+  const unverified = getUnverifiedModifiedModels();
+  if (unverified.length === 0) {
+    dreamsToastRegion.dismiss('settings-test-required');
+  }
   if (settingsDirtyBadgeEl) {
     settingsDirtyBadgeEl.hidden = !state.settingsDirty;
+    if (unverified.length > 0) {
+      settingsDirtyBadgeEl.textContent = 'Run Test on modified model before saving';
+      settingsDirtyBadgeEl.setAttribute('data-dr-test-required', 'true');
+    } else {
+      settingsDirtyBadgeEl.textContent = 'Unsaved changes';
+      settingsDirtyBadgeEl.removeAttribute('data-dr-test-required');
+    }
   }
   if (settingsSaveBtnEl) {
     settingsSaveBtnEl.disabled = state.settingsSaving;
@@ -1636,6 +1684,21 @@ async function saveSettings(): Promise<void> {
     );
     return;
   }
+  const unverified = getUnverifiedModifiedModels();
+  if (unverified.length > 0) {
+    const first = unverified[0];
+    const testBtn = first.card.element.querySelector<HTMLButtonElement>(
+      'button[data-kit-model-action="test"]',
+    );
+    testBtn?.focus();
+    showToast(
+      `Run Test on ${first.label} (${first.modelId}) to verify it responds live before saving.`,
+      'error',
+      'Test model before saving',
+      'settings-test-required',
+    );
+    return;
+  }
   state.settingsSaving = true;
   syncSettingsFooterState();
   try {
@@ -1660,6 +1723,7 @@ async function saveSettings(): Promise<void> {
     state.settingsForm.nap_thinking_level = napThinking;
     state.settingsForm.deep_research_agent = chosenDeepResearch;
     state.settingsDirty = false;
+    clearVerifiedStepModels();
     if (updated) {
       syncAppConfigToState(
         {
@@ -1696,7 +1760,7 @@ async function saveSettings(): Promise<void> {
     } else {
       await loadAppConfig();
     }
-    showKitToast({
+    dreamsToastRegion.show({
       id: 'settings-saved',
       tone: 'success',
       title: 'Settings saved',
@@ -3686,7 +3750,7 @@ function renderCardDetailScreen(): string {
                <div class="dr-field-row">
                  <div class="dr-field">
                    <label class="dr-field-label" for="dr-dig-model">Model</label>
-                   <input id="dr-dig-model" class="dr-input" type="text" list="dr-model-list" placeholder="gemini-4-argon" value="${esc(state.digDeeperModel)}" />
+                   <input id="dr-dig-model" class="dr-input" type="text" list="dr-model-list" placeholder="gemini-4-neon" value="${esc(state.digDeeperModel)}" />
                  </div>
                  <div class="dr-field">
                    <label class="dr-field-label" for="dr-dig-thinking">Thinking Level</label>

@@ -121,7 +121,7 @@ type DreamsConfigInput struct {
 	ScheduleTime         string  `json:"schedule_time,omitempty" jsonschema:"Optional 24h HH:MM schedule time for set_schedule (e.g. 03:30)"`
 	Hour                 *int    `json:"hour,omitempty" jsonschema:"Optional schedule hour (0-23) for set_schedule"`
 	Minute               *int    `json:"minute,omitempty" jsonschema:"Optional schedule minute (0-59) for set_schedule"`
-	FamilyPrefix         string  `json:"family_prefix,omitempty" jsonschema:"Model family prefix filter for list_models (default gemini-4)"`
+	FamilyPrefix         string  `json:"family_prefix,omitempty" jsonschema:"Optional model ID prefix filter for list_models (empty returns all live models unfiltered)"`
 	Refresh              bool    `json:"refresh,omitempty" jsonschema:"Bypass the 10-minute model list cache for list_models"`
 	Model                string  `json:"model,omitempty" jsonschema:"Exact Gemini model ID to probe with zero fallback for test_model"`
 }

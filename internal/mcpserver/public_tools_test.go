@@ -88,8 +88,8 @@ func (b *blockingPublicLLM) DeepResearch(_ context.Context, _ llm.DeepResearchRe
 
 func (b *blockingPublicLLM) ListModels(_ context.Context, _ string) ([]llm.ModelInfo, error) {
 	return []llm.ModelInfo{
-		{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
-		{ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen"},
+		{ID: "fake-model-alpha", DisplayName: "Fake Model Alpha"},
+		{ID: "fake-model-fast", DisplayName: "Fake Model Fast"},
 	}, nil
 }
 
@@ -586,7 +586,7 @@ func TestPublicTools_DreamsConfigAndAuthIsolation(t *testing.T) {
 		Name: "dreams_config",
 		Arguments: map[string]any{
 			"action":           "save",
-			"default_model":    "gemini-4-neon",
+			"default_model":    "fake-model-alpha",
 			"theme_preference": "dark",
 		},
 	})
@@ -629,7 +629,7 @@ func TestPublicTools_DreamsConfigAndAuthIsolation(t *testing.T) {
 	// list_models
 	res, err = cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "dreams_config",
-		Arguments: map[string]any{"action": "list_models", "family_prefix": "gemini-4"},
+		Arguments: map[string]any{"action": "list_models", "family_prefix": "fake-model"},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("dreams_config(list_models) failed: err=%v res=%+v", err, res)
@@ -666,7 +666,7 @@ func TestPublicTools_UnconfiguredAppAIFailsFast(t *testing.T) {
 		{"dreams_research", map[string]any{"action": "dig_deeper", "rel_path": "atlas/dreams.md"}},
 		{"dreams_research", map[string]any{"action": "combine", "rel_paths": []string{"insights/alpha.md", "insights/beta.md"}}},
 		{"dreams_routine", map[string]any{"action": "run", "step": "nap"}},
-		{"dreams_config", map[string]any{"action": "test_model", "model": "gemini-4-neon"}},
+		{"dreams_config", map[string]any{"action": "test_model", "model": "fake-model-alpha"}},
 	}
 	for _, tc := range cases {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
