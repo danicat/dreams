@@ -133,6 +133,9 @@ func BuildManifest(root string) (Manifest, error) {
 		if doc.Meta.Type != "territory" || doc.Meta.Status != "active" {
 			continue
 		}
+		if okf.IsGenericSubfolderTerritory(doc.Slug) {
+			continue
+		}
 		markers := make([]string, 0, len(doc.Meta.WorkspaceMarkers))
 		for _, m := range doc.Meta.WorkspaceMarkers {
 			if okf.IsValidWorkspaceMarker(m, doc.Slug, allAtlasSlugs) {
@@ -181,6 +184,11 @@ func BuildManifest(root string) (Manifest, error) {
 		}
 		if origin == "internal" && doc.Meta.Score < score.ActiveThreshold {
 			continue
+		}
+		if origin == "external" {
+			if issues := okf.ValidateCardQuality("insight", "external", doc.Meta, doc.Body); len(issues) > 0 {
+				continue
+			}
 		}
 		events := score.EventsFromOKF(doc.Meta.EvidenceEvents, time.Time{})
 		directSet := make(map[string]struct{})
@@ -544,6 +552,25 @@ func ValidateBundle(root string, checkTranscripts bool, brainDir ...string) ([]s
 			u := strings.TrimSpace(ext.URL)
 			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 				errs = append(errs, fmt.Sprintf("%s: external_sources entry missing http(s) url", rel))
+			}
+		}
+
+		// Verify generic subfolder territories are never used on active cards.
+		if meta.Status != "graveyard" && !strings.HasPrefix(filepath.ToSlash(rel), "graveyard/") {
+			if meta.Type == "territory" && okf.IsGenericSubfolderTerritory(strings.TrimSuffix(filepath.Base(rel), ".md")) {
+				errs = append(errs, fmt.Sprintf("%s: generic subfolder used as atlas territory", rel))
+			}
+			for _, t := range meta.Territories {
+				if okf.IsGenericSubfolderTerritory(t) {
+					errs = append(errs, fmt.Sprintf("%s: generic subfolder used in territories (%q)", rel, t))
+				}
+			}
+		}
+
+		// Reject shallow link dumps and plain-English violations on external insights.
+		if meta.Type == "insight" && strings.ToLower(strings.TrimSpace(meta.Origin)) == "external" && meta.Status == "active" {
+			for _, issue := range okf.ValidateCardQuality("insight", "external", meta, body) {
+				errs = append(errs, fmt.Sprintf("%s: quality gate: %s", rel, issue))
 			}
 		}
 	}

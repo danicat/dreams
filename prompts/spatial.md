@@ -27,8 +27,10 @@ Return valid JSON matching `{title, status, description, when_to_read, workspace
 - `workspace_markers`: 3 to 6 multi-segment relative file or directory paths unique to THIS repository (omit dotfiles, root docs, generic icons, and paths from other repositories).
 
 ## Style and Plain English
-- Lead summaries and rules with the verdict: state what matters or what breaks first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English. Avoid status-signaling jargon and internal plumbing leaks in human-facing summaries.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead `description`, `rule`, and `trap` with what matters or breaks first.
+- Zero assumed context: write for a cold reader and explain rare terms plainly.
+- Zero jargon or code-symbol dumps in `title`, `description`, and `when_to_read`; keep exact flags, APIs, and file paths concise inside `rule` and `trap`.
+- Zero meta-commentary (never write "this guide covers" or mention internal layers) and zero vanity counts (drop raw file, commit, line, or step totals and timings without baselines).
+- Zero AI filler: omit *delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, and em dashes.
+- Use real top-level repository names only; never treat generic subfolders (`internal`, `cmd`, `docs`, `ui`, `examples`, `mcp`) as separate projects.
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

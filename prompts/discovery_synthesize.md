@@ -23,8 +23,10 @@ Return valid JSON matching `{worthy, skip_reason, title, description, when_to_re
 - `external_sources`: 1 to 6 verified external citations, each with `title`, `url`, and `tier` (`"T1"` to `"T4"`). Use ONLY real `http(s)://` URLs present in the research input, local session citations, or grounding results; never fabricate URLs.
 
 ## Style and Plain English
-- Lead `summary`, `description`, and `surprise` bullets with the verdict: state what changed or what matters first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English. Avoid status-signaling jargon and internal plumbing leaks in human-facing summaries.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead `summary`, `description`, and `surprise` bullets with what changed or what works.
+- Never emit a shallow web-search link dump: if the research only yields a list of links, models, or repos without a clear engineering verdict and concrete trade-offs, set `worthy: false`.
+- Zero assumed context: write for a cold reader and explain rare terms plainly.
+- Zero jargon or code-symbol dumps in `title`, `description`, `when_to_read`, and `summary`.
+- Zero meta-commentary (never write "this discovery covers" or mention internal stages) and zero vanity counts (drop raw commit, file, line, or step totals and timings without baselines).
+- Zero AI filler: omit *delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, and em dashes.
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

@@ -49,12 +49,17 @@ const (
 // SessionStartInput represents the JSON payload delivered on stdin to the
 // Antigravity SessionStart hook.
 type SessionStartInput struct {
-	TranscriptPath string          `json:"transcriptPath"`
-	SessionID      string          `json:"sessionId"`
-	ConversationID string          `json:"conversationId"`
-	WorkspacePaths json.RawMessage `json:"workspacePaths"`
-	CWD            string          `json:"cwd"`
-	InvocationNum  *int            `json:"invocationNum,omitempty"`
+	TranscriptPath       string          `json:"transcriptPath"`
+	SessionID            string          `json:"sessionId"`
+	ConversationID       string          `json:"conversationId"`
+	WorkspacePaths       json.RawMessage `json:"workspacePaths"`
+	CWD                  string          `json:"cwd"`
+	InvocationNum        *int            `json:"invocationNum,omitempty"`
+	IsSubagent           bool            `json:"isSubagent,omitempty"`
+	Subagent             bool            `json:"subagent,omitempty"`
+	ParentSessionID      string          `json:"parentSessionId,omitempty"`
+	ParentConversationID string          `json:"parentConversationId,omitempty"`
+	SessionKind          string          `json:"sessionKind,omitempty"`
 }
 
 type hookOutput struct {
@@ -216,7 +221,7 @@ func BuildSessionStartWithState(inputJSON []byte, okfDir, stateDir, binPath stri
 	if binPath == "" {
 		binPath = "dreams"
 	}
-	if isSubagentOrDreamSession(input.TranscriptPath) {
+	if isSubagentOrDreamSession(input) {
 		return []byte("{}"), nil
 	}
 
@@ -280,7 +285,7 @@ func BuildPreInvocation(inputJSON []byte, okfDir, stateDir, binPath string) ([]b
 	if binPath == "" {
 		binPath = "dreams"
 	}
-	if isSubagentOrDreamSession(input.TranscriptPath) {
+	if isSubagentOrDreamSession(input) {
 		return []byte("{}"), nil
 	}
 
@@ -426,8 +431,8 @@ func computeRefreshDeltaFromManifest(manifest manifestDoc, okfDir, since, territ
 		}
 		if len(scopedSlugs) == 0 {
 			for _, wp := range workspaceRoots {
-				if base := okf.CanonicalizeTerritory(filepath.Base(wp)); base != "" {
-					scopedSlugs[base] = struct{}{}
+				if slug := okf.ResolveRepoTerritory(wp); slug != "" && slug != "general" {
+					scopedSlugs[slug] = struct{}{}
 				}
 			}
 		}
@@ -724,11 +729,21 @@ func resolveSessionID(input SessionStartInput) string {
 	return ""
 }
 
-func isSubagentOrDreamSession(transcriptPath string) bool {
-	if strings.TrimSpace(transcriptPath) == "" {
+func isSubagentOrDreamSession(input SessionStartInput) bool {
+	if input.IsSubagent || input.Subagent {
+		return true
+	}
+	if strings.TrimSpace(input.ParentSessionID) != "" || strings.TrimSpace(input.ParentConversationID) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(input.SessionKind)) {
+	case "subagent", "dream_engine":
+		return true
+	}
+	if strings.TrimSpace(input.TranscriptPath) == "" {
 		return false
 	}
-	kind, err := transcript.ClassifySession(transcriptPath)
+	kind, err := transcript.ClassifySession(input.TranscriptPath)
 	if err != nil {
 		return false
 	}
@@ -819,26 +834,28 @@ func matchAtlas(atlasList []manifestAtlas, workspaceRoots []string) []manifestAt
 	}
 
 	wsSlugs := make(map[string]struct{}, len(workspaceRoots))
-	wsPartSlugs := make(map[string]struct{})
+	wsBaseSlugs := make(map[string]struct{}, len(workspaceRoots))
 	for _, wp := range workspaceRoots {
-		if base := okf.CanonicalizeTerritory(filepath.Base(wp)); base != "" {
-			wsSlugs[base] = struct{}{}
+		if repoSlug := okf.ResolveRepoTerritory(wp); repoSlug != "" && repoSlug != "general" {
+			wsSlugs[repoSlug] = struct{}{}
 		}
-		for _, part := range strings.Split(filepath.ToSlash(wp), "/") {
-			if part == "" {
-				continue
-			}
-			if ps := okf.CanonicalizeTerritory(part); ps != "" {
-				wsPartSlugs[ps] = struct{}{}
-			}
+		if base := okf.CanonicalizeTerritory(filepath.Base(wp)); base != "" && base != "general" {
+			wsBaseSlugs[base] = struct{}{}
 		}
 	}
 
-	// 1. Exact canonical workspace folder match.
+	// 1. Exact real-repository or canonical workspace folder match.
 	var exact []manifestAtlas
 	for _, entry := range atlasList {
 		slug := okf.CanonicalizeTerritory(entry.Slug)
-		if _, ok := wsSlugs[slug]; ok && slug != "" {
+		if slug == "" || slug == "general" {
+			continue
+		}
+		if _, ok := wsSlugs[slug]; ok {
+			exact = append(exact, entry)
+			continue
+		}
+		if _, ok := wsBaseSlugs[slug]; ok {
 			exact = append(exact, entry)
 		}
 	}
@@ -852,7 +869,9 @@ func matchAtlas(atlasList []manifestAtlas, workspaceRoots []string) []manifestAt
 		return exact
 	}
 
-	// 2. Fallback for renamed checkouts / git worktrees (requires >= 10 pts).
+	// 2. Fallback for renamed checkouts / git worktrees without .git metadata
+	// (requires >= 10 pts, matching only the workspace basename + verified markers
+	// so parent directories like plugin_data/tabby/worktrees never collide).
 	type scoredAtlas struct {
 		score int
 		slug  string
@@ -861,13 +880,14 @@ func matchAtlas(atlasList []manifestAtlas, workspaceRoots []string) []manifestAt
 	var scored []scoredAtlas
 	for _, entry := range atlasList {
 		slug := okf.CanonicalizeTerritory(entry.Slug)
+		if slug == "" || slug == "general" {
+			continue
+		}
 		pts := 0
-		if slug != "" {
-			for ps := range wsPartSlugs {
-				if ps == slug || strings.HasPrefix(ps, slug+"-") {
-					pts += 8
-					break
-				}
+		for bs := range wsBaseSlugs {
+			if bs == slug || strings.HasPrefix(bs, slug+"-") {
+				pts += 8
+				break
 			}
 		}
 		for _, rawM := range entry.WorkspaceMarkers {
@@ -946,7 +966,7 @@ func safeCardPath(absRoot string, rootHandle *os.Root, relPath string) (string, 
 
 func intersectsTerritories(territories []string, matched map[string]struct{}) bool {
 	for _, t := range territories {
-		if canon := okf.CanonicalizeTerritory(t); canon != "" {
+		if canon := okf.CanonicalizeTerritory(t); canon != "" && canon != "general" {
 			if _, ok := matched[canon]; ok {
 				return true
 			}

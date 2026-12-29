@@ -84,6 +84,14 @@ var _ setup.CmdRunner = noopCmdRunner{}
 type fakeSkillLLM struct{}
 
 func (fakeSkillLLM) GenerateJSON(_ context.Context, req llm.JSONRequest) (llm.JSONResponse, error) {
+	if props, _ := req.Schema["properties"].(map[string]any); props != nil {
+		if _, isReview := props["approved"]; isReview {
+			return llm.JSONResponse{Data: map[string]any{
+				"approved": true, "reason": "Clear, grounded external insight.", "cuts": []any{},
+				"title": "", "description": "", "when_to_read": "", "summary": "",
+			}}, nil
+		}
+	}
 	if req.Grounded {
 		return llm.JSONResponse{
 			Data: map[string]any{
@@ -92,8 +100,10 @@ func (fakeSkillLLM) GenerateJSON(_ context.Context, req llm.JSONRequest) (llm.JS
 				"description":  "OS-level durability tradeoffs for temp-file renames.",
 				"when_to_read": "Writing durable state files.",
 				"proof_tier":   "T1",
-				"surprise":     "Directory fsync is also needed after rename on ext4.",
-				"alternatives": []string{"Use sqlite WAL for structured state."},
+				"summary":      "Temp-file renames prevent torn reads, but ext4 and APFS require syncing the parent directory to survive power loss.",
+				"surprise":     []string{"Directory fsync is also needed after rename on ext4 to persist directory entries."},
+				"alternatives": []string{"Use SQLite WAL mode for structured state that needs crash-safe transactions."},
+				"boundaries":   "Applies to Linux ext4 and macOS APFS state files.",
 				"external_sources": []map[string]any{
 					{"url": "https://man7.org/linux/man-pages/man2/fsync.2.html", "title": "fsync(2) man page", "tier": "T1"},
 				},

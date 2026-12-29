@@ -30,8 +30,10 @@ Review the active project guides, existing cross-project playbooks, retired play
    - `disconfirmations`: Array of `{slug, episode_id, territory, reason}` for cases where a recent session proved an existing playbook wrong or obsolete due to an architectural change. Disconfirmation lowers the insight's ranking score (`-40` points) without automatically archiving it.
 
 ## Style and Plain English
-- Lead summaries and playbook rules with the verdict: state what matters or what breaks first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English. Avoid status-signaling jargon and internal plumbing leaks in human-facing summaries.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead `description`, `summary`, `traps`, and `playbook` with what breaks or what to do.
+- Zero assumed context: write for a cold reader and explain rare terms plainly.
+- Zero jargon or code-symbol dumps in `title`, `description`, `when_to_read`, and `summary`; keep exact public APIs or flags concise inside `traps` and `playbook`.
+- Zero meta-commentary (never write "this playbook covers" or mention internal layers) and zero vanity counts (drop raw commit, file, line, or step totals and timings without baselines).
+- Zero AI filler: omit *delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, and em dashes.
+- Territory accuracy: `receipts[].territory` must be a real top-level repository name, never a generic subfolder (`internal`, `cmd`, `docs`, `ui`, `examples`, `mcp`).
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

@@ -555,7 +555,7 @@ func (e *Engine) runConsolidateStep(
 
 		finalSlug := okf.Slugify(firstNonEmptyStr(strField(synthResp.Data, "slug"), lead.Slug), 64)
 		title := okf.SanitizeProse(firstNonEmptyStr(strField(synthResp.Data, "title"), lead.Title, finalSlug))
-		desc := okf.CleanSummary(firstNonEmptyStr(strField(synthResp.Data, "description"), strField(synthResp.Data, "surprise")), 220)
+		desc := okf.CleanSummary(firstNonEmptyStr(strField(synthResp.Data, "description"), strField(synthResp.Data, "summary")), 220)
 		wtr := okf.CleanTrigger(firstNonEmptyStr(strField(synthResp.Data, "when_to_read"), "Designing or refactoring "+lead.Title), 200)
 		proofTier := strings.ToUpper(strings.TrimSpace(strField(synthResp.Data, "proof_tier")))
 		if !validProofTiers[proofTier] {
@@ -577,13 +577,27 @@ func (e *Engine) runConsolidateStep(
 			Angle:           lead.Angle,
 			Depth:           depth,
 			ProofTier:       proofTier,
-			Territories:     lead.Territories,
+			Territories:     canonicalizeList(lead.Territories),
 			Tags:            strSliceField(synthResp.Data, "tags"),
 			Sources:         lead.LocalSources,
 			ExternalSources: extSources,
 			Generated:       &okf.GeneratedInfo{At: asOfISO, By: "dreams/consolidate"},
 		}
-		body := renderDiscoveryBody(title, synthResp.Data, extSources, lead.LocalSources)
+		body := renderDiscoveryBody(title, wtr, synthResp.Data, extSources, lead.LocalSources)
+		rev, revErr := e.runSimplificationReview(ctx, StepConsolidate, "insight", "external", meta, body, model, thinking, dryRun, onProgress)
+		if revErr != nil || !rev.Approved {
+			skipped++
+			continue
+		}
+		applyReviewToMeta(&meta, rev)
+		if rev.Summary != "" {
+			synthResp.Data["summary"] = rev.Summary
+		}
+		body = renderDiscoveryBody(meta.Title, meta.WhenToRead, synthResp.Data, extSources, lead.LocalSources)
+		if issues := okf.ValidateCardQuality("insight", "external", meta, body); len(issues) > 0 {
+			skipped++
+			continue
+		}
 		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+finalSlug+".md", meta, body); err != nil {
 			return upserted, skipped, err
 		}
@@ -629,24 +643,41 @@ func buildExternalSources(raw any, citations []llm.Citation, asOfISO string) []o
 	return out
 }
 
-func renderDiscoveryBody(title string, data map[string]any, extSources []okf.ExternalSource, localSources []string) string {
+func renderDiscoveryBody(title, whenToRead string, data map[string]any, extSources []okf.ExternalSource, localSources []string) string {
 	lines := []string{"# " + title}
-	if s := okf.SanitizeProse(strField(data, "surprise")); s != "" {
-		lines = append(lines, "", "## Surprise", "", s)
+	if summary := okf.SanitizeProse(firstNonEmptyStr(strField(data, "summary"), strField(data, "description"))); summary != "" {
+		lines = append(lines, "", summary)
+	}
+	if wtr := okf.SanitizeProse(whenToRead); wtr != "" {
+		lines = append(lines, "", "- **Read when**: "+wtr)
+	}
+	if surprises := strSliceField(data, "surprise"); len(surprises) > 0 {
+		lines = append(lines, "", "## What Changed")
+		for _, s := range surprises {
+			if clean := okf.SanitizeProse(s); clean != "" {
+				lines = append(lines, "- "+clean)
+			}
+		}
+	} else if s := okf.SanitizeProse(strField(data, "surprise")); s != "" {
+		lines = append(lines, "", "## What Changed", "", s)
 	}
 	if alts := strSliceField(data, "alternatives"); len(alts) > 0 {
-		lines = append(lines, "", "## Alternatives")
+		lines = append(lines, "", "## Actionable Alternatives")
 		for _, a := range alts {
-			lines = append(lines, "- "+okf.SanitizeProse(a))
+			if clean := okf.SanitizeProse(a); clean != "" {
+				lines = append(lines, "- "+clean)
+			}
 		}
 	}
-	if tf := okf.SanitizeProse(strField(data, "tradeoffs")); tf != "" {
-		lines = append(lines, "", "## Tradeoffs", "", tf)
+	if b := okf.SanitizeProse(firstNonEmptyStr(strField(data, "boundaries"), strField(data, "tradeoffs"))); b != "" {
+		lines = append(lines, "", "## Boundaries", "", b)
 	}
 	if acts := strSliceField(data, "next_actions"); len(acts) > 0 {
 		lines = append(lines, "", "## Next Actions")
 		for _, a := range acts {
-			lines = append(lines, "- "+okf.SanitizeProse(a))
+			if clean := okf.SanitizeProse(a); clean != "" {
+				lines = append(lines, "- "+clean)
+			}
 		}
 	}
 	if len(extSources) > 0 {

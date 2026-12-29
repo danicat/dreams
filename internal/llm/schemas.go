@@ -249,7 +249,8 @@ func DiscoverySynthesisSchema() map[string]any {
 			"summary":      map[string]any{"type": "string"},
 			"surprise":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"alternatives": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"boundaries":   map[string]any{"type": "string"},
+			"boundaries": map[string]any{"type": "string"},
+			"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"external_sources": map[string]any{
 				"type": "array",
 				"items": map[string]any{
@@ -299,6 +300,48 @@ func CombineInsightsSchema() map[string]any {
 		"required": []string{
 			"slug", "title", "description", "when_to_read",
 			"summary", "sections", "boundaries", "tags",
+		},
+	}
+}
+
+// SimplificationReviewSchema returns the strict JSON schema for the mandatory
+// contrarian simplification review (prompts/uno_reverse_review.md).
+func SimplificationReviewSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"approved": map[string]any{
+				"type":        "boolean",
+				"description": "True only if the draft is high-signal, grounded, and plain English after cutting noise; false to reject it.",
+			},
+			"reason": map[string]any{
+				"type":        "string",
+				"description": "One short plain-English verdict explaining why the draft was approved or rejected.",
+			},
+			"cuts": map[string]any{
+				"type":        "array",
+				"description": "Redundant, speculative, or low-signal items cut during review.",
+				"items":       map[string]any{"type": "string"},
+			},
+			"title": map[string]any{
+				"type":        "string",
+				"description": "Tightened plain-English title (empty if rejected).",
+			},
+			"description": map[string]any{
+				"type":        "string",
+				"description": "Tightened verdict-first plain-English description under 150 chars (empty if rejected).",
+			},
+			"when_to_read": map[string]any{
+				"type":        "string",
+				"description": "Tightened -ing trigger phrase under 165 chars (empty if rejected or unused).",
+			},
+			"summary": map[string]any{
+				"type":        "string",
+				"description": "Tightened 1-2 sentence plain-English verdict under 40 words (empty if rejected or unused).",
+			},
+		},
+		"required": []string{
+			"approved", "reason", "cuts", "title", "description", "when_to_read", "summary",
 		},
 	}
 }

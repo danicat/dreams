@@ -21,13 +21,14 @@ Return valid JSON matching `{skip_reason, leads}`:
   - `question`: Specific, outward-looking research question naming exact protocols, APIs, error classes, or architectural tensions.
   - `angle`: One of `"cross_pollination"`, `"assumption_challenge"`, `"upstream_alternative"`, or `"blind_spot"`.
   - `depth`: `"search"` (fast web search and URL check) or `"deep_research"` (multi-source deep investigation).
-  - `territories`: 1 to 3 repository folder names from the input that this lead affects.
+  - `territories`: 1 to 3 real top-level repository names from the input that this lead affects (never generic subfolders like `internal`, `cmd`, `docs`, `ui`, `examples`, or `mcp`).
   - `episode_ids`: Exact session note IDs from the input that motivated this lead.
   - `why_now`: One short, plain sentence explaining what practical alternative, upstream fix, or cleaner design this could unlock for the reader (avoid jargon stacks and internal plumbing).
 
 ## Style and Plain English
-- Lead `skip_reason` and `why_now` with the verdict: state what matters first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English. Avoid status-signaling jargon and internal plumbing leaks in human-facing summaries.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead `skip_reason` and `why_now` with what matters first.
+- Zero assumed context: write for a cold reader and explain rare terms plainly.
+- Zero jargon or code-symbol dumps in human-facing summaries (`title`, `why_now`, `skip_reason`).
+- Zero meta-commentary and zero vanity counts (drop raw commit, file, line, or step totals and timings without baselines).
+- Zero AI filler: omit *delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, and em dashes.
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

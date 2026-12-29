@@ -29,8 +29,7 @@ Return valid JSON matching `{worthy, skip_reason, title, description, when_to_re
 - `external_sources`: 1 to 6 verified external citations, each with `title`, `url`, and `tier` (`"T1"` to `"T4"`). Use ONLY real `http(s)://` URLs returned by search or URL context.
 
 ## Style and Plain English
-- Lead `summary`, `description`, and `surprise` bullets with the verdict: state what matters first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead `summary`, `description`, and `surprise` bullets with what changed or what works.
+- Never emit a shallow web-search link dump: if search only yields links without concrete technical takeaways and trade-offs, set `worthy: false`.
+- Zero assumed context, zero jargon or code-symbol dumps in human-facing summaries, zero meta-commentary, zero vanity counts, and zero AI filler (*delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, em dashes).
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

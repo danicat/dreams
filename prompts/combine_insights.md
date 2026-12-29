@@ -11,6 +11,7 @@ Combine the engineering insight notes provided below into **one** clear, scannab
 - **No repeating yourself**: Each section pairs one concrete action (`rule`) with one short failure mode (`avoid`). Never write a second list that restates the same points in negative form.
 - **Zero assumed context**: Assume the reader knows standard software engineering, not your internal project names or shorthand. Explain rare terms plainly.
 - **No implementation leaks**: Omit internal helper names, raw CSS formulas, and low-level plumbing unless the reader must literally type or configure that exact symbol.
+- **Zero meta-commentary, vanity counts, or AI filler**: Never write "this guide covers" or mention internal layers; drop raw commit, file, or line counts; omit *delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, and em dashes.
 - **Ground every fact**: Never invent external URLs or facts absent from the input notes.
 
 ## Output Fields

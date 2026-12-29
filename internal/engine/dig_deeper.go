@@ -120,6 +120,11 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 		return DigDeeperResult{}, fmt.Errorf("dig deeper search failed: %w", err)
 	}
 
+	if !boolField(resp.Data, "worthy") {
+		reason := firstNonEmptyStr(strField(resp.Data, "skip_reason"), "findings did not meet quality bar")
+		return DigDeeperResult{}, fmt.Errorf("dig deeper rejected low-signal draft: %s", reason)
+	}
+
 	asOfISO := time.Now().UTC().Format(time.RFC3339)
 	extSources := buildExternalSources(resp.Data["external_sources"], resp.Citations, asOfISO)
 	if len(extSources) == 0 {
@@ -130,7 +135,7 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 	baseSlug := okf.Slugify(strings.TrimSuffix(filepath.Base(detail.Path), ".md"), 48)
 	finalSlug := "deep-" + baseSlug
 	title := okf.SanitizeProse(firstNonEmptyStr(strField(resp.Data, "title"), "Deep Dive: "+detail.Meta.Title, finalSlug))
-	desc := okf.CleanSummary(firstNonEmptyStr(strField(resp.Data, "description"), strField(resp.Data, "surprise")), 220)
+	desc := okf.CleanSummary(firstNonEmptyStr(strField(resp.Data, "description"), strField(resp.Data, "summary")), 220)
 	wtr := okf.CleanTrigger(firstNonEmptyStr(strField(resp.Data, "when_to_read"), "Working on "+detail.Meta.Title), 200)
 	proofTier := strings.ToUpper(strings.TrimSpace(strField(resp.Data, "proof_tier")))
 	if !validProofTiers[proofTier] {
@@ -160,7 +165,23 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 		ExternalSources: extSources,
 		Generated:       &okf.GeneratedInfo{At: asOfISO, By: "dreams/dig_deeper"},
 	}
-	body := renderDiscoveryBody(title, resp.Data, extSources, localSources)
+	body := renderDiscoveryBody(title, wtr, resp.Data, extSources, localSources)
+
+	rev, revErr := e.runSimplificationReview(ctx, "dig_deeper", "insight", "external", meta, body, model, thinking, false, onProgress)
+	if revErr != nil {
+		return DigDeeperResult{}, fmt.Errorf("simplification review failed: %w", revErr)
+	}
+	if !rev.Approved {
+		return DigDeeperResult{}, fmt.Errorf("dig deeper draft rejected by simplification review: %s", rev.Reason)
+	}
+	applyReviewToMeta(&meta, rev)
+	if rev.Summary != "" {
+		resp.Data["summary"] = rev.Summary
+	}
+	body = renderDiscoveryBody(meta.Title, meta.WhenToRead, resp.Data, extSources, localSources)
+	if issues := okf.ValidateCardQuality("insight", "external", meta, body); len(issues) > 0 {
+		return DigDeeperResult{}, fmt.Errorf("dig deeper draft failed quality gate: %s", strings.Join(issues, "; "))
+	}
 
 	outRel := "insights/" + finalSlug + ".md"
 	emit("dig_deeper", "running", 3, 4, fmt.Sprintf("Writing %s", outRel))
@@ -175,8 +196,8 @@ func (e *Engine) DigDeeper(ctx context.Context, opts DigDeeperOpts, onProgress P
 	return DigDeeperResult{
 		Slug:       finalSlug,
 		RelPath:    outRel,
-		Title:      title,
-		Summary:    desc,
+		Title:      meta.Title,
+		Summary:    meta.Description,
 		SourceCard: detail.Path,
 	}, nil
 }

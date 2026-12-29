@@ -118,7 +118,7 @@ func seedTestBundle(t *testing.T) (string, string) {
 			{URL: "https://pkg.go.dev/os#Root", Title: "os.Root docs", Tier: "T1"},
 		},
 	}
-	if err := okf.WriteDoc(root, "insights/go-os-root.md", discMeta, "# os.Root\n\nJailed FS."); err != nil {
+	if err := okf.WriteDoc(root, "insights/go-os-root.md", discMeta, "# os.Root\n\nUse Go's root-confined file API instead of manual symlink checks to block path traversal safely across platforms.\n\n## Actionable Alternatives\n- Open the bundle root with os.OpenRoot before reading or writing user-supplied relative paths.\n- Close each root handle after short-lived operations to avoid holding file descriptors.\n"); err != nil {
 		t.Fatalf("write external insight: %v", err)
 	}
 
@@ -682,13 +682,14 @@ func TestStoreSecurityBoundariesLifecycleAndRecall(t *testing.T) {
 	if err := okf.WriteDoc(root, "insights/ext.md", okf.CardMeta{
 		Type:        "insight",
 		Title:       "External Research",
-		Description: "Cited docs.",
+		Description: "Use official protocol specs to replace fragile local workarounds.",
+		WhenToRead:  "Updating protocol clients against newer specifications.",
 		Status:      "active",
 		Territories: []string{"demo"},
 		ExternalSources: []okf.ExternalSource{
 			{URL: "https://example.com/spec", Title: "Official Spec"},
 		},
-	}, "# Ext\n\nExternal guidance."); err != nil {
+	}, "# External Research\n\nOfficial protocol specifications replace fragile local retry hacks with deterministic backoff and clear status codes.\n\n## Actionable Alternatives\n- Read the upstream retry-after header instead of guessing fixed sleep intervals.\n- Keep fallback caps in place for servers that omit standard retry headers.\n"); err != nil {
 		t.Fatalf("write ext: %v", err)
 	}
 	if err := okf.WriteDoc(root, "insights/draft-low.md", okf.CardMeta{
@@ -931,5 +932,59 @@ func TestSymbolOnlyTerritoryRecallAndManifest(t *testing.T) {
 		if len(meta.EvidenceEvents) == 0 || meta.EvidenceEvents[len(meta.EvidenceEvents)-1].Territory != tc.wantTerr {
 			t.Fatalf("ReviveFromGraveyard(%s) events = %+v, want last territory %q", tc.slug, meta.EvidenceEvents, tc.wantTerr)
 		}
+	}
+}
+
+func TestBuildManifestAndValidateRejectLinkDumpsAndGenericTerritories(t *testing.T) {
+	root := t.TempDir()
+	if err := store.EnsureBundle(root); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generic subfolder atlas card must be excluded from manifest and flagged by ValidateBundle.
+	if err := okf.WriteDoc(root, "atlas/internal.md", okf.CardMeta{
+		Type:        "territory",
+		Title:       "Internal",
+		Description: "Generic subfolder collision.",
+		WhenToRead:  "Editing internal packages.",
+		Status:      "active",
+	}, "# Internal\n\nGeneric subfolder guide.\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shallow web-search link dump must be excluded from manifest and flagged by ValidateBundle.
+	if err := okf.WriteDoc(root, "insights/shallow-links.md", okf.CardMeta{
+		Type:        "insight",
+		Origin:      "external",
+		Title:       "Shallow Links",
+		Description: "Just links.",
+		WhenToRead:  "Reading links.",
+		Status:      "active",
+		Territories: []string{"dreams"},
+		ExternalSources: []okf.ExternalSource{
+			{URL: "https://example.com/a", Title: "A", Tier: "T1"},
+		},
+	}, "# Shallow Links\n\n## Alternatives\n- Check A.\n\n## External Sources\n- `[T1]` [A](https://example.com/a)\n- `[T1]` [B](https://example.com/b)\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest, err := store.BuildManifest(root)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	if len(manifest.Atlas) != 0 {
+		t.Errorf("expected generic subfolder atlas to be excluded, got %+v", manifest.Atlas)
+	}
+	if len(manifest.Insights) != 0 {
+		t.Errorf("expected shallow link dump to be excluded, got %+v", manifest.Insights)
+	}
+
+	errs, err := store.ValidateBundle(root, false)
+	if err != nil {
+		t.Fatalf("ValidateBundle: %v", err)
+	}
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "generic subfolder") || !strings.Contains(joined, "quality gate") {
+		t.Fatalf("expected generic subfolder and quality gate errors, got:\n%s", joined)
 	}
 }

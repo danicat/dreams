@@ -178,6 +178,11 @@ func TestDiamond1EndToEndWithPromotionNote(t *testing.T) {
 	fake := &fakeLLM{
 		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
 			switch {
+			case schemaHasProp(req.Schema, "approved"):
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": true, "reason": "High-signal plain-English draft.", "cuts": []any{},
+					"title": "", "description": "", "when_to_read": "", "summary": "",
+				}}, nil
 			case schemaHasProp(req.Schema, "episodes"):
 				terr := "alpha"
 				if strings.Contains(req.Prompt, "sessbbbb") {
@@ -359,6 +364,12 @@ func TestDiamond2CollapsedTier1AndCappedTier2(t *testing.T) {
 	var groundedCalls int
 	fake := &fakeLLM{
 		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "approved") {
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": true, "reason": "Concise, grounded external insight.", "cuts": []any{},
+					"title": "", "description": "", "when_to_read": "", "summary": "",
+				}}, nil
+			}
 			if schemaHasProp(req.Schema, "leads") {
 				return llm.JSONResponse{Data: map[string]any{
 					"skip_reason": "",
@@ -397,10 +408,10 @@ func TestDiamond2CollapsedTier1AndCappedTier2(t *testing.T) {
 					"description":  "Official SDK added built-in retry options.",
 					"when_to_read": "Implementing retry policies in alpha.",
 					"proof_tier":   "T1",
-					"summary":      "Official SDK now supports native retries.",
-					"surprise":     []any{"Built-in jittered backoff ships in v1.80."},
-					"alternatives": []any{"Configure HTTPRetryOptions instead of custom loops."},
-					"boundaries":   "Requires SDK v1.80+.",
+					"summary":      "Official SDK v1.80 now includes built-in jittered retry backoff, replacing custom hand-rolled retry loops.",
+					"surprise":     []any{"Built-in jittered backoff ships directly in SDK v1.80 and honors server Retry-After headers automatically."},
+					"alternatives": []any{"Configure HTTPRetryOptions on the client constructor instead of maintaining custom retry loops."},
+					"boundaries":   "Requires SDK v1.80 or newer; keep local backoff only for older pinned runtimes.",
 					"external_sources": []any{
 						map[string]any{"title": "SDK Release Notes", "url": "https://pkg.go.dev/google.golang.org/genai", "tier": "T1"},
 					},
@@ -535,6 +546,12 @@ func TestPipelineWeekdayGating(t *testing.T) {
 	researchCalls := 0
 	fake := &fakeLLM{
 		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "approved") {
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": true, "reason": "Concise, grounded external insight.", "cuts": []any{},
+					"title": "", "description": "", "when_to_read": "", "summary": "",
+				}}, nil
+			}
 			if schemaHasProp(req.Schema, "leads") {
 				researchCalls++
 			}
@@ -796,6 +813,12 @@ func TestCombineInsightsMergesAndArchivesOriginals(t *testing.T) {
 
 	fake := &fakeLLM{
 		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "approved") {
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": true, "reason": "Tight, actionable combined guide.", "cuts": []any{},
+					"title": "", "description": "", "when_to_read": "", "summary": "",
+				}}, nil
+			}
 			return llm.JSONResponse{
 				Data: map[string]any{
 					"slug":         "vertex-tpm-backoff-playbook",
@@ -1026,6 +1049,12 @@ func TestAssociativePhaseSymbolOnlyTerritoryDefaultsToGeneral(t *testing.T) {
 
 	fake := &fakeLLM{
 		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "approved") {
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": true, "reason": "Approved plain-English fallback pattern.", "cuts": []any{},
+					"title": "", "description": "", "when_to_read": "", "summary": "",
+				}}, nil
+			}
 			if schemaHasProp(req.Schema, "patterns") {
 				return llm.JSONResponse{Data: map[string]any{
 					"patterns": []any{
@@ -1034,6 +1063,8 @@ func TestAssociativePhaseSymbolOnlyTerritoryDefaultsToGeneral(t *testing.T) {
 							"title":        "Symbol Fallback Pattern",
 							"description":  "Tests symbol-only receipt territory fallback.",
 							"when_to_read": "Testing associative territory fallback.",
+							"summary":      "Symbol-only receipt territories safely fall back to general when no project slug matches.",
+							"playbook":     []any{"Normalize every receipt territory before scoring cross-project insights."},
 							"receipts": []any{
 								map[string]any{"episode_id": ep1, "evidence": "direct", "territory": "---", "takeaway": "Symbol-only input."},
 								map[string]any{"episode_id": ep2, "evidence": "direct", "territory": "alpha", "takeaway": "Valid territory."},
@@ -1089,5 +1120,78 @@ func TestAssociativePhaseSymbolOnlyTerritoryDefaultsToGeneral(t *testing.T) {
 	}
 	if !foundDis {
 		t.Fatalf("expected disconfirmation event on existing-card, got %+v", disMeta.EvidenceEvents)
+	}
+}
+
+func TestUnoReverseSimplificationReviewFailClosed(t *testing.T) {
+	isolateEngineEnv(t)
+	tmp := t.TempDir()
+	okfDir := filepath.Join(tmp, "okf")
+	brainDir := filepath.Join(tmp, "brain")
+	if err := store.EnsureBundle(okfDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, slug := range []string{"card-a", "card-b"} {
+		if err := okf.WriteDoc(okfDir, "insights/"+slug+".md", okf.CardMeta{
+			Type:        "insight",
+			Origin:      "internal",
+			Title:       "Insight " + slug,
+			Description: "Source card " + slug + ".",
+			WhenToRead:  "Testing combine rejection.",
+			Status:      "active",
+			Score:       80,
+			Territories: []string{"dreams"},
+		}, "# Insight "+slug+"\n\nConcrete source guidance for "+slug+".\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reviewCalled := false
+	fake := &fakeLLM{
+		onJSON: func(req llm.JSONRequest) (llm.JSONResponse, error) {
+			if schemaHasProp(req.Schema, "approved") {
+				reviewCalled = true
+				return llm.JSONResponse{Data: map[string]any{
+					"approved": false,
+					"reason":   "Redundant with existing playbook.",
+					"cuts":     []any{"Dropped duplicate advice."},
+				}}, nil
+			}
+			return llm.JSONResponse{Data: map[string]any{
+				"slug":         "rejected-merge",
+				"title":        "Rejected Merge",
+				"description":  "Should not be saved when review rejects.",
+				"when_to_read": "Testing fail-closed review.",
+				"summary":      "Summary that should not be saved.",
+				"sections": []any{
+					map[string]any{"heading": "Rule", "rule": "Do the thing.", "avoid": "Avoid the trap."},
+				},
+				"boundaries": "Applies to tests.",
+				"tags":       []any{"test"},
+			}}, nil
+		},
+	}
+
+	eng, err := New(Config{OKFDir: okfDir, BrainDir: brainDir, LLM: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.CombineInsights(context.Background(), CombineInsightsOpts{
+		RelPaths: []string{"insights/card-a.md", "insights/card-b.md"},
+	}, nil); err == nil {
+		t.Fatal("expected CombineInsights to fail closed when Uno-Reverse review returns approved=false")
+	}
+	if !reviewCalled {
+		t.Fatal("expected Uno-Reverse simplification review to be called")
+	}
+	if _, err := os.Stat(filepath.Join(okfDir, "insights", "rejected-merge.md")); !os.IsNotExist(err) {
+		t.Fatal("rejected-merge.md must not be written when review rejects")
+	}
+	for _, slug := range []string{"card-a", "card-b"} {
+		if _, err := os.Stat(filepath.Join(okfDir, "insights", slug+".md")); err != nil {
+			t.Fatalf("source card %s should remain active when combine is rejected: %v", slug, err)
+		}
 	}
 }

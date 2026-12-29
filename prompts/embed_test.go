@@ -32,6 +32,7 @@ func TestLoadAllPrompts(t *testing.T) {
 		"research_gate.md",
 		"research_search.md",
 		"spatial.md",
+		"uno_reverse_review.md",
 	}
 	for _, name := range names {
 		got, err := prompts.Load(name)
@@ -40,6 +41,13 @@ func TestLoadAllPrompts(t *testing.T) {
 		}
 		if strings.TrimSpace(got) == "" {
 			t.Errorf("Load(%q) returned empty content", name)
+		}
+		low := strings.ToLower(got)
+		if !strings.Contains(low, "plain english") && !strings.Contains(low, "plain-english") {
+			t.Errorf("prompt %q does not enforce plain-English rules", name)
+		}
+		if !strings.Contains(low, "em dash") {
+			t.Errorf("prompt %q does not ban em dashes", name)
 		}
 	}
 }

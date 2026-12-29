@@ -914,6 +914,9 @@ func (e *Engine) runMapPhase(
 				}
 				continue
 			}
+			if epID == "" {
+				continue
+			}
 			newEpIDs = append(newEpIDs, epID)
 			if !pendingSet[epID] {
 				pendingSet[epID] = true
@@ -953,6 +956,22 @@ func (e *Engine) writeEpisodeCard(delta transcript.ExtractedDelta, ep map[string
 	}
 
 	terrs := canonicalizeList(strSliceField(ep, "territories"))
+	if len(terrs) == 0 {
+		// Fall back to real repository hints extracted from transcript paths
+		// before resorting to "general".
+		for _, hint := range delta.WorkspacesTouched {
+			if strings.HasPrefix(hint, "project:") {
+				if c := okf.CanonicalizeTerritory(strings.TrimPrefix(hint, "project:")); c != "" {
+					terrs = append(terrs, c)
+				}
+			} else if strings.HasPrefix(hint, "plugin:") {
+				if c := okf.CanonicalizeTerritory(strings.TrimPrefix(hint, "plugin:")); c != "" {
+					terrs = append(terrs, c)
+				}
+			}
+		}
+		terrs = canonicalizeList(terrs)
+	}
 	if len(terrs) == 0 {
 		terrs = []string{"general"}
 	}
@@ -1024,7 +1043,11 @@ func (e *Engine) writeEpisodeCard(delta transcript.ExtractedDelta, ep map[string
 			Transcript: delta.TranscriptPath,
 		}},
 	}
-	if err := okf.WriteDoc(e.cfg.OKFDir, "episodes/"+epID+".md", meta, strings.Join(lines, "\n")); err != nil {
+	body := strings.Join(lines, "\n")
+	if issues := okf.ValidateCardQuality("episode", "", meta, body); len(issues) > 0 {
+		return "", nil
+	}
+	if err := okf.WriteDoc(e.cfg.OKFDir, "episodes/"+epID+".md", meta, body); err != nil {
 		return "", err
 	}
 	return epID, nil
@@ -1386,7 +1409,23 @@ func (e *Engine) runSpatialPhase(
 			Generated:        &okf.GeneratedInfo{At: asOfISO, By: "dream/spatial:" + model},
 			Sources:          citedEps,
 		}
-		if err := okf.WriteDoc(e.cfg.OKFDir, atlasRel, meta, strings.Join(bodyLines, "\n")); err != nil {
+		if okf.IsGenericSubfolderTerritory(res.slug) {
+			continue
+		}
+		body := strings.Join(bodyLines, "\n")
+		rev, revErr := e.runSimplificationReview(ctx, StepSpatial, "territory", "", meta, body, model, thinking, dryRun, onProgress)
+		if revErr != nil || !rev.Approved {
+			continue
+		}
+		applyReviewToMeta(&meta, rev)
+		bodyLines[0] = fmt.Sprintf("# %s", meta.Title)
+		bodyLines[2] = meta.Description
+		bodyLines[4] = fmt.Sprintf("- **Read when**: %s", meta.WhenToRead)
+		body = strings.Join(bodyLines, "\n")
+		if issues := okf.ValidateCardQuality("territory", "", meta, body); len(issues) > 0 {
+			continue
+		}
+		if err := okf.WriteDoc(e.cfg.OKFDir, atlasRel, meta, body); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1792,7 +1831,7 @@ func (e *Engine) runAssociativePhase(
 			summaryTxt,
 			"",
 			fmt.Sprintf("- **Read when**: %s", whenToRead),
-			fmt.Sprintf("- **Signal**: `%d pts` (`%s`) | **Projects**: %s", scored.Score, status, strings.Join(terrs, ", ")),
+			fmt.Sprintf("- **Projects**: %s", strings.Join(terrs, ", ")),
 		}
 		if len(traps) > 0 {
 			bodyLines = append(bodyLines, "", "## Traps")
@@ -1825,7 +1864,23 @@ func (e *Engine) runAssociativePhase(
 			Generated:      &okf.GeneratedInfo{At: asOfISO, By: "dream/associative:" + model},
 			Sources:        sources,
 		}
-		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, strings.Join(bodyLines, "\n")); err != nil {
+		body := strings.Join(bodyLines, "\n")
+		rev, revErr := e.runSimplificationReview(ctx, StepAssociative, "insight", "internal", meta, body, model, thinking, dryRun, onProgress)
+		if revErr != nil || !rev.Approved {
+			continue
+		}
+		applyReviewToMeta(&meta, rev)
+		if rev.Summary != "" {
+			summaryTxt = rev.Summary
+		}
+		bodyLines[0] = fmt.Sprintf("# %s", meta.Title)
+		bodyLines[2] = summaryTxt
+		bodyLines[4] = fmt.Sprintf("- **Read when**: %s", meta.WhenToRead)
+		body = strings.Join(bodyLines, "\n")
+		if issues := okf.ValidateCardQuality("insight", "internal", meta, body); len(issues) > 0 {
+			continue
+		}
+		if err := okf.WriteDoc(e.cfg.OKFDir, "insights/"+slug+".md", meta, body); err != nil {
 			return upserted, err
 		}
 		upserted = append(upserted, slug)

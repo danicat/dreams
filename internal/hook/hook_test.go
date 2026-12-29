@@ -630,3 +630,86 @@ func TestComputeRefreshDeltaValidationAndScoping(t *testing.T) {
 		t.Fatalf("expected symbol-only territory to fall back to workspaceRoots scoping, got %+v", wsFallthrough)
 	}
 }
+
+func TestBuildSessionStartSubagentMetadataAndWorktreeIsolation(t *testing.T) {
+	isolateHookEnv(t)
+	t.Setenv("DREAM_DISABLE_TELEMETRY", "1")
+	okfDir := t.TempDir()
+
+	writeManifest(t, okfDir, manifestDoc{
+		UpdatedAt: "2026-12-29T00:00:00Z",
+		Atlas: []manifestAtlas{
+			{Slug: "dreams", Path: "atlas/dreams.md", Title: "Dreams", WhenToRead: "Editing Dreams", Description: "Dreams guide"},
+			{Slug: "tabby", Path: "atlas/tabby.md", Title: "Tabby", WhenToRead: "Editing Tabby", Description: "Tabby guide"},
+		},
+		Insights: []manifestInsight{
+			{Slug: "dreams-ins", Path: "insights/dreams-ins.md", Title: "Dreams Insight", Origin: "internal", WhenToRead: "Working on Dreams", Description: "Dreams playbook", Territories: []string{"dreams"}},
+			{Slug: "tabby-ins", Path: "insights/tabby-ins.md", Title: "Tabby Insight", Origin: "internal", WhenToRead: "Working on Tabby", Description: "Tabby playbook", Territories: []string{"tabby"}},
+			{Slug: "general-ins", Path: "insights/general-ins.md", Title: "General Insight", Origin: "internal", WhenToRead: "Anywhere", Description: "Unscoped", Territories: []string{"general"}},
+		},
+	})
+
+	// 1. Subagent metadata flags return {} even without a transcript file.
+	for _, payload := range []map[string]any{
+		{"isSubagent": true, "sessionId": "s1"},
+		{"subagent": true, "sessionId": "s2"},
+		{"parentConversationId": "parent-1", "sessionId": "s3"},
+		{"sessionKind": "subagent", "sessionId": "s4"},
+	} {
+		raw, _ := json.Marshal(payload)
+		out, err := BuildSessionStart(raw, okfDir, "dreams")
+		if err != nil {
+			t.Fatalf("BuildSessionStart(%v) error: %v", payload, err)
+		}
+		if string(out) != "{}" {
+			t.Fatalf("expected {} for subagent payload %v, got %s", payload, string(out))
+		}
+	}
+
+	// 2. Git worktree nested inside plugin_data/tabby/worktrees/T-0338 pointing to dreams/.git
+	// must inject ONLY dreams, never tabby or general.
+	tmp := t.TempDir()
+	dreamsRepo := filepath.Join(tmp, "projects", "dreams")
+	if err := os.MkdirAll(filepath.Join(dreamsRepo, ".git", "worktrees", "T-0338"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(tmp, "plugin_data", "tabby", "worktrees", "T-0338")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+filepath.Join(dreamsRepo, ".git", "worktrees", "T-0338")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wtPayload, _ := json.Marshal(map[string]any{"sessionId": "wt-sess", "workspacePaths": []string{wtDir}})
+	out, err := BuildSessionStart(wtPayload, okfDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildSessionStart(worktree) error: %v", err)
+	}
+	msg := decodeSystemMessage(t, out)
+	if !strings.Contains(msg, "**Dreams**") || !strings.Contains(msg, "**Dreams Insight**") {
+		t.Fatalf("expected dreams atlas and insight, got:\n%s", msg)
+	}
+	for _, forbid := range []string{"**Tabby**", "**Tabby Insight**", "**General Insight**"} {
+		if strings.Contains(msg, forbid) {
+			t.Fatalf("worktree session leaked unrelated %q:\n%s", forbid, msg)
+		}
+	}
+
+	// 3. Unmatched workspace receives zero unrelated cross-project insights.
+	otherWS := filepath.Join(tmp, "projects", "brand-new-repo")
+	if err := os.MkdirAll(otherWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherPayload, _ := json.Marshal(map[string]any{"sessionId": "other-sess", "workspacePaths": []string{otherWS}})
+	outOther, err := BuildSessionStart(otherPayload, okfDir, "dreams")
+	if err != nil {
+		t.Fatalf("BuildSessionStart(other) error: %v", err)
+	}
+	msgOther := decodeSystemMessage(t, outOther)
+	for _, forbid := range []string{"**Dreams Insight**", "**Tabby Insight**", "**General Insight**"} {
+		if strings.Contains(msgOther, forbid) {
+			t.Fatalf("unrelated workspace received %q:\n%s", forbid, msgOther)
+		}
+	}
+}

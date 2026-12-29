@@ -15,6 +15,7 @@
 package okf
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -86,14 +87,189 @@ func Slugify(text string, maxLen int) string {
 	return "untitled"
 }
 
-// CanonicalizeTerritory slugifies raw and maps the "dream" alias to "dreams".
-// Empty, whitespace-only, or symbol-only inputs return "" rather than "untitled".
-func CanonicalizeTerritory(raw string) string {
+// GenericSubfolderTerritories lists generic subfolder and boilerplate names
+// that must never be used as project territory slugs.
+var GenericSubfolderTerritories = map[string]struct{}{
+	"internal": {}, "cmd": {}, "docs": {}, "doc": {}, "ui": {}, "examples": {}, "example": {},
+	"mcp": {}, "pkg": {}, "src": {}, "lib": {}, "web": {}, "public": {}, "assets": {},
+	"build": {}, "dist": {}, "rules": {}, "prompts": {}, "test": {}, "tests": {},
+	"scripts": {}, "tools": {}, "data": {}, "content": {}, "bin": {}, "config": {}, "configs": {},
+	"api": {}, "app": {}, "client": {}, "server": {}, "common": {}, "shared": {},
+	"utils": {}, "util": {}, "helpers": {}, "types": {}, "models": {}, "views": {},
+	"components": {}, "pages": {}, "styles": {}, "static": {}, "migrations": {},
+	"fixtures": {}, "mocks": {}, "vendor": {}, "node-modules": {}, "node_modules": {},
+	"tmp": {}, "temp": {}, "untitled": {}, "unknown": {}, "misc": {},
+	"workspace": {}, "worktrees": {}, "repo": {}, "project": {}, "projects": {},
+	"plugin": {}, "plugins": {},
+}
+
+// IsGenericSubfolderTerritory reports whether raw canonicalizes to a generic
+// subfolder name (such as internal, cmd, docs, ui, examples, or mcp) rather
+// than a real repository name.
+func IsGenericSubfolderTerritory(raw string) bool {
 	slug := slugifyRaw(raw, 64)
+	if slug == "" {
+		return false
+	}
+	_, generic := GenericSubfolderTerritories[slug]
+	return generic
+}
+
+// CanonicalizeTerritory slugifies raw, strips repository subfolder paths down
+// to the real repository name, maps the "dream" alias to "dreams", and rejects
+// generic subfolder names (internal, cmd, docs, ui, examples, mcp, etc.).
+// Empty, symbol-only, or generic subfolder inputs return "".
+func CanonicalizeTerritory(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, `/\`) {
+		if resolved := territoryFromPathString(trimmed); resolved != "" {
+			return resolved
+		}
+		return ""
+	}
+	slug := slugifyRaw(trimmed, 64)
 	if canon, ok := territoryAliases[slug]; ok {
-		return canon
+		slug = canon
+	}
+	if _, generic := GenericSubfolderTerritories[slug]; generic {
+		return ""
 	}
 	return slug
+}
+
+// ResolveRepoTerritory resolves a local workspace or subdirectory path to its
+// real repository territory slug. It walks upward looking for a .git directory
+// or worktree .git file so git worktrees and subdirectories (e.g.
+// <repo>/internal/engine or .../worktrees/T-0338) always map to the real
+// repository name rather than a subfolder or ticket ID.
+func ResolveRepoTerritory(dir string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if eval, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = eval
+	}
+
+	cur := cleaned
+	if info, err := os.Stat(cur); err == nil && !info.IsDir() {
+		cur = filepath.Dir(cur)
+	}
+	for {
+		gitPath := filepath.Join(cur, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if info.IsDir() {
+				if slug := CanonicalizeTerritory(filepath.Base(cur)); slug != "" {
+					return slug
+				}
+			} else {
+				if mainRoot := resolveWorktreeMainRoot(cur, gitPath); mainRoot != "" {
+					if slug := CanonicalizeTerritory(filepath.Base(mainRoot)); slug != "" {
+						return slug
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+
+	if slug := territoryFromPathString(cleaned); slug != "" {
+		return slug
+	}
+	return CanonicalizeTerritory(filepath.Base(cleaned))
+}
+
+func resolveWorktreeMainRoot(worktreeDir, gitFile string) string {
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToLower(line), "gitdir:") {
+			continue
+		}
+		rawTarget := strings.TrimSpace(line[len("gitdir:"):])
+		if rawTarget == "" {
+			continue
+		}
+		if !filepath.IsAbs(rawTarget) {
+			rawTarget = filepath.Join(worktreeDir, rawTarget)
+		}
+		rawTarget = filepath.Clean(rawTarget)
+		slashed := filepath.ToSlash(rawTarget)
+		if idx := strings.Index(slashed, "/.git/worktrees/"); idx > 0 {
+			return filepath.FromSlash(slashed[:idx])
+		}
+		if strings.HasSuffix(slashed, "/.git") {
+			return filepath.FromSlash(strings.TrimSuffix(slashed, "/.git"))
+		}
+	}
+	return ""
+}
+
+func territoryFromPathString(p string) string {
+	slashed := filepath.ToSlash(strings.TrimSpace(p))
+	parts := strings.Split(slashed, "/")
+	for i, part := range parts {
+		low := strings.ToLower(part)
+		if (low == "projects" || low == "plugins") && i+1 < len(parts) {
+			if slug := slugifyRaw(parts[i+1], 64); slug != "" {
+				if canon, ok := territoryAliases[slug]; ok {
+					slug = canon
+				}
+				if _, generic := GenericSubfolderTerritories[slug]; !generic {
+					return slug
+				}
+			}
+		}
+	}
+	isAbs := strings.HasPrefix(slashed, "/") || (len(slashed) >= 2 && slashed[1] == ':')
+	if isAbs {
+		// For absolute paths outside projects/ or plugins/ (for example temp test
+		// dirs or custom checkouts), use the final directory name unless generic.
+		base := filepath.Base(strings.TrimRight(slashed, "/"))
+		if base == "" || base == "." || base == "/" {
+			return ""
+		}
+		slug := slugifyRaw(base, 64)
+		if canon, ok := territoryAliases[slug]; ok {
+			slug = canon
+		}
+		if _, generic := GenericSubfolderTerritories[slug]; generic {
+			return ""
+		}
+		return slug
+	}
+	// Relative path like "dreams/internal/engine" -> first non-generic segment.
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.HasPrefix(part, ".") {
+			continue
+		}
+		slug := slugifyRaw(part, 64)
+		if canon, ok := territoryAliases[slug]; ok {
+			slug = canon
+		}
+		if slug == "" {
+			continue
+		}
+		if _, generic := GenericSubfolderTerritories[slug]; generic {
+			return ""
+		}
+		return slug
+	}
+	return ""
 }
 
 // SafeInline flattens untrusted card strings into a single safe line by

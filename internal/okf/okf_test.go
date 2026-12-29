@@ -15,6 +15,7 @@
 package okf_test
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -364,5 +365,129 @@ func TestFrontmatterAndHelpersSecurityBoundaries(t *testing.T) {
 	}
 	if !okf.IsValidWorkspaceMarker("cmd/dreams/main.go", "dreams", slugs) {
 		t.Error("expected cmd/dreams/main.go to be allowed")
+	}
+}
+
+func TestGenericSubfolderTerritoriesAndRepoResolution(t *testing.T) {
+	for _, generic := range []string{"internal", "cmd", "docs", "ui", "examples", "mcp", "pkg", "src"} {
+		if !okf.IsGenericSubfolderTerritory(generic) {
+			t.Errorf("expected IsGenericSubfolderTerritory(%q) = true", generic)
+		}
+		if got := okf.CanonicalizeTerritory(generic); got != "" {
+			t.Errorf("CanonicalizeTerritory(%q) = %q, want empty", generic, got)
+		}
+	}
+	if got := okf.CanonicalizeTerritory("dreams/internal/engine"); got != "dreams" {
+		t.Errorf("CanonicalizeTerritory(dreams/internal/engine) = %q, want dreams", got)
+	}
+	if got := okf.CanonicalizeTerritory("/Users/dev/projects/tabby/cmd/tabby"); got != "tabby" {
+		t.Errorf("CanonicalizeTerritory(/Users/dev/projects/tabby/cmd/tabby) = %q, want tabby", got)
+	}
+
+	// Real git repository with nested subfolder resolves to real repo name.
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "projects", "dreams")
+	subDir := filepath.Join(repoDir, "internal", "engine")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git", "worktrees", "T-0338"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := okf.ResolveRepoTerritory(subDir); got != "dreams" {
+		t.Errorf("ResolveRepoTerritory(subfolder) = %q, want dreams", got)
+	}
+
+	// Git worktree nested under another project's folder resolves to the real repo via .git gitdir.
+	wtDir := filepath.Join(tmp, "plugin_data", "tabby", "worktrees", "T-0338")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitdirLine := "gitdir: " + filepath.Join(repoDir, ".git", "worktrees", "T-0338") + "\n"
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte(gitdirLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := okf.ResolveRepoTerritory(wtDir); got != "dreams" {
+		t.Errorf("ResolveRepoTerritory(worktree) = %q, want dreams", got)
+	}
+}
+
+func TestValidateCardQualityFailClosed(t *testing.T) {
+	// Shallow web-search link dump must be rejected.
+	linkDumpMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "external",
+		Title:       "Go Path Guard Links",
+		Description: "Links about Go path guards.",
+		WhenToRead:  "Hardening file path checks.",
+		Status:      "active",
+		Territories: []string{"dreams"},
+		ExternalSources: []okf.ExternalSource{
+			{URL: "https://go.dev/doc/go1.25", Title: "Go 1.25", Tier: "T1"},
+		},
+	}
+	linkDumpBody := strings.Join([]string{
+		"# Go Path Guard Links",
+		"",
+		"## Alternatives",
+		"- Use os.OpenRoot.",
+		"",
+		"## External Sources",
+		"- `[T1]` [Go 1.25](https://go.dev/doc/go1.25)",
+		"- `[T1]` [os/root.go](https://go.dev/src/os/root.go)",
+		"- `[T1]` [Go Blog](https://go.dev/blog/osroot)",
+	}, "\n")
+	if issues := okf.ValidateCardQuality("insight", "external", linkDumpMeta, linkDumpBody); len(issues) == 0 {
+		t.Fatal("expected shallow link dump to fail ValidateCardQuality")
+	}
+
+	// AI filler, meta-commentary, vanity counts, and generic subfolder territory must fail.
+	badMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "internal",
+		Title:       "Seamless Tapestry of 760 commits",
+		Description: "This guide covers `foo` `bar` `baz` — delve into it.",
+		WhenToRead:  "Debugging",
+		Status:      "active",
+		Territories: []string{"internal"},
+	}
+	if issues := okf.ValidateCardQuality("insight", "internal", badMeta, "It's not a bug, it's a feature."); len(issues) < 4 {
+		t.Fatalf("expected multiple plain-English violations, got %v", issues)
+	}
+
+	// High-signal plain-English external insight passes cleanly.
+	goodMeta := okf.CardMeta{
+		Type:        "insight",
+		Origin:      "external",
+		Title:       "Use Go os.OpenRoot for Confined File Operations",
+		Description: "Replace custom symlink path guards with Go's standard root-confined file API.",
+		WhenToRead:  "Writing or reading user-supplied relative paths inside a Go bundle.",
+		Status:      "active",
+		Territories: []string{"dreams"},
+		ExternalSources: []okf.ExternalSource{
+			{URL: "https://go.dev/blog/osroot", Title: "Traversal-resistant file APIs", Tier: "T1"},
+		},
+	}
+	goodBody := strings.Join([]string{
+		"# Use Go os.OpenRoot for Confined File Operations",
+		"",
+		"Go's standard os.OpenRoot confines file operations to a directory tree at the operating system level, replacing fragile symlink checks across macOS, Linux, and Windows.",
+		"",
+		"- **Read when**: Writing or reading user-supplied relative paths inside a Go bundle.",
+		"",
+		"## What Changed",
+		"- Go 1.25 added Rename, RemoveAll, and MkdirAll directly on os.Root handles.",
+		"",
+		"## Actionable Alternatives",
+		"- Open a short-lived os.Root handle around the bundle directory and close it via defer.",
+		"",
+		"## Boundaries",
+		"Requires Go 1.25 or newer; keep explicit temp-file creation helpers until Root.CreateTemp lands.",
+		"",
+		"## External Sources",
+		"- `[T1]` [Traversal-resistant file APIs](https://go.dev/blog/osroot)",
+	}, "\n")
+	if issues := okf.ValidateCardQuality("insight", "external", goodMeta, goodBody); len(issues) > 0 {
+		t.Fatalf("expected clean external insight to pass, got %v", issues)
 	}
 }

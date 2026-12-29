@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/danicat/dreams/internal/okf"
 )
 
 const (
@@ -140,10 +142,14 @@ func collectSpatialHints(text string, hints map[string]struct{}) {
 		return
 	}
 	for _, m := range projectPathRe.FindAllStringSubmatch(text, -1) {
-		hints["project:"+m[1]] = struct{}{}
+		if canon := okf.CanonicalizeTerritory(m[1]); canon != "" {
+			hints["project:"+canon] = struct{}{}
+		}
 	}
 	for _, m := range pluginPathRe.FindAllStringSubmatch(text, -1) {
-		hints["plugin:"+m[1]] = struct{}{}
+		if canon := okf.CanonicalizeTerritory(m[1]); canon != "" {
+			hints["plugin:"+canon] = struct{}{}
+		}
 	}
 	for _, m := range skillPathRe.FindAllStringSubmatch(text, -1) {
 		if m[1] != "kungfu" {

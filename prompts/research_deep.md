@@ -18,8 +18,7 @@ Organize your report with crisp headings so a follow-up step can extract durable
 - **Verified Primary Sources**: List of real `http(s)://` URLs with their titles and proof tiers (`T1` to `T4`). Never invent or guess URLs.
 
 ## Style and Plain English
-- Lead every section with the verdict: state what matters first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English.
-- Use standard punctuation (periods, commas, colons; omit em dashes).
+- Verdict first: lead every section with the concrete engineering conclusion.
+- Never return a shallow link dump: explain why each alternative works, what it replaces, and its exact trade-offs.
+- Zero assumed context, zero jargon dumps, zero meta-commentary, zero vanity counts, and zero AI filler (*delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, em dashes).
+- Use standard punctuation (periods, commas, colons).

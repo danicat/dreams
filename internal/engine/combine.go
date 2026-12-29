@@ -300,6 +300,30 @@ func (e *Engine) CombineInsights(ctx context.Context, opts CombineInsightsOpts, 
 		Generated:       &okf.GeneratedInfo{At: asOfISO, By: "dreams/combine:" + model},
 	}
 
+	body := strings.Join(bodyLines, "\n") + "\n"
+	rev, revErr := e.runSimplificationReview(ctx, "combine", "insight", "merged", meta, body, model, thinking, false, onProgress)
+	if revErr != nil {
+		return CombineInsightsResult{}, fmt.Errorf("simplification review failed: %w", revErr)
+	}
+	if !rev.Approved {
+		return CombineInsightsResult{}, fmt.Errorf("combined insight rejected by simplification review: %s", rev.Reason)
+	}
+	applyReviewToMeta(&meta, rev)
+	bodyLines[0] = "# " + meta.Title
+	if rev.Summary != "" && len(bodyLines) > 2 && !strings.HasPrefix(bodyLines[2], "- **Read when**:") {
+		bodyLines[2] = rev.Summary
+	}
+	for i, ln := range bodyLines {
+		if strings.HasPrefix(ln, "- **Read when**: ") {
+			bodyLines[i] = "- **Read when**: " + meta.WhenToRead
+			break
+		}
+	}
+	body = strings.Join(bodyLines, "\n") + "\n"
+	if issues := okf.ValidateCardQuality("insight", "merged", meta, body); len(issues) > 0 {
+		return CombineInsightsResult{}, fmt.Errorf("combined insight failed quality gate: %s", strings.Join(issues, "; "))
+	}
+
 	emit(3, 4, fmt.Sprintf("Archiving absorbed cards and writing insights/%s.md", newSlug))
 	reason := fmt.Sprintf("Merged into insights/%s.md", newSlug)
 	var archived []string
@@ -318,7 +342,7 @@ func (e *Engine) CombineInsights(ctx context.Context, opts CombineInsightsOpts, 
 	sort.Strings(archived)
 
 	outRel := "insights/" + newSlug + ".md"
-	if err := okf.WriteDoc(e.cfg.OKFDir, outRel, meta, strings.Join(bodyLines, "\n")+"\n"); err != nil {
+	if err := okf.WriteDoc(e.cfg.OKFDir, outRel, meta, body); err != nil {
 		return CombineInsightsResult{}, fmt.Errorf("write combined insight: %w", err)
 	}
 	if _, err := store.RenderBundleViews(e.cfg.OKFDir, true); err != nil {
@@ -329,8 +353,8 @@ func (e *Engine) CombineInsights(ctx context.Context, opts CombineInsightsOpts, 
 	return CombineInsightsResult{
 		Slug:          newSlug,
 		RelPath:       outRel,
-		Title:         title,
-		Description:   desc,
+		Title:         meta.Title,
+		Description:   meta.Description,
 		Score:         finalScore,
 		ArchivedSlugs: archived,
 	}, nil

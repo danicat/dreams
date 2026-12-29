@@ -23,8 +23,7 @@ Return valid JSON matching `{findings, synthesis_notes}`:
 - `synthesis_notes`: 1 to 3 plain sentences summarizing the verdict from this search for final consolidation.
 
 ## Style and Plain English
-- Lead every `claim` and `synthesis_notes` with the verdict: state what matters first.
-- Turn raw data into knowledge: drop unanchored numbers, timings without baselines, arbitrary log dates, and vanity counts.
-- Assume zero prior context: explain rare terms plainly and avoid cryptic shorthand.
-- Use concrete active verbs, short noun clusters, and plain peer-to-peer engineering English.
-- Use standard punctuation (periods, commas, colons; omit em dashes). Return valid JSON matching the requested schema.
+- Verdict first: lead every `claim` and `synthesis_notes` with what changed or what works.
+- Never return a shallow link dump: every finding must state a concrete technical change, trade-off, or fix, not just a repo or page name.
+- Zero assumed context, zero jargon dumps, zero meta-commentary, zero vanity counts, and zero AI filler (*delve*, *tapestry*, *seamless*, *quietly*, *"It's not X, it's Y"*, em dashes).
+- Use standard punctuation (periods, commas, colons). Return valid JSON matching the requested schema.

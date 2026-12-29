@@ -40,16 +40,26 @@ type blockingPublicLLM struct {
 }
 
 func (b *blockingPublicLLM) GenerateJSON(ctx context.Context, req llm.JSONRequest) (llm.JSONResponse, error) {
+	if props, _ := req.Schema["properties"].(map[string]any); props != nil {
+		if _, isReview := props["approved"]; isReview {
+			return llm.JSONResponse{Data: map[string]any{
+				"approved": true, "reason": "Plain-English high-signal card.", "cuts": []any{},
+				"title": "", "description": "", "when_to_read": "", "summary": "",
+			}}, nil
+		}
+	}
 	if req.Grounded {
 		return llm.JSONResponse{
 			Data: map[string]any{
 				"worthy":       true,
 				"title":        "Deep Dive: Compact MCP Parity",
 				"description":  "Grounded deep dive summary for parity test.",
-				"when_to_read": "When designing MCP App tool parity.",
+				"when_to_read": "Designing MCP App tool parity.",
 				"proof_tier":   "T1",
-				"surprise":     "Action-multiplexed tools cut context bloat while preserving 100% parity.",
-				"alternatives": []string{"Use granular CRUD tools for small domains."},
+				"summary":      "Action-multiplexed MCP tools cut prompt bloat while preserving full programmatic parity across UI and host clients.",
+				"surprise":     []string{"Action-multiplexed tools cut context bloat while preserving full parity across clients."},
+				"alternatives": []string{"Use granular CRUD tools only for tiny single-resource domains."},
+				"boundaries":   "Applies to MCP Apps with multi-step workflows and shared job managers.",
 				"external_sources": []map[string]any{
 					{"url": "https://example.com/docs", "title": "Official Docs", "tier": "T1"},
 				},
@@ -59,13 +69,20 @@ func (b *blockingPublicLLM) GenerateJSON(ctx context.Context, req llm.JSONReques
 	if strings.Contains(req.SystemInstruction, "Combine") || strings.Contains(req.Prompt, "Source Insight 1") || strings.Contains(req.Prompt, "insights/alpha.md") {
 		return llm.JSONResponse{
 			Data: map[string]any{
-				"slug":          "combined-alpha-beta",
-				"title":         "Combined Alpha Beta",
-				"description":   "Unified playbook synthesized from alpha and beta.",
-				"when_to_read":  "When working on parity tests.",
-				"territories":   []string{"dreams"},
-				"tags":          []string{"parity"},
-				"body_markdown": "## Rule\n\nKeep UI and AI tools aligned.\n",
+				"slug":         "combined-alpha-beta",
+				"title":        "Combined Alpha Beta",
+				"description":  "Unified playbook synthesized from alpha and beta.",
+				"when_to_read": "Working on parity tests.",
+				"summary":      "Keep UI and programmatic MCP tools aligned through shared server handlers and job state.",
+				"sections": []any{
+					map[string]any{
+						"heading": "Share server handlers",
+						"rule":    "Route UI and model-visible tool actions through one backend handler.",
+						"avoid":   "Divergent handlers cause state drift between chat and UI.",
+					},
+				},
+				"boundaries": "Applies to all Antigravity MCP Apps.",
+				"tags":       []string{"parity"},
 			},
 		}, nil
 	}
