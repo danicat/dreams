@@ -240,7 +240,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 			"tool_calls": []any{
 				map[string]any{
 					"name": "invoke_subagent",
-					"args": map[string]any{"Role": "auditor", "Model": "gemini-3.8-flash", "Prompt": "Audit pipeline"},
+					"args": map[string]any{"Role": "auditor", "Model": "gemini-helium", "Prompt": "Audit pipeline"},
 				},
 				map[string]any{
 					"name": "swarm",
@@ -364,7 +364,7 @@ func TestExtractDeltaRichNarrativeAndFeatures(t *testing.T) {
 	}
 
 	mustContain := []string{
-		"SPAWN_SUBAGENT role=\"auditor\" model=\"gemini-3.8-flash\"",
+		"SPAWN_SUBAGENT role=\"auditor\" model=\"gemini-helium\"",
 		"Audit pipeline",
 		"SPAWN_SWARM_WORKER name=\"go-transcript\"",
 		"Implement scanner",
