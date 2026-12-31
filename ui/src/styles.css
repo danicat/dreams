@@ -9,6 +9,7 @@
   --ui-accent: #5b4b8a;
   --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #000000);
   --ui-accent-fg: #ffffff;
+  --ui-on-accent: var(--ui-accent-fg);
   --ui-ring: #5b4b8a;
 
   /* Map Dreams tokens onto kit --ui-* tokens */
@@ -20,7 +21,7 @@
   --dr-border: var(--ui-border);
   --dr-accent: var(--ui-accent);
   --dr-accent-soft: #ebe6fa;
-  --dr-accent-text: var(--ui-accent-fg);
+  --dr-accent-text: var(--ui-on-accent);
   --dr-ok-bg: var(--ui-success-bg);
   --dr-ok-text: var(--ui-success-fg);
   --dr-warn-bg: var(--ui-warning-bg);
@@ -41,6 +42,7 @@ html.dark {
   --ui-accent: #a796e8;
   --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #ffffff);
   --ui-accent-fg: #13121a;
+  --ui-on-accent: var(--ui-accent-fg);
   --ui-ring: #a796e8;
 
   --dr-accent-soft: #2b2640;
@@ -52,6 +54,7 @@ html.dark {
     --ui-accent: #a796e8;
     --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #ffffff);
     --ui-accent-fg: #13121a;
+    --ui-on-accent: var(--ui-accent-fg);
     --ui-ring: #a796e8;
 
     --dr-accent-soft: #2b2640;
@@ -110,22 +113,15 @@ body {
 .dr-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
   min-width: 0;
 }
 
-.dr-logo {
-  width: 24px;
-  height: 24px;
+.dr-wordmark {
+  height: 34px;
+  width: auto;
+  display: block;
   flex-shrink: 0;
-  overflow: visible;
-}
-
-.dr-title {
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
+  object-fit: contain;
 }
 
 .dr-tabs {
@@ -1464,7 +1460,7 @@ textarea.dr-textarea.dr-stage-prompt-area {
 
 :root[data-theme="dark"] .dr-graph-host.is-tree,
 html.dark .dr-graph-host.is-tree {
-  background: #131822;
+  background: #181a20;
 }
 
 .dr-graph-host.is-cosmos {

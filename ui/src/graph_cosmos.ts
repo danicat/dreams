@@ -815,7 +815,7 @@ export function renderCosmosGraph(rawData: MemoryGraphData): string {
       <div class="dr-cosmos-lock-pill" data-cosmos-lock-pill hidden>
         <span class="dr-cosmos-lock-text" data-cosmos-lock-text></span>
         <button type="button" class="dr-cosmos-lock-btn" data-cosmos-open-btn>Open</button>
-        <button type="button" class="dr-cosmos-unlock-btn" data-cosmos-unlock-btn title="Unlock (Esc)" aria-label="Unlock">&times;</button>
+        <button type="button" class="dr-cosmos-unlock-btn" data-cosmos-unlock-btn data-kit-tooltip="Unlock" data-kit-tooltip-kbd="Esc" aria-label="Unlock">&times;</button>
       </div>
       <div class="dr-graph-tooltip" data-graph-tooltip role="tooltip" hidden></div>
     </div>

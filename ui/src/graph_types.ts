@@ -573,9 +573,9 @@ export function renderGraphFloatingHud(
 
   return `<div class="dr-graph-hud-left" aria-label="Graph legend">${legendHtml}</div>
   <div class="dr-graph-hud-right" role="toolbar" aria-label="Graph zoom controls">
-    <button type="button" class="dr-graph-btn" data-graph-action="zoom-out" title="Zoom out" aria-label="Zoom out">${ICON_ZOOM_OUT}</button>
+    <button type="button" class="dr-graph-btn" data-graph-action="zoom-out" data-kit-tooltip="Zoom out" aria-label="Zoom out">${ICON_ZOOM_OUT}</button>
     <span class="dr-graph-zoom-readout" data-graph-zoom-label>100%</span>
-    <button type="button" class="dr-graph-btn" data-graph-action="zoom-in" title="Zoom in" aria-label="Zoom in">${ICON_ZOOM_IN}</button>
-    <button type="button" class="dr-graph-btn" data-graph-action="reset" title="Reset view" aria-label="Reset view">${ICON_RESET}</button>
+    <button type="button" class="dr-graph-btn" data-graph-action="zoom-in" data-kit-tooltip="Zoom in" aria-label="Zoom in">${ICON_ZOOM_IN}</button>
+    <button type="button" class="dr-graph-btn" data-graph-action="reset" data-kit-tooltip="Reset view" aria-label="Reset view">${ICON_RESET}</button>
   </div>`;
 }

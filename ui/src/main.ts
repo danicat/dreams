@@ -31,6 +31,7 @@ import {
   normalizeModelId,
   type AuthBackend,
   type AuthStatusSnapshot,
+  type HostAppLike,
   type HostContextLike,
   type InlineNoticeBannerHandle,
   type ModelTestResult,
@@ -40,8 +41,8 @@ import {
   type ToastTone,
 } from '@danicat/mcp-app-kit-ui';
 import { attachDirtyCloseGuard, createUnsavedChangesDialog } from './unsaved_guard';
+import wordmarkUrl from './assets/wordmark.png';
 import {
-  dreamsLogoSVG,
   ICON_GRAVEYARD,
   ICON_INSIGHTS,
   ICON_REFRESH,
@@ -820,6 +821,19 @@ const settingsDialog = createSettingsDialog({
   title: 'Settings',
   mountParent: document.body,
   modalStack: getDefaultModalStack(),
+  transactional: true,
+  closeOnSave: true,
+  onSave: () => saveSettings(),
+  onDiscard: () => {
+    resetSettingsDraftFromSaved();
+  },
+  themePreview: {
+    getCurrent: () => state.savedThemePreference,
+    apply: (pref) => {
+      applyThemePreference(pref);
+      renderSettingsPrefs();
+    },
+  },
   onConfigureAuth: () => {
     void openConfigureAppAI();
   },
@@ -890,14 +904,10 @@ function createDreamStepModelCard(opts: {
 }): DreamStepModelCardHandle {
   const selector = createModelSelector({
     title: opts.title,
+    mode: 'form',
     defaultModel: opts.defaultModel,
     description: opts.description,
-    presets: [],
     scope: 'global',
-    onSave: async () => {
-      // Unified Save lives strictly in the sticky bottom Settings modal footer.
-      await saveSettings();
-    },
     onTest: async (modelId) => {
       const normalized = normalizeModelId(modelId);
       const res = await runLiveModelTest(normalized);
@@ -908,8 +918,6 @@ function createDreamStepModelCard(opts: {
   });
 
   selector.element.setAttribute('data-dr-step-model', opts.stepKey);
-  // Enforce a single bottom Save button across the whole Settings modal (keep Test inline).
-  selector.element.querySelector('button[data-kit-model-action="save"]')?.remove();
 
   const inputEl = selector.element.querySelector<HTMLInputElement>('.kit-model-input');
   if (inputEl) {
@@ -1018,135 +1026,6 @@ settingsDialog.body.appendChild(deepResearchModelCard.element);
 const settingsPrefsEl = document.createElement('div');
 settingsPrefsEl.className = 'dr-settings-prefs';
 settingsDialog.body.appendChild(settingsPrefsEl);
-
-// Mount ONE single sticky bottom footer strictly as the LAST element inside .kit-settings-shell
-// (so every Settings card, including Storage, scrolls above Cancel + Save).
-let settingsDirtyBadgeEl: HTMLElement | null = null;
-let settingsSaveBtnEl: HTMLButtonElement | null = null;
-let settingsCancelBtnEl: HTMLButtonElement | null = null;
-
-{
-  const settingsRoot = settingsDialog.shadowRoot ?? settingsDialog.dialog;
-  const footerStyle = document.createElement('style');
-  footerStyle.textContent = `
-    .kit-settings-dialog {
-      margin: 112px auto 16px auto !important;
-      max-height: calc(100vh - 128px) !important;
-    }
-    .kit-settings-shell {
-      max-height: calc(100vh - 128px) !important;
-    }
-    .kit-settings-footer {
-      box-sizing: border-box;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 12px 20px;
-      border-top: var(--ui-border-width) solid var(--ui-border-subtle);
-      background-color: var(--ui-surface-highest);
-      flex-shrink: 0;
-    }
-    .kit-settings-dirty-badge {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--ui-text-secondary);
-    }
-    .kit-settings-dirty-badge[data-dr-test-required="true"] {
-      color: var(--ui-warning-fg);
-    }
-    .kit-settings-footer-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-left: auto;
-    }
-  `;
-  if (settingsDialog.shadowRoot) {
-    settingsDialog.shadowRoot.appendChild(footerStyle);
-  } else {
-    document.head.appendChild(footerStyle);
-  }
-
-  const footer = document.createElement('footer');
-  footer.className = 'kit-settings-footer';
-  footer.setAttribute('data-dr-settings-footer', 'true');
-
-  const dirtyBadge = document.createElement('span');
-  dirtyBadge.id = 'dr-settings-dirty-hint';
-  dirtyBadge.className = 'kit-settings-dirty-badge';
-  dirtyBadge.textContent = 'Unsaved changes';
-  dirtyBadge.hidden = true;
-
-  const actions = document.createElement('div');
-  actions.className = 'kit-settings-footer-actions';
-
-  const cancelBtn = document.createElement('button');
-  cancelBtn.type = 'button';
-  cancelBtn.id = 'dr-cancel-settings-btn';
-  cancelBtn.className = 'kit-btn';
-  cancelBtn.setAttribute('data-action', 'cancel-settings');
-  cancelBtn.textContent = 'Cancel';
-
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.id = 'dr-save-settings-btn';
-  saveBtn.className = 'kit-btn kit-btn-primary';
-  saveBtn.setAttribute('data-action', 'save-settings');
-  saveBtn.textContent = 'Save';
-
-  actions.appendChild(cancelBtn);
-  actions.appendChild(saveBtn);
-  footer.appendChild(dirtyBadge);
-  footer.appendChild(actions);
-
-  const shell = settingsRoot.querySelector('.kit-settings-shell') ?? settingsDialog.dialog;
-  shell.appendChild(footer);
-
-  settingsDirtyBadgeEl = dirtyBadge;
-  settingsSaveBtnEl = saveBtn;
-  settingsCancelBtnEl = cancelBtn;
-}
-
-const settingsDirtyGuard = attachDirtyCloseGuard({
-  dialog: settingsDialog.dialog,
-  shellSelector: '.kit-settings-shell',
-  closeButtonSelector: 'button[aria-label="Close settings"]',
-  confirmDialog: unsavedChangesDialog,
-  confirmMessage: 'Your settings have not been saved. Discard your changes or keep editing?',
-  isDirty: () => hasUnsavedSettingsChanges(),
-  onDiscard: () => {
-    resetSettingsDraftFromSaved();
-  },
-  closeNow: () => {
-    settingsDialog.close();
-  },
-});
-
-settingsCancelBtnEl?.addEventListener('click', () => {
-  settingsDirtyGuard.requestClose();
-});
-settingsSaveBtnEl?.addEventListener('click', () => {
-  void saveSettings();
-});
-window.addEventListener(
-  'keydown',
-  (ev) => {
-    if (
-      ev.key === ',' &&
-      (ev.metaKey || ev.ctrlKey) &&
-      !ev.altKey &&
-      !ev.shiftKey &&
-      settingsDialog.dialog.open &&
-      hasUnsavedSettingsChanges()
-    ) {
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      settingsDirtyGuard.requestClose();
-    }
-  },
-  true,
-);
 
 const schedHealthBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
 const standaloneBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
@@ -1274,28 +1153,15 @@ function syncSettingsFooterState(): void {
   if (unverified.length === 0) {
     dreamsToastRegion.dismiss('settings-test-required');
   }
-  if (settingsDirtyBadgeEl) {
-    settingsDirtyBadgeEl.hidden = !state.settingsDirty;
-    if (unverified.length > 0) {
-      settingsDirtyBadgeEl.textContent = 'Run Test on modified model before saving';
-      settingsDirtyBadgeEl.setAttribute('data-dr-test-required', 'true');
-    } else {
-      settingsDirtyBadgeEl.textContent = 'Unsaved changes';
-      settingsDirtyBadgeEl.removeAttribute('data-dr-test-required');
-    }
-  }
-  if (settingsSaveBtnEl) {
-    settingsSaveBtnEl.disabled = state.settingsSaving;
-    settingsSaveBtnEl.textContent = state.settingsSaving ? 'Saving...' : 'Save';
-  }
-  if (settingsCancelBtnEl) {
-    settingsCancelBtnEl.disabled = state.settingsSaving;
-  }
+  settingsDialog.setDirty(state.settingsDirty);
+  settingsDialog.setSaveDisabled(
+    state.settingsSaving || unverified.length > 0,
+    unverified.length > 0 ? 'Run Test on modified model before saving' : undefined,
+  );
 }
 
 function previewThemePreference(pref: ThemePreference): void {
-  applyThemePreference(pref);
-  renderSettingsPrefs();
+  settingsDialog.previewTheme(pref);
   syncSettingsFooterState();
 }
 
@@ -1661,28 +1527,22 @@ async function saveSettings(): Promise<void> {
   const chosenNap = normalizeModelId(napModelCard.getModelId());
   const chosenDeepResearch = normalizeModelId(deepResearchModelCard.getModelId());
   if (!isValidModelId(chosenConsolidation)) {
-    showToast(
-      'Enter a valid Consolidation model ID (letters, numbers, hyphens, or slashes) before saving.',
-      'error',
-      'Invalid model ID',
-    );
-    return;
+    const msg =
+      'Enter a valid Consolidation model ID (letters, numbers, hyphens, or slashes) before saving.';
+    showToast(msg, 'error', 'Invalid model ID');
+    throw new Error(msg);
   }
   if (!isValidModelId(chosenNap)) {
-    showToast(
-      'Enter a valid Nap model ID (letters, numbers, hyphens, or slashes) before saving.',
-      'error',
-      'Invalid model ID',
-    );
-    return;
+    const msg =
+      'Enter a valid Nap model ID (letters, numbers, hyphens, or slashes) before saving.';
+    showToast(msg, 'error', 'Invalid model ID');
+    throw new Error(msg);
   }
   if (!isValidModelId(chosenDeepResearch)) {
-    showToast(
-      'Enter a valid Deep Research model ID (letters, numbers, hyphens, or slashes) before saving.',
-      'error',
-      'Invalid model ID',
-    );
-    return;
+    const msg =
+      'Enter a valid Deep Research model ID (letters, numbers, hyphens, or slashes) before saving.';
+    showToast(msg, 'error', 'Invalid model ID');
+    throw new Error(msg);
   }
   const unverified = getUnverifiedModifiedModels();
   if (unverified.length > 0) {
@@ -1691,13 +1551,9 @@ async function saveSettings(): Promise<void> {
       'button[data-kit-model-action="test"]',
     );
     testBtn?.focus();
-    showToast(
-      `Run Test on ${first.label} (${first.modelId}) to verify it responds live before saving.`,
-      'error',
-      'Test model before saving',
-      'settings-test-required',
-    );
-    return;
+    const msg = `Run Test on ${first.label} (${first.modelId}) to verify it responds live before saving.`;
+    showToast(msg, 'error', 'Test model before saving', 'settings-test-required');
+    throw new Error(msg);
   }
   state.settingsSaving = true;
   syncSettingsFooterState();
@@ -1772,6 +1628,7 @@ async function saveSettings(): Promise<void> {
       'error',
       'Could not save settings',
     );
+    throw err;
   } finally {
     state.settingsSaving = false;
     renderSettingsPrefs();
@@ -2527,7 +2384,7 @@ function renderFreshnessBadge(iso?: string, prefix = 'Updated'): string {
     f.relative === f.shortDate
       ? `${prefix} ${f.shortDate}`
       : `${prefix} ${f.relative} · ${f.shortDate}`;
-  return `<span class="dr-freshness" title="${esc(prefix)} ${esc(f.exact)}">${esc(text)}</span>`;
+  return `<span class="dr-freshness" data-kit-tooltip="${esc(prefix)} ${esc(f.exact)}">${esc(text)}</span>`;
 }
 
 function cardTimestamp(card: {
@@ -2676,8 +2533,7 @@ function initHeader(): void {
 
   headerEl.innerHTML = `
     <div class="dr-brand">
-      ${dreamsLogoSVG('dr-sticker-halo-top')}
-      <span class="dr-title">Dreams</span>
+      <img class="dr-wordmark" src="${wordmarkUrl}" alt="Dreams" />
     </div>
     <div class="dr-tabs" role="tablist" aria-label="Dreams sections">
       ${TAB_DEFS.map(
@@ -2971,7 +2827,7 @@ function renderNightlyScheduleBar(isRunning: boolean): string {
   const statusPill = unhealthy
     ? `<span class="dr-pill dr-pill-err">Schedule error</span>`
     : scheduled
-      ? `<span class="dr-pill dr-pill-ok" title="Scheduler healthy">Scheduled</span>`
+      ? `<span class="dr-pill dr-pill-ok" data-kit-tooltip="Scheduler healthy">Scheduled</span>`
       : `<span class="dr-pill">Off</span>`;
   const timeVal = `${pad2(state.scheduleHour)}:${pad2(state.scheduleMinute)}`;
 
@@ -3013,7 +2869,7 @@ function renderNightlyScheduleBar(isRunning: boolean): string {
           ${statusPill}
         </div>
         <div class="dr-sched-right">
-          <span class="dr-last-run-badge" ${lastRunFresh ? `title="Last run ${esc(lastRunFresh.exact)}"` : ''}>
+          <span class="dr-last-run-badge" ${lastRunFresh ? `data-kit-tooltip="Last run ${esc(lastRunFresh.exact)}"` : ''}>
             <span class="dr-dot ${lastRunDotClass}"></span>
             <span>${esc(lastRunText)}</span>
           </span>
@@ -3214,7 +3070,7 @@ function renderStageEditorPage(isRunning: boolean): string {
   const lastRunStatus = renderStageLastRun(step, isRunning);
   const daysHtml = WEEKDAYS.map((d) => {
     const active = (step.days || []).includes(d.key);
-    return `<button class="dr-day-pill" data-action="toggle-day" data-step="${esc(step.id)}" data-day="${d.key}" aria-pressed="${active}" title="${d.key}">${d.label}</button>`;
+    return `<button class="dr-day-pill" data-action="toggle-day" data-step="${esc(step.id)}" data-day="${d.key}" aria-pressed="${active}" data-kit-tooltip="${d.key}">${d.label}</button>`;
   }).join('');
 
   const defaultPrompt = state.defaultPrompts[step.id] || '';
@@ -3420,7 +3276,7 @@ function renderStageLastRun(
     const summary = lr.error || lr.summary || 'Run failed';
     return {
       errorBanner: `
-        <div class="dr-stage-error-card" role="alert" title="${esc(lr.at || '')}">
+        <div class="dr-stage-error-card" role="alert"${lr.at ? ` data-kit-tooltip="${esc(lr.at)}"` : ''}>
           <div class="dr-stage-error-head">
             <strong>Last run failed</strong>
             ${durText ? `<span class="dr-stage-error-dur">${esc(durText)}</span>` : ''}
@@ -3428,13 +3284,13 @@ function renderStageLastRun(
           <div class="dr-stage-error-body">${esc(summary)}</div>
         </div>
       `,
-      pill: `<span class="dr-pill dr-pill-err" title="${esc(lr.at || '')}">Failed${durText ? ` · ${esc(durText)}` : ''}</span>`,
+      pill: `<span class="dr-pill dr-pill-err"${lr.at ? ` data-kit-tooltip="${esc(lr.at)}"` : ''}>Failed${durText ? ` · ${esc(durText)}` : ''}</span>`,
     };
   }
   const summary = lr.summary || lr.status;
   return {
     errorBanner: '',
-    pill: `<span class="dr-pill dr-pill-ok" title="${esc(lr.at || '')}">${esc(summary)}${durText ? ` · ${esc(durText)}` : ''}</span>`,
+    pill: `<span class="dr-pill dr-pill-ok"${lr.at ? ` data-kit-tooltip="${esc(lr.at)}"` : ''}>${esc(summary)}${durText ? ` · ${esc(durText)}` : ''}</span>`,
   };
 }
 
@@ -3585,7 +3441,7 @@ function renderStatTile(
         <span class="dr-stat-label">${esc(label)}</span>
         <button type="button" class="dr-help-badge" aria-label="About ${esc(label)}" data-kit-tooltip="${esc(helpText)}">?</button>
       </div>
-      <div class="dr-stat-val" ${valueTitle ? `title="${esc(valueTitle)}"` : ''} ${compactValue ? 'style="font-size:12.5px;font-weight:650;"' : ''}>${esc(value)}</div>
+      <div class="dr-stat-val" ${valueTitle ? `data-kit-tooltip="${esc(valueTitle)}"` : ''} ${compactValue ? 'style="font-size:12.5px;font-weight:650;"' : ''}>${esc(value)}</div>
     </div>
   `;
 }
@@ -3646,7 +3502,7 @@ function renderCardDetailScreen(): string {
           : '← Back to Insights';
   const backBar = `
     <div class="dr-stage-backbar">
-      <button type="button" class="dr-btn" data-action="close-detail" ${returnEntry ? `title="Back to ${esc(returnEntry.title)}"` : ''}>${esc(backLabel)}</button>
+      <button type="button" class="dr-btn" data-action="close-detail" ${returnEntry ? `data-kit-tooltip="Back to ${esc(returnEntry.title)}"` : ''}>${esc(backLabel)}</button>
       <span class="dr-days-mini"><code>${esc(state.selectedRelPath)}</code></span>
     </div>
   `;
@@ -4274,10 +4130,10 @@ window.addEventListener('beforeunload', () => {
 async function boot(): Promise<void> {
   // Initialize managed top-layer Shadow-DOM tooltips once at startup.
   initKitTooltips();
-  // Desktop-first zero-wall launch: render the 5-tab workspace immediately on frame 1.
+  // Desktop-first zero-wall launch: render the 4-tab workspace immediately on frame 1.
   syncShell();
   try {
-    themeBinding = await connectAndBindTheme(app, {
+    themeBinding = await connectAndBindTheme(app as unknown as HostAppLike, {
       skipConnect: !isHosted,
       getThemePreference: () => state.themePreference,
       onChange: (ctx) => {
@@ -4292,7 +4148,7 @@ async function boot(): Promise<void> {
     }
     const hostCtx = app.getHostContext();
     if (hostCtx) {
-      state.lastHostContext = hostCtx;
+      state.lastHostContext = hostCtx as HostContextLike;
       if (hostCtx.theme === 'light' || hostCtx.theme === 'dark') {
         state.hostTheme = hostCtx.theme;
       }

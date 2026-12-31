@@ -16,10 +16,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { auditHtmlBundle, MAX_BUNDLE_BYTES } from "@danicat/mcp-app-kit-ui/smoke";
 
 const APP_HTML_PATH = resolve(import.meta.dirname, "dist/index.html");
 const SRC_DIR = resolve(import.meta.dirname, "src");
+const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 const BANNED_UI_PATTERNS = [
   /\bpresets\s*:(?!\s*\[\s*\])/s,
   /\bkit-model-preset-btn\b/,
@@ -27,29 +27,56 @@ const BANNED_UI_PATTERNS = [
 ];
 
 describe("Dreams MCP App static bundle audit", () => {
-  it("passes zero-browser Tier 1 HTML bundle audit within size budget", () => {
+  it("passes browser-free single-file HTML bundle audit within size budget", () => {
     const html = readFileSync(APP_HTML_PATH, "utf8");
-    const report = auditHtmlBundle(html, {
-      requireSettingsDialog: true,
-      forbidLayeredKit: true,
-    });
-    assert.equal(
-      report.ok,
-      true,
-      `Static audit failed:\n${JSON.stringify(report.issues, null, 2)}`,
+    const byteSize = Buffer.byteLength(html, "utf8");
+    assert.ok(
+      byteSize > 0 && byteSize <= MAX_BUNDLE_BYTES,
+      `Expected bundle size in (0, ${MAX_BUNDLE_BYTES}], got ${byteSize} bytes`,
     );
-    assert.equal(report.issues.length, 0);
-    assert.ok(report.byteSize > 0 && report.byteSize <= MAX_BUNDLE_BYTES);
+    assert.match(html, /<!doctype html>/i, "Bundle must start with HTML5 doctype");
+    assert.match(html, /<style\b/i, "Bundle must inline CSS");
+    assert.match(html, /<script\b/i, "Bundle must inline JS");
+    assert.doesNotMatch(
+      html,
+      /<script[^>]+src=/i,
+      "Bundle must not reference external scripts under default-src 'none' CSP",
+    );
+    assert.doesNotMatch(
+      html,
+      /<link[^>]+rel=["']stylesheet["'][^>]+href=/i,
+      "Bundle must not reference external stylesheets under default-src 'none' CSP",
+    );
+    assert.match(html, /kit-settings-dialog/, "Bundle must include Settings dialog");
+    assert.doesNotMatch(
+      html,
+      /@layer\s+kit\b/,
+      "Kit CSS must not be wrapped in @layer kit",
+    );
   });
 
-  it("enforces required showToast tone and blocks presets or legacy model IDs in ui/src", () => {
+  it("enforces design-language rules: explicit toast tones, opaque tooltips, wordmark header, and zero legacy presets", () => {
     const mainTs = readFileSync(join(SRC_DIR, "main.ts"), "utf8");
     assert.match(mainTs, /function showToast\([^,]+,\s*\w+:\s*AppToastTone\s*[,)]/);
+    assert.match(mainTs, /class="dr-wordmark"/, "Zone 1 must render bespoke wordmark");
+    assert.doesNotMatch(
+      mainTs,
+      /class="dr-title"/,
+      "Zone 1 must not repeat [App icon] <App Name> beneath host tab bar",
+    );
+
     for (const rel of readdirSync(SRC_DIR, { recursive: true })) {
       if (!/\.(?:ts|css)$/.test(String(rel))) continue;
       const src = readFileSync(join(SRC_DIR, String(rel)), "utf8");
       for (const re of BANNED_UI_PATTERNS) {
         assert.doesNotMatch(src, re, `ui/src/${rel} matched banned pattern ${re}`);
+      }
+      if (String(rel).endsWith(".ts")) {
+        assert.doesNotMatch(
+          src,
+          /\stitle="/,
+          `ui/src/${rel} must use opaque data-kit-tooltip instead of native title="..."`,
+        );
       }
     }
   });
