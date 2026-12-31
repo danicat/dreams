@@ -469,7 +469,6 @@ const state = {
   savedThemePreference: 'system' as ThemePreference,
   hostTheme: undefined as ThemeMode | undefined,
   lastHostContext: undefined as HostContextLike | undefined,
-  settingsDirty: false,
   settingsForm: {
     default_model: '',
     nap_model: '',
@@ -478,7 +477,6 @@ const state = {
     deep_research_agent: '',
     projects_dir: '',
   },
-  settingsSaving: false,
   scheduleHour: 3,
   scheduleMinute: 0,
   scheduleBusy: false,
@@ -769,10 +767,6 @@ function clearVerifiedStepModels(): void {
 }
 
 function resetSettingsDraftFromSaved(): void {
-  if (state.themePreference !== state.savedThemePreference) {
-    applyThemePreference(state.savedThemePreference);
-  }
-  state.settingsDirty = false;
   clearVerifiedStepModels();
   if (state.appConfig) {
     syncAppConfigToState(state.appConfig, false);
@@ -838,7 +832,6 @@ const settingsDialog = createSettingsDialog({
     void openConfigureAppAI();
   },
   onOpen: () => {
-    state.settingsDirty = false;
     clearVerifiedStepModels();
     if (state.appConfig) {
       syncAppConfigToState(state.appConfig, false);
@@ -852,9 +845,6 @@ const settingsDialog = createSettingsDialog({
         isAuthGreen() ? loadLiveModels() : Promise.resolve(),
       ]);
     }
-  },
-  onClose: () => {
-    resetSettingsDraftFromSaved();
   },
 });
 
@@ -1148,14 +1138,11 @@ function getUnverifiedModifiedModels(): UnverifiedModelItem[] {
 }
 
 function syncSettingsFooterState(): void {
-  state.settingsDirty = hasUnsavedSettingsChanges();
+  const dirty = hasUnsavedSettingsChanges();
   const unverified = getUnverifiedModifiedModels();
-  if (unverified.length === 0) {
-    dreamsToastRegion.dismiss('settings-test-required');
-  }
-  settingsDialog.setDirty(state.settingsDirty);
+  settingsDialog.setDirty(dirty);
   settingsDialog.setSaveDisabled(
-    state.settingsSaving || unverified.length > 0,
+    unverified.length > 0,
     unverified.length > 0 ? 'Run Test on modified model before saving' : undefined,
   );
 }
@@ -1252,7 +1239,7 @@ async function loadAppConfig(): Promise<void> {
     const cfg = res?.config;
     if (cfg) {
       const preserveForm =
-        settingsDialog.dialog.open && (state.settingsDirty || isSettingsFormFocused());
+        settingsDialog.dialog.open && (settingsDialog.isDirty() || isSettingsFormFocused());
       const changed = settingsConfigChanged(prevCfg, cfg);
       syncAppConfigToState(cfg, preserveForm);
       if (!preserveForm && changed) {
@@ -1527,22 +1514,19 @@ async function saveSettings(): Promise<void> {
   const chosenNap = normalizeModelId(napModelCard.getModelId());
   const chosenDeepResearch = normalizeModelId(deepResearchModelCard.getModelId());
   if (!isValidModelId(chosenConsolidation)) {
-    const msg =
-      'Enter a valid Consolidation model ID (letters, numbers, hyphens, or slashes) before saving.';
-    showToast(msg, 'error', 'Invalid model ID');
-    throw new Error(msg);
+    throw new Error(
+      'Enter a valid Consolidation model ID (letters, numbers, hyphens, or slashes) before saving.',
+    );
   }
   if (!isValidModelId(chosenNap)) {
-    const msg =
-      'Enter a valid Nap model ID (letters, numbers, hyphens, or slashes) before saving.';
-    showToast(msg, 'error', 'Invalid model ID');
-    throw new Error(msg);
+    throw new Error(
+      'Enter a valid Nap model ID (letters, numbers, hyphens, or slashes) before saving.',
+    );
   }
   if (!isValidModelId(chosenDeepResearch)) {
-    const msg =
-      'Enter a valid Deep Research model ID (letters, numbers, hyphens, or slashes) before saving.';
-    showToast(msg, 'error', 'Invalid model ID');
-    throw new Error(msg);
+    throw new Error(
+      'Enter a valid Deep Research model ID (letters, numbers, hyphens, or slashes) before saving.',
+    );
   }
   const unverified = getUnverifiedModifiedModels();
   if (unverified.length > 0) {
@@ -1551,12 +1535,10 @@ async function saveSettings(): Promise<void> {
       'button[data-kit-model-action="test"]',
     );
     testBtn?.focus();
-    const msg = `Run Test on ${first.label} (${first.modelId}) to verify it responds live before saving.`;
-    showToast(msg, 'error', 'Test model before saving', 'settings-test-required');
-    throw new Error(msg);
+    throw new Error(
+      `Run Test on ${first.label} (${first.modelId}) to verify it responds live before saving.`,
+    );
   }
-  state.settingsSaving = true;
-  syncSettingsFooterState();
   try {
     const chosenTheme = state.themePreference;
     const defaultThinking = consolidationModelCard.getThinkingLevel();
@@ -1578,7 +1560,6 @@ async function saveSettings(): Promise<void> {
     state.settingsForm.default_thinking_level = defaultThinking;
     state.settingsForm.nap_thinking_level = napThinking;
     state.settingsForm.deep_research_agent = chosenDeepResearch;
-    state.settingsDirty = false;
     clearVerifiedStepModels();
     if (updated) {
       syncAppConfigToState(
@@ -1623,14 +1604,10 @@ async function saveSettings(): Promise<void> {
       message: `Saved ${chosenConsolidation} and preferences to settings.json.`,
     });
   } catch (err) {
-    showToast(
+    throw new Error(
       `Could not save settings (${errorText(err)}). Check the Projects folder path and model IDs, then try again.`,
-      'error',
-      'Could not save settings',
     );
-    throw err;
   } finally {
-    state.settingsSaving = false;
     renderSettingsPrefs();
     syncSettingsFooterState();
     render();

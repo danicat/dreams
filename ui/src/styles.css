@@ -9,7 +9,6 @@
   --ui-accent: #5b4b8a;
   --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #000000);
   --ui-accent-fg: #ffffff;
-  --ui-on-accent: var(--ui-accent-fg);
   --ui-ring: #5b4b8a;
 
   /* Map Dreams tokens onto kit --ui-* tokens */
@@ -42,7 +41,6 @@ html.dark {
   --ui-accent: #a796e8;
   --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #ffffff);
   --ui-accent-fg: #13121a;
-  --ui-on-accent: var(--ui-accent-fg);
   --ui-ring: #a796e8;
 
   --dr-accent-soft: #2b2640;
@@ -54,7 +52,6 @@ html.dark {
     --ui-accent: #a796e8;
     --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 88%, #ffffff);
     --ui-accent-fg: #13121a;
-    --ui-on-accent: var(--ui-accent-fg);
     --ui-ring: #a796e8;
 
     --dr-accent-soft: #2b2640;
